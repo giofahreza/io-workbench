@@ -2,6 +2,7 @@ function connectWs() {
   if (state.ws) {
     const previous = state.ws;
     state.ws = null;
+    window.clearInterval(previous._iowbHeartbeatTimer);
     previous.close();
   }
   if (state.wsRetry) {
@@ -33,10 +34,16 @@ function connectWs() {
     state.wsConnectTimer = null;
     state.wsRetryAttempt = 0;
     setWsStatus("connected");
-    ws.send(JSON.stringify({ type: "ping", nonce: String(Date.now()) }));
+    const ping = () => {
+      if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "ping", nonce: String(Date.now()) }));
+    };
+    ping();
+    ws._iowbHeartbeatTimer = window.setInterval(ping, WS_HEARTBEAT_INTERVAL_MS);
     sendWorkspaceSubscription();
     refreshShellSnapshot().catch(showError);
     startChatActivityPoll();
+    if (!state.chatSetupAttempt && (state.chatSessionId || state.pendingChatSessionId)) scheduleChatReconciliation();
     reconcileSelectedChatRecoverySnapshot(generation).catch((error) => {
       console.warn("Unable to refresh selected chat recovery after reconnect", error);
     });
@@ -51,6 +58,7 @@ function connectWs() {
       setWsStatus("error", `Invalid WebSocket payload: ${error.message}`);
       return;
     }
+    if (payload.type === "pong") ws._iowbLastPong = Date.now();
     if (payload.type === "projects_updated") {
       state.projects = payload.projects || [];
       syncProjectOrder();
@@ -68,6 +76,7 @@ function connectWs() {
     if (payload.type === "session_status") {
       const status = String(payload.status || "").toLowerCase();
       const statusRunning = status === "starting" || status === "running" || status === "waiting-for-input";
+      if (!statusRunning && isActiveChatSessionEvent(payload)) flushPendingChatRender();
       if (!acceptsOrderedChatResponseEvent(payload, {
         runningEvent: statusRunning,
         allowNewResponse: statusRunning
@@ -223,6 +232,7 @@ function connectWs() {
         sessionId: payload.sessionId || "",
       });
       if (payload.done) {
+        flushPendingChatRender();
         // Finalize the assistant stream node: store the received-at time,
         // capture token usage, and write the footer into the bubble so the
         // data persists with the message itself.
@@ -451,6 +461,10 @@ function connectWs() {
     }
     if (payload.type === "error") {
       if (!payload.sessionId) {
+        if (payload.message === "websocket client fell behind") {
+          ws._iowbLastPong = 0;
+          scheduleChatReconciliation();
+        }
         setWsStatus("error", payload.message || "WebSocket request failed");
         showToast(payload.message || "WebSocket request failed", "danger");
         return;
@@ -471,6 +485,7 @@ function connectWs() {
   });
 
   ws.addEventListener("close", () => {
+    window.clearInterval(ws._iowbHeartbeatTimer);
     if (state.ws !== ws || ws._iowbGeneration !== state.wsGeneration) return;
     window.clearTimeout(state.wsConnectTimer);
     state.wsConnectTimer = null;

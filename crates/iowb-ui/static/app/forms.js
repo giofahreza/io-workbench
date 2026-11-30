@@ -69,6 +69,9 @@ function bindForms() {
     closeSidebar();
   }, true);
   document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && chatSessionIsLive()) {
+      scheduleChatReconciliation();
+    }
     if (
       document.visibilityState === "visible"
       && !document.body.classList.contains("auth-active")

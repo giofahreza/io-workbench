@@ -1203,6 +1203,7 @@ async function performChatHistoryLoad(sessionId, opts = {}) {
       || stagedChatEdit()?.sourceSessionId === sessionId) return false;
     // Capture after all I/O, but before recovery/status rendering can change
     // the transcript. Respect any scrolling the reader did during the request.
+    if (typeof flushPendingChatRender === "function") flushPendingChatRender();
     const viewport = typeof captureChatViewport === "function" ? captureChatViewport() : null;
     const anchor = !viewport ? captureChatHistoryAnchor() : null;
     const previousOutput = chatOutputRoot();
@@ -1221,7 +1222,10 @@ async function performChatHistoryLoad(sessionId, opts = {}) {
       ? "running"
       : (["required", "failed"].includes(recoveryState) ? "failed" : "completed");
     if (snapshotSession?.id) {
-      if (snapshotSession.projectPath) {
+      const previousSession = findChatSession(snapshotSession.id);
+      const previousStatus = state.sessionStatusById?.[snapshotSession.id];
+      const projectChanged = snapshotSession.projectPath && snapshotSession.projectPath !== activeProjectPath();
+      if (projectChanged) {
         setActiveProject(snapshotSession.projectPath);
       }
       state.sessions = (state.sessions || []).filter((session) => session?.id !== snapshotSession.id);
@@ -1232,7 +1236,12 @@ async function performChatHistoryLoad(sessionId, opts = {}) {
           sessionId: snapshotSession.id,
           provider: snapshotSession.provider,
           status: snapshotStatus,
-        });
+        }, { render: false });
+      }
+      if (JSON.stringify(previousSession) !== JSON.stringify(snapshotSession)
+        || (!newerEvents && (previousStatus?.status !== snapshotStatus
+          || previousStatus?.provider !== (snapshotSession.provider || "")))) {
+        renderSidebarProjects();
       }
     }
     const currentMessages = chatHistoryWindow.sessionId === sessionId ? chatHistoryWindow.messages : [];
@@ -1420,10 +1429,16 @@ function startChatActivityPoll() {
   if (state.chatActivityPollTimer) {
     window.clearInterval(state.chatActivityPollTimer);
   }
+  let lastReconciliation = Date.now();
   state.chatActivityPollTimer = window.setInterval(() => {
     const sessionId = state.chatSessionId || state.pendingChatSessionId || "";
     if (!sessionId || !canLoadProtectedData()) return;
     if (!chatSessionIsLive(sessionId)) return;
+    const healthy = state.ws?.readyState === WebSocket.OPEN
+      && state.ws._iowbLastPong
+      && Date.now() - state.ws._iowbLastPong < WS_HEARTBEAT_TIMEOUT_MS;
+    if (healthy && Date.now() - lastReconciliation < CHAT_HEALTHY_RECONCILE_INTERVAL_MS) return;
+    lastReconciliation = Date.now();
     scheduleChatReconciliation(sessionId);
   }, CHAT_ACTIVE_POLL_INTERVAL_MS);
 }
@@ -1440,6 +1455,7 @@ async function pickChatSession(sessionId, projectPath, options = {}) {
   await saveChatPromptDraftNow().catch((error) => {
     console.warn("Unable to sync prompt draft before switching session", error);
   });
+  flushPendingChatRender();
   preserveActiveChatStreamSnapshot();
   state.chatEditFromHere.staged = null;
   const session = findChatSession(id);
@@ -1486,6 +1502,7 @@ async function startNewChatForProject(projectPath) {
   await saveChatPromptDraftNow().catch((error) => {
     console.warn("Unable to sync prompt draft before starting new chat", error);
   });
+  flushPendingChatRender();
   preserveActiveChatStreamSnapshot();
   state.chatEditFromHere.staged = null;
   setActiveProject(projectPath);

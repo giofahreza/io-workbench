@@ -8,7 +8,9 @@
 
 #chat-output .chat-line-assistant .chat-line-footer {
   display: flex;
-  flex-wrap: wrap;
+  grid-column: 1;
+  grid-row: 3;
+  min-width: 0;
   gap: 3px 7px;
   font-size: 10.5px;
   color: var(--muted);
@@ -195,7 +197,7 @@
   max-height: 320px;
   margin: 3px 0 0;
   overflow: auto;
-  white-space: pre-wrap;
+  white-space: normal;
   overflow-wrap: anywhere;
   color: var(--text);
   font: inherit;
@@ -263,6 +265,7 @@
 #chat-output .exec-section .exec-body {
   padding: 5px 9px 6px;
   background: color-mix(in srgb, var(--panel) 68%, transparent);
+  white-space: normal;
 }
 
 #chat-output .exec-section .exec-body > *:first-child {

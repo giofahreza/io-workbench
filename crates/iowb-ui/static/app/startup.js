@@ -50,6 +50,10 @@ async function bootstrapProtected() {
   }
 }
 
+window.addEventListener("pagehide", () => {
+  if (chatCachePersistTimer !== null) persistChatTranscriptCache();
+});
+
 function showError(error) {
   const message = error?.message || String(error);
   showToast(message, "danger");
@@ -151,14 +155,42 @@ function lastChatUserPromptContent() {
   return "";
 }
 
+let chatRenderTimer = null;
+let pendingChatRender = null;
+
+function flushPendingChatRender() {
+  if (chatRenderTimer !== null) window.clearTimeout(chatRenderTimer);
+  chatRenderTimer = null;
+  const pending = pendingChatRender;
+  pendingChatRender = null;
+  if (!pending || pending.sessionId !== (state.chatSessionId || state.pendingChatSessionId || state.currentSession?.sessionId || "")) return;
+  renderLiveChat(pending);
+}
+
+function cancelPendingChatRender() {
+  if (chatRenderTimer !== null) window.clearTimeout(chatRenderTimer);
+  chatRenderTimer = null;
+  pendingChatRender = null;
+}
+
 function appendChat(value, opts = {}) {
+  const sessionId = opts.sessionId || state.chatSessionId || state.pendingChatSessionId || state.currentSession?.sessionId || "";
+  if (typeof value !== "string") value = String(value);
+  state.chatBuffer = `${state.chatBuffer}${value}`.slice(-CHAT_LIVE_RENDER_MAX_CHARS);
+  if (sessionId) state.chatOutputBuffersBySession[sessionId] = state.chatBuffer;
+  pendingChatRender = { ...opts, sessionId };
+  if (!chatStream.node || chatStream.role !== "assistant") {
+    flushPendingChatRender();
+  } else if (chatRenderTimer === null) {
+    chatRenderTimer = window.setTimeout(flushPendingChatRender, 50);
+  }
+}
+
+function renderLiveChat(opts = {}) {
   const output = chatOutputRoot();
   if (!output) return;
   const viewport = captureChatViewport();
-  if (typeof value !== "string") value = String(value);
-  state.chatBuffer = `${state.chatBuffer}${value}`.slice(-CHAT_LIVE_RENDER_MAX_CHARS);
-  const sessionId = opts.sessionId || state.chatSessionId || state.pendingChatSessionId || state.currentSession?.sessionId || "";
-  if (sessionId) state.chatOutputBuffersBySession[sessionId] = state.chatBuffer;
+  const sessionId = opts.sessionId || "";
   // Lazily spin up the assistant stream node the first time we receive
   // content after a reset / user prompt.
   if (!chatStream.node || chatStream.role !== "assistant") {
@@ -192,6 +224,7 @@ function renderChatBubbleHtml(value) {
 
 function appendChatLine(value) {
   appendChat(`${value}\n`);
+  flushPendingChatRender();
 }
 
 function appendShell(value) {

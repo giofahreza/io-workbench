@@ -1,4 +1,5 @@
 function resetChatOutputDom() {
+  if (typeof cancelPendingChatRender === "function") cancelPendingChatRender();
   const output = qs("#chat-output");
   if (output) output.innerHTML = "";
   resetChatViewport();
@@ -20,6 +21,7 @@ let chatHistoryGeneration = 0;
 let chatHistoryDemandSessionId = "";
 let chatOlderHistoryRequest = null;
 let chatViewportState = null;
+let chatCachePersistTimer = null;
 
 function chatOutputRoot() {
   return qs("#chat-output");
@@ -242,19 +244,18 @@ function boundedChatCacheEntry(raw) {
     streamLimit,
   );
 
-  while (
-    serializedChatCacheStorageBytes(entry) > MAX_CHAT_TRANSCRIPT_CACHE_ENTRY_STORAGE_BYTES
-    && messages.length > 1
-  ) {
-    messages = messages.slice(1);
-    droppedMessages += 1;
-    entry = buildBoundedChatCacheEntry(
-      raw,
-      messages,
-      droppedMessages,
-      contentLimit,
-      streamLimit,
-    );
+  if (serializedChatCacheStorageBytes(entry) > MAX_CHAT_TRANSCRIPT_CACHE_ENTRY_STORAGE_BYTES && messages.length > 1) {
+    let low = 1;
+    let high = messages.length - 1;
+    while (low < high) {
+      const count = Math.floor((low + high) / 2);
+      const candidate = buildBoundedChatCacheEntry(raw, messages.slice(count), droppedMessages + count, contentLimit, streamLimit);
+      if (serializedChatCacheStorageBytes(candidate) <= MAX_CHAT_TRANSCRIPT_CACHE_ENTRY_STORAGE_BYTES) high = count;
+      else low = count + 1;
+    }
+    messages = messages.slice(low);
+    droppedMessages += low;
+    entry = buildBoundedChatCacheEntry(raw, messages, droppedMessages, contentLimit, streamLimit);
   }
 
   for (const limit of [64 * 1024, 32 * 1024, 16 * 1024, 8 * 1024, 4 * 1024, 1024, 0]) {
@@ -288,17 +289,15 @@ function boundedChatTranscriptCacheEntries(entries) {
     .map(boundedChatCacheEntry)
     .filter((entry) => entry?.key && entry.sessionId)
     .slice(-MAX_CHAT_TRANSCRIPT_CACHE);
-  let retained = [];
+  const retained = [];
+  let size = serializedChatCacheStorageBytes({ version: CHAT_TRANSCRIPT_CACHE_VERSION, entries: [] });
   for (let index = normalized.length - 1; index >= 0 && retained.length < MAX_CHAT_TRANSCRIPT_CACHE; index -= 1) {
-    const next = [normalized[index], ...retained];
-    if (
-      retained.length > 0
-      && serializedChatCacheStorageBytes({ version: CHAT_TRANSCRIPT_CACHE_VERSION, entries: next })
-        > MAX_CHAT_TRANSCRIPT_CACHE_STORAGE_BYTES
-    ) {
+    const nextSize = size + serializedChatCacheStorageBytes(normalized[index]) + (retained.length ? 2 : 0);
+    if (retained.length > 0 && nextSize > MAX_CHAT_TRANSCRIPT_CACHE_STORAGE_BYTES) {
       break;
     }
-    retained = next;
+    size = nextSize;
+    retained.unshift(normalized[index]);
   }
   return retained;
 }
@@ -319,6 +318,10 @@ function chatCacheEntries() {
 }
 
 function persistChatTranscriptCache() {
+  if (chatCachePersistTimer !== null) {
+    window.clearTimeout(chatCachePersistTimer);
+    chatCachePersistTimer = null;
+  }
   const entries = boundedChatTranscriptCacheEntries(chatCacheEntries());
   state.chatTranscriptCache = { version: CHAT_TRANSCRIPT_CACHE_VERSION, entries };
   state.chatTranscriptCacheNormalized = true;
@@ -339,6 +342,14 @@ function persistChatTranscriptCache() {
   } catch {
     return false;
   }
+}
+
+function scheduleChatTranscriptCachePersistence() {
+  if (chatCachePersistTimer !== null) return;
+  chatCachePersistTimer = window.setTimeout(() => {
+    chatCachePersistTimer = null;
+    persistChatTranscriptCache();
+  }, 500);
 }
 
 function cachedChatSession(sessionId) {
@@ -424,7 +435,7 @@ function rememberCurrentChatSession(patch = {}) {
     updatedAt: new Date().toISOString(),
   });
   state.chatTranscriptCache.entries = entries.slice(-MAX_CHAT_TRANSCRIPT_CACHE);
-  persistChatTranscriptCache();
+  scheduleChatTranscriptCachePersistence();
 }
 
 function preserveActiveChatStreamSnapshot(sessionId = state.chatSessionId || state.pendingChatSessionId) {

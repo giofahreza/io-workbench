@@ -878,7 +878,7 @@ function sidebarSessionStatus(session) {
   return normalizeSidebarSessionStatus(live?.status || session.status || (session.pending ? "pending" : ""));
 }
 
-function rememberSidebarSessionStatus(payload = {}) {
+function rememberSidebarSessionStatus(payload = {}, options = {}) {
   const sessionId = payload.sessionId || payload.id || "";
   if (!sessionId) return;
   const status = normalizeSidebarSessionStatus(payload.status);
@@ -888,8 +888,10 @@ function rememberSidebarSessionStatus(payload = {}) {
     provider: payload.provider || "",
     updatedAt: new Date().toISOString(),
   };
-  renderSidebarProjects();
-  renderPinnedSidebarSessions();
+  if (options.render !== false) {
+    renderSidebarProjects();
+    renderPinnedSidebarSessions();
+  }
 }
 
 function sidebarSessionCardHtml(session, options = {}) {

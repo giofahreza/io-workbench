@@ -178,11 +178,11 @@
 
 #chat-output .chat-line-assistant .chat-line-actions {
   display: flex;
-  align-self: flex-end;
+  grid-column: 2;
+  grid-row: 3;
   align-items: center;
   justify-content: flex-end;
   min-height: 24px;
-  margin-top: 1px;
   opacity: 0.58;
   transition: opacity 120ms ease;
 }
@@ -251,7 +251,7 @@
 }
 
 #chat-output .chat-line-user .chat-line-text {
-  white-space: pre-wrap;
+  white-space: normal;
   word-break: break-word;
 }
 
@@ -350,9 +350,9 @@
 
 /* Assistant content replies fill the body left-aligned. */
 #chat-output .chat-line-assistant {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   gap: 2px;
   align-self: stretch;
   width: 100%;
@@ -365,9 +365,17 @@
 }
 
 #chat-output .chat-line-assistant .chat-line-text {
-  white-space: pre-wrap;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  min-width: 0;
+  white-space: normal;
   word-break: break-word;
   width: 100%;
+}
+
+#chat-output .chat-line-assistant > .chat-response-header {
+  grid-column: 1 / -1;
+  grid-row: 1;
 }
 
 #chat-output .chat-line-text p,
