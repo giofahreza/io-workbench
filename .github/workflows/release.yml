@@ -505,9 +505,9 @@ jobs:
           export IOWB_ANDROID_KEYSTORE_PATH="$key_store"
 
           version_name="${TAG#v}"
-          # The run number is monotonic within this workflow. Its offset is
-          # above the historic source versionCode (41), preserving upgrades.
-          version_code="$((100000 + GITHUB_RUN_NUMBER))"
+          # Stay above the manually distributed versionCode 101003 as well as
+          # prior workflow builds; the run number is monotonic per workflow.
+          version_code="$((102000 + GITHUB_RUN_NUMBER))"
           gradle -p apps/mobile :androidApp:assembleRelease \
             -Piowb.android.enabled=true \
             -Piowb.termuxRuntimeManifest="$IOWB_TERMUX_RUNTIME_MANIFEST" \
