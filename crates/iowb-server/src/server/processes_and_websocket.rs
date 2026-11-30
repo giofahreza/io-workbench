@@ -248,6 +248,7 @@ async fn handle_ws_command(
             session_id,
             model,
             effort,
+            effort_override,
             mode,
             thinking,
             fast,
@@ -283,6 +284,22 @@ async fn handle_ws_command(
             });
             if inherit_native { model = None; }
             let mut problem = native_model_problem(runtime, model.as_deref());
+            if let Some(value) = effort_override.as_deref()
+                && (runtime != ChatRuntime::NativeCli
+                    || !matches!(provider, Provider::Codex | Provider::Claude)
+                    || !match provider {
+                        Provider::Codex => matches!(value, "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"),
+                        Provider::Claude => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
+                        _ => false,
+                    })
+            {
+                problem = Some(chat_setup_problem(
+                    "chat_effort_unavailable",
+                    "This effort override is unavailable for the selected chat route.",
+                    "recheck",
+                    None,
+                ));
+            }
             if let Some(session) = session_id
                 .as_deref()
                 .and_then(|id| state.storage.get_session_summary(id).ok().flatten())
@@ -299,6 +316,21 @@ async fn handle_ws_command(
                 let mut catalog = chat_route_catalog(state, &user.id, provider, runtime, true).await;
                 apply_imported_chat_catalog(&mut catalog, imported.as_ref());
                 problem = catalog.get("problem").filter(|v| !v.is_null()).cloned();
+                if problem.is_none()
+                    && let Some(requested) = effort_override.as_deref()
+                    && let Some(levels) = catalog["models"].as_array().and_then(|models| {
+                        models.iter().find(|option| option["value"].as_str() == Some(model.as_deref().unwrap_or("")))
+                            .and_then(|option| option["supportedEfforts"].as_array())
+                    })
+                    && !levels.iter().any(|level| level.as_str() == Some(requested))
+                {
+                    problem = Some(chat_setup_problem(
+                        "chat_effort_unavailable",
+                        "The selected model does not advertise this effort level. Recheck and select a supported level.",
+                        "recheck",
+                        None,
+                    ));
+                }
                 if problem.is_none() {
                     let stored = session_id
                         .as_deref()
@@ -360,6 +392,7 @@ async fn handle_ws_command(
             } else {
                 (model, effort, mode, thinking)
             };
+            let effort = effort_override.or(effort);
             let fast = if inherit_native { None } else { fast };
             let direct_ai_config = (runtime == ChatRuntime::IoGateway)
                 .then(|| direct_ai_runtime_config_for_user(state, &user.id, provider))

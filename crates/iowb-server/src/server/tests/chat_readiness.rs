@@ -287,6 +287,7 @@ async fn mismatch_event_preserves_request_identity_and_creates_retryable_draft()
                 session_id: Some(id.clone()),
                 model: Some(" COD:gpt-test ".into()),
                 effort: None,
+                effort_override: None,
                 mode: None,
                 thinking: None,
                 fast: None,

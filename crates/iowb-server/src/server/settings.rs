@@ -621,6 +621,20 @@ fn is_io_gateway_model(model: &str) -> bool {
         )
 }
 
+async fn cached_codex_model_efforts() -> serde_json::Map<String, Value> {
+    let Some(home) = codex_configuration_dir() else { return Default::default(); };
+    let Some(content) = read_text_path(&home.join("models_cache.json")).await else { return Default::default(); };
+    let Ok(root) = serde_json::from_str::<Value>(&content) else { return Default::default(); };
+    root.get("models").and_then(Value::as_array).into_iter().flatten().filter_map(|model| {
+        let name = model.get("slug")?.as_str()?;
+        let levels = model.get("supported_reasoning_levels")?.as_array()?.iter()
+            .filter_map(|item| item.get("effort").and_then(Value::as_str))
+            .filter(|effort| matches!(*effort, "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+            .map(|effort| Value::String(effort.to_string())).collect::<Vec<_>>();
+        Some((name.to_string(), Value::Array(levels)))
+    }).collect()
+}
+
 async fn cached_codex_models() -> Vec<String> {
     let Some(home) = codex_configuration_dir() else {
         return Vec::new();

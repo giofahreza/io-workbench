@@ -966,6 +966,7 @@ impl App {
             session_id: Some(session.id.clone()),
             model: session.model.clone(),
             effort: session.effort.clone(),
+            effort_override: None,
             mode: session.mode.clone(),
             thinking: session.thinking,
             fast: session.fast,

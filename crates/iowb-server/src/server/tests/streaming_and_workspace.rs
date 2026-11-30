@@ -372,6 +372,7 @@
                 session_id: Some(session_id.to_string()),
                 model: Some("cod:gpt-5.6-sol".to_string()),
                 effort: None,
+                effort_override: None,
                 mode: None,
                 thinking: None,
                 fast: None,

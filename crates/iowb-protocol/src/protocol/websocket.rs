@@ -38,6 +38,8 @@ pub enum WsClientCommand {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, rename = "effortOverride", skip_serializing_if = "Option::is_none")]
+        effort_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

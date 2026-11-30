@@ -209,9 +209,14 @@ fn apply_imported_chat_catalog(catalog: &mut Value, imported: Option<&SessionSum
         catalog["readiness"]["authState"] = serde_json::json!("configured_unverified");
     }
     if catalog["ready"] == true && let Some(models) = catalog["models"].as_array_mut() {
+        let efforts = imported.and_then(|session| session.model.as_deref()).and_then(|model| {
+            models.iter().find(|item| item["value"].as_str() == Some(model))
+                .and_then(|item| item.get("supportedEfforts")).cloned()
+        });
         models.retain(|model| model["value"].as_str() != Some(""));
         let provider = if imported.is_some_and(|session| session.provider == Provider::Claude) { "Claude" } else { "Codex" };
         models.insert(0, serde_json::json!({"value": "", "label": format!("Keep native {provider} session settings")}));
+        if let Some(efforts) = efforts { models[0]["supportedEfforts"] = efforts; }
     }
 }
 
@@ -459,8 +464,18 @@ async fn chat_route_catalog_with_status(
     } else {
         values.clear();
     }
+    if runtime == ChatRuntime::NativeCli && provider == Provider::Codex {
+        let efforts = cached_codex_model_efforts().await;
+        let default_model = configured_codex_model().await;
+        for item in &mut values {
+            let model = item["value"].as_str().filter(|value| !value.is_empty()).or(default_model.as_deref());
+            if let Some(levels) = model.and_then(|model| efforts.get(model)) {
+                item["supportedEfforts"] = levels.clone();
+            }
+        }
+    }
     serde_json::json!({ "success": true, "provider": provider.as_str(), "runtime": runtime,
         "ready": problem.is_none(), "readiness": status, "problem": problem,
-        "gatewayAvailable": gateway_available, "models": values,
+        "gatewayAvailable": gateway_available, "models": values, "effortOverrideVersion": 1,
         "verification": if runtime == ChatRuntime::IoGateway { "Catalog connectivity checked; individual model execution is not verified." } else { "Local CLI status; provider credentials can expire." } })
 }
