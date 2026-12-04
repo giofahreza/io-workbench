@@ -601,17 +601,59 @@ async fn delete_session(
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<Json<Value>> {
     validate_session_id(&session_id)?;
+    let delete_started = std::time::Instant::now();
+    let initial_session = state.sessions.get(&session_id).await?;
+    let admission_started = std::time::Instant::now();
+    let _admission = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        state.lock_agent_admission(initial_session.provider, &session_id),
+    )
+    .await
+    .map_err(|_| {
+        ServerError::new(
+            StatusCode::CONFLICT,
+            "Chat is starting another turn; it was not deleted. Retry when startup finishes.",
+        )
+    })?;
+    let admission_wait_ms = admission_started.elapsed().as_millis() as u64;
     let session = state.sessions.get(&session_id).await?;
-    if session.active {
-        let _ = state
+    let runtime_running = state
+        .agents
+        .is_running(session.provider, &session_id)
+        .await;
+    let stop_started = std::time::Instant::now();
+    if session.active || runtime_running {
+        state
             .abort_agent_session(session.provider, &session_id)
-            .await;
+            .await?;
+        if !state
+            .agents
+            .wait_until_stopped(session.provider, &session_id, std::time::Duration::from_secs(5))
+            .await
+        {
+            return Err(ServerError::new(
+                StatusCode::CONFLICT,
+                "Chat is still stopping; it was not deleted. Retry when stopping finishes.",
+            ));
+        }
     }
+    let stop_wait_ms = stop_started.elapsed().as_millis() as u64;
+    let storage_delete_started = std::time::Instant::now();
     let deleted = state.sessions.delete(&session_id).await?;
-    state.ws_hub.publish(WsServerEvent::ActiveSessions {
-        sessions: state.sessions.list_active().await,
-    });
-    publish_projects(&state).await;
+    let storage_delete_ms = storage_delete_started.elapsed().as_millis() as u64;
+    state
+        .ws_hub
+        .publish(WsServerEvent::SessionDeleted {
+            session_id: session_id.clone(),
+        });
+    tracing::info!(
+        session_id = %session_id,
+        admission_wait_ms,
+        stop_wait_ms,
+        storage_delete_ms,
+        elapsed_ms = delete_started.elapsed().as_millis() as u64,
+        "deleted chat session"
+    );
     Ok(Json(serde_json::json!({
         "success": true,
         "session": deleted,

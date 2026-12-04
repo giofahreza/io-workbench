@@ -111,6 +111,7 @@ const state = {
   auth: null,
   projects: [],
   sessions: [],
+  deletingChatSessions: new Set(),
   settings: null,
   metrics: null,
   dbConnections: [],

@@ -33,6 +33,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
   const sockets = [];
   const clientMessages = [];
   const gates = new Map();
+  let deleteStatus = 200;
   const session = {
     id: 'scroll-regression', provider, title: 'Synthetic scroll regression',
     projectPath: '/synthetic/project', messageCount: 60, active: false,
@@ -79,6 +80,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
     };
     requests.push(entry);
     let body = {};
+    let responseStatus = 200;
     let gateKind = '';
     const requestSessionId = decodeURIComponent(url.pathname.match(/\/sessions\/([^/]+)\/(?:snapshot|messages)$/)?.[1] || session.id);
     const conversation = conversations.get(requestSessionId) || { session, messages };
@@ -111,6 +113,11 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
     } else if (url.pathname.endsWith('/draft')) body = { content: '' };
     else if (url.pathname.endsWith('/prompts')) body = { prompts: [], hasMore: false };
     else if (url.pathname.endsWith('/sessions')) body = { sessions: [...conversations.values()].map(value => ({ ...value.session })) };
+    else if (request.method() === 'DELETE' && /^\/api\/sessions\/[^/]+$/.test(url.pathname)) {
+      body = { success: deleteStatus < 400 };
+      responseStatus = deleteStatus;
+      gateKind = 'delete';
+    }
     else if (url.pathname === '/api/settings') body = { settings: [] };
     else if (url.pathname === '/api/settings/sidebar-active-sessions') body = { pinnedSessions: [], initialized: true };
     // Serialize at request time, not release time, to model a legitimately stale
@@ -119,7 +126,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
     const gate = gates.get(`${gateKind}:${requestSessionId}`) || gates.get(gateKind);
     if (gate) await gate.promise;
     entry.completedAt = Date.now();
-    await route.fulfill({ status: 200, contentType: 'application/json', body: serialized });
+    await route.fulfill({ status: responseStatus, contentType: 'application/json', body: serialized });
   });
   await page.addInitScript(({ autoScroll }) => {
     localStorage.setItem('iowb.lastView', 'chat');
@@ -146,6 +153,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
       conversations.set(id, conversation);
       return conversation;
     },
+    setDeleteStatus(status) { deleteStatus = status; },
     send(payload) {
       assert.ok(sockets.length > 0, 'application websocket is connected');
       for (const socket of sockets) socket.send(JSON.stringify({

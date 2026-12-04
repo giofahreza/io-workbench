@@ -913,13 +913,14 @@ function sidebarSessionCardHtml(session, options = {}) {
   const displayTokens = formatSessionDisplayTokenUsage(session);
   const displayTokensTitle = sessionDisplayTokenUsageTitle(session);
   const pending = session.pending ? "true" : "false";
+  const deleting = state.deletingChatSessions?.has(session.id) === true;
   const status = sidebarSessionStatus(session);
-  const statusLabel = status === "running" ? "Running" : status === "completed" ? "Completed" : status === "failed" ? "Failed" : "";
+  const statusLabel = deleting ? "Deleting" : status === "running" ? "Running" : status === "completed" ? "Completed" : status === "failed" ? "Failed" : "";
   const projectLabel = showProject
     ? (options.projectName || session.projectName || projectPath || "")
     : "";
-  return `<article class="sidebar-history-item${isActive ? " active" : ""}${pinned ? " pinned" : ""}${reorderable ? " pinned-reorderable" : ""}${status ? ` is-${escapeHtml(status)}` : ""}" data-sidebar-session-card="${escapeHtml(session.id)}" data-sidebar-card-provider="${escapeHtml(cli)}" data-sidebar-card-project-path="${escapeHtml(projectPath)}"${reorderable ? ` data-sidebar-pinned-key="${escapeHtml(pinKey)}"` : ""} data-pending="${pending}" data-status="${escapeHtml(status)}">
-    <button type="button" class="sidebar-history-main" data-sidebar-session="${escapeHtml(session.id)}" data-sidebar-provider="${escapeHtml(cli)}" data-sidebar-project-path="${escapeHtml(projectPath)}" data-pending="${pending}">
+  return `<article class="sidebar-history-item${isActive ? " active" : ""}${pinned ? " pinned" : ""}${reorderable ? " pinned-reorderable" : ""}${deleting ? " is-deleting" : ""}${status ? ` is-${escapeHtml(status)}` : ""}" data-sidebar-session-card="${escapeHtml(session.id)}" data-sidebar-card-provider="${escapeHtml(cli)}" data-sidebar-card-project-path="${escapeHtml(projectPath)}"${reorderable ? ` data-sidebar-pinned-key="${escapeHtml(pinKey)}"` : ""} data-pending="${pending}" data-status="${escapeHtml(deleting ? "deleting" : status)}">
+    <button type="button" class="sidebar-history-main" data-sidebar-session="${escapeHtml(session.id)}" data-sidebar-provider="${escapeHtml(cli)}" data-sidebar-project-path="${escapeHtml(projectPath)}" data-pending="${pending}"${deleting ? " disabled aria-busy=\"true\"" : ""}>
       <div class="session-title-row">
         ${status ? `<span class="session-status-icon" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}"></span>` : ""}
         <div class="session-title">${escapeHtml(title)}</div>
@@ -939,8 +940,8 @@ function sidebarSessionCardHtml(session, options = {}) {
     ${reorderable ? `<button type="button" class="pinned-session-drag-handle" data-sidebar-pinned-drag-handle="${escapeHtml(pinKey)}" aria-label="Drag to reorder ${escapeHtml(title)}" title="Drag to reorder" aria-keyshortcuts="ArrowUp ArrowDown">
       <i></i><i></i><i></i><i></i><i></i><i></i>
     </button>` : ""}
-    <button type="button" class="session-pin icon-button${pinned ? " active" : ""}" data-sidebar-session-pin="${escapeHtml(session.id)}" data-sidebar-project-path="${escapeHtml(projectPath)}" data-sidebar-provider="${escapeHtml(cli)}" aria-label="${pinned ? "Unpin chat session" : "Pin chat session"}" title="${pinned ? "Unpin chat session" : "Pin chat session"}" data-symbol="pin"></button>
-    ${reorderable ? "" : `<button type="button" class="session-delete icon-button" data-sidebar-session-delete="${escapeHtml(session.id)}" data-sidebar-project-path="${escapeHtml(projectPath)}" aria-label="Delete chat session" title="Delete chat session" data-symbol="trash"></button>`}
+    <button type="button" class="session-pin icon-button${pinned ? " active" : ""}" data-sidebar-session-pin="${escapeHtml(session.id)}" data-sidebar-project-path="${escapeHtml(projectPath)}" data-sidebar-provider="${escapeHtml(cli)}" aria-label="${deleting ? "Deleting chat session" : pinned ? "Unpin chat session" : "Pin chat session"}" title="${deleting ? "Deleting…" : pinned ? "Unpin chat session" : "Pin chat session"}" data-symbol="pin"${deleting ? " disabled" : ""}></button>
+    ${reorderable ? "" : `<button type="button" class="session-delete icon-button${deleting ? " is-loading" : ""}" data-sidebar-session-delete="${escapeHtml(session.id)}" data-sidebar-project-path="${escapeHtml(projectPath)}" aria-label="${deleting ? "Deleting chat session" : "Delete chat session"}" title="${deleting ? "Deleting…" : "Delete chat session"}" data-symbol="${deleting ? "refresh" : "trash"}"${deleting ? " disabled aria-busy=\"true\"" : ""}></button>`}
   </article>`;
 }
 
@@ -1046,12 +1047,21 @@ async function deleteChatSession(sessionId, projectPath = "", button = null) {
     return;
   }
 
-  await withButtonLoading(button, () => api(`/api/sessions/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  }));
-  removeLocal();
-  await loadProjects().catch(() => {});
-  showToast("Chat session deleted", "ok");
+  if (state.deletingChatSessions.has(id)) return;
+  state.deletingChatSessions.add(id);
+  renderSidebarProjects();
+  renderSidebarSessions();
+  try {
+    await withButtonLoading(button, () => api(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }));
+    removeLocal();
+    showToast("Chat session deleted", "ok");
+  } finally {
+    state.deletingChatSessions.delete(id);
+    renderSidebarProjects();
+    renderSidebarSessions();
+  }
 }
 
 function sessionContextMenuHtml(session, projectPath = "") {

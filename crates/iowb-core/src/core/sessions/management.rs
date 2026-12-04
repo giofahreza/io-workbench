@@ -57,18 +57,17 @@ impl SessionManager {
         if session.external {
             self.storage
                 .tombstone_session(session_id, session.provider)?;
-        } else if self.storage.is_session_fork_destination(session_id)? {
-            if let Some(native_session_id) = session.native_session_id.as_deref() {
-                self.storage
-                    .tombstone_session(native_session_id, session.provider)?;
-            }
         }
+        if let Some(native_session_id) = session.native_session_id.as_deref() {
+            self.storage
+                .tombstone_session(native_session_id, session.provider)?;
+        }
+        let mut sessions = self.sessions.write().await;
         if !self.storage.delete_session(session_id)? {
             if !session.external {
                 return Err(CoreError::SessionNotFound(session_id.to_string()));
             }
         }
-        let mut sessions = self.sessions.write().await;
         sessions.remove(session_id);
         Ok(session)
     }
