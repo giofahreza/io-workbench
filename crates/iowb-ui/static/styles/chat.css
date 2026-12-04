@@ -94,8 +94,8 @@
 #chat-slash-commands button:focus-visible { background: var(--panel-soft, var(--line)); }
 
 .prompt-config-panel {
-  width: min(896px, 100%);
-  margin: 0 auto 7px;
+  width: 100%;
+  margin: 0 0 7px;
   padding: 9px;
   border: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
   border-radius: 10px;
@@ -186,6 +186,49 @@
   margin: 0 0 7px;
 }
 
+.prompt-config-actions .chat-route-row,
+.prompt-config-actions .chat-fast-control-row {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  margin: 0;
+  padding: 0;
+}
+
+.prompt-config-actions .chat-route-row select {
+  width: auto;
+  max-width: 13rem;
+}
+
+.prompt-config-actions .chat-display-setting {
+  display: inline-flex;
+  flex: 0 0 max-content;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  border: 1px solid color-mix(in srgb, var(--line) 78%, transparent);
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: color-mix(in srgb, var(--panel-soft) 86%, transparent);
+  color: var(--text);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.prompt-config-actions .chat-display-setting:has(input:focus-visible) {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  outline-offset: 1px;
+}
+
+.prompt-config-actions .chat-display-setting input {
+  flex: 0 0 15px;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 .chat-fast-control {
   display: inline-flex;
   align-items: center;
@@ -267,24 +310,6 @@
   font-size: 12px;
 }
 
-.chat-fast-copy small,
-.chat-fast-hint {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.chat-fast-control.active .chat-fast-copy small {
-  color: color-mix(in srgb, #f59e0b 76%, var(--text));
-  font-weight: 700;
-}
-
-.chat-fast-hint {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .chat-controls label span,
 .file-editor-pane label span,
 .files-sidebar label span {
@@ -294,6 +319,7 @@
 .prompt-config-actions {
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 3px;
   min-width: 0;
   overflow-x: auto;
@@ -338,11 +364,11 @@
 .composer-input-row {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 38px 38px;
+  grid-template-columns: minmax(0, 1fr) repeat(2, 38px);
   align-items: end;
   gap: 4px;
-  width: min(896px, 100%);
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   /* The slash-command menu opens above this row and must remain clickable. */
   overflow: visible;
   border: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
@@ -354,6 +380,10 @@
   transition:
     border-color 200ms ease,
     box-shadow 200ms ease;
+}
+
+.composer-input-row.is-running {
+  grid-template-columns: minmax(0, 1fr) repeat(3, 38px);
 }
 
 .composer-input-row:focus-within {
@@ -487,6 +517,21 @@
 @media (min-width: 640px) {
   .chat-composer {
     padding: 12px 16px 20px;
+  }
+
+  .composer-input-row {
+    grid-template-columns: minmax(0, 1fr) repeat(2, 42px);
+  }
+
+  .composer-input-row.is-running {
+    grid-template-columns: minmax(0, 1fr) repeat(3, 42px);
+  }
+
+  .composer-input-row .icon-button {
+    width: 42px;
+    min-width: 42px;
+    height: 42px;
+    min-height: 42px;
   }
 
   .composer-input-row textarea {

@@ -19,12 +19,23 @@ test('explicit display preferences update live sections without replacing or fet
         await f.startStream('### Thinking\n\nKeep these thoughts.\n\n### exec / Parameters\n\n'
           + 'Command parameters.\n\n### Response\n\nVisible answer.');
         const snapshots = f.snapshots().length;
+        await f.page.locator('#prompt-config-toggle').click();
+        assert.equal(await f.page.locator('#chat-session-config').count(), 0);
+        assert.equal(await f.page.locator('#chat-session-config-modal').count(), 0);
+        assert.equal(await f.page.locator('#chat-thinking-toggle').count(), 0);
+        assert.equal(await f.page.locator('[data-chat-display-setting]').count(), 3);
+        assert.ok(await f.page.locator('[data-chat-display-setting]').evaluateAll(inputs => inputs.every(input =>
+          input.closest('.prompt-config-actions') !== null)));
         await f.page.evaluate(() => {
           window.__settingsRow = chatStream.node;
           window.__settingsThinking = chatStream.text.querySelector('details.thinking-section');
           window.__settingsParameters = chatStream.text.querySelector('details.exec-parameters');
-          showChatSessionConfigModal();
+          state.preferences.chatThinking = true;
+          applyPreferences();
         });
+        assert.deepEqual(await f.page.evaluate(() => ({
+          thinkingPreference: state.preferences.chatThinking, thinkingValue: chatThinkingValue(),
+        })), { thinkingPreference: false, thinkingValue: false });
         await f.page.locator('[data-chat-display-setting="expandThinking"]').uncheck();
         await f.page.locator('[data-chat-display-setting="expandParameters"]').uncheck();
         assert.deepEqual(await f.page.evaluate(() => ({

@@ -1,4 +1,4 @@
-const APP_VERSION = "20261130-chat-performance-01";
+const APP_VERSION = "20261204-prompt-actions-display-settings-01";
 const CACHE_NAME = `io-workbench-web-${APP_VERSION}`;
 const CORE_ASSETS = [
   "/",

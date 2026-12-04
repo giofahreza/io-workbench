@@ -7,18 +7,18 @@
     <meta name="theme-color" content="#080a0f" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/styles.css?v=20261130-chat-performance-01" />
+    <link rel="stylesheet" href="/styles.css?v=20261204-prompt-actions-display-settings-01" />
   </head>
   <body class="auth-pending">
     <div class="brand-loader" data-brand-loader role="status" aria-live="polite" aria-label="Opening io-workbench">
       <div class="brand-loader__inner">
-        <img class="brand-loader__mark" src="/brand-loader.svg?v=20261130-chat-performance-01" alt="" />
+        <img class="brand-loader__mark" src="/brand-loader.svg?v=20261204-prompt-actions-display-settings-01" alt="" />
         <span class="brand-loader__label">Connecting to workbench</span>
       </div>
     </div>
     <aside class="sidebar">
       <div class="brand">
-          <img class="brand-signal" src="/icon.svg?v=20261130-chat-performance-01" alt="" />
+          <img class="brand-signal" src="/icon.svg?v=20261204-prompt-actions-display-settings-01" alt="" />
         <span>
           <strong>io-workbench</strong>
           <small class="brand-status status" aria-label="Connection status">
@@ -58,7 +58,7 @@
     <main class="workspace">
       <section id="auth-panel" class="panel auth-panel hidden">
         <div class="auth-card">
-          <img class="auth-logo" src="/icon.svg?v=20261130-chat-performance-01" alt="" />
+          <img class="auth-logo" src="/icon.svg?v=20261204-prompt-actions-display-settings-01" alt="" />
           <h2 id="auth-title">Setup</h2>
           <p id="auth-description">Create or enter your io-workbench credentials.</p>
           <form id="auth-form" class="auth-form">
@@ -233,10 +233,6 @@
             <button id="chat-jump-latest" class="chat-jump-latest icon-button" type="button" aria-label="Go to latest message" title="Go to latest message" data-symbol="arrow-down"></button>
           </div>
           <form id="chat-form" class="chat-composer">
-            <div class="chat-route-row">
-              <label>Chat route <select id="chat-route"><option value="">Server default for new chat</option><option value="native_cli">Use Native CLI</option><option value="io_gateway">Use IO Gateway</option></select></label>
-              <small id="chat-route-status" aria-live="polite"></small>
-            </div>
             <div id="chat-provider-readiness" class="chat-setup-card hidden" role="status"></div>
             <div id="prompt-config-panel" class="prompt-config-panel hidden" aria-label="Prompt config">
               <div class="chat-config-provider-picker" role="group" aria-label="CLI">
@@ -279,34 +275,46 @@
                   </select>
                 </label>
               </div>
-              <div class="chat-fast-control-row">
-                <label class="chat-fast-control" title="Request Fast priority processing for Codex; the service decides the tier actually used">
-                  <input id="chat-fast-toggle" type="checkbox" />
-                  <span class="chat-fast-switch" aria-hidden="true"><span></span></span>
-                  <span class="chat-fast-copy">
-                    <strong>Fast priority</strong>
-                    <small id="chat-fast-status">Off</small>
-                  </span>
-                </label>
-                <span class="chat-fast-hint">Requested tier; actual availability may vary.</span>
-              </div>
               <div class="prompt-config-actions" aria-label="Prompt tools">
+                <div class="chat-route-row">
+                  <select id="chat-route" aria-label="Chat route"><option value="">Server default for new chat</option><option value="native_cli">Use Native CLI</option><option value="io_gateway">Use IO Gateway</option></select>
+                </div>
+                <div class="chat-fast-control-row">
+                  <label class="chat-fast-control" title="Request Fast processing for Codex; the service decides the tier actually used">
+                    <input id="chat-fast-toggle" type="checkbox" />
+                    <span class="chat-fast-switch" aria-hidden="true"><span></span></span>
+                    <span class="chat-fast-copy">
+                      <strong>Fast</strong>
+                    </span>
+                  </label>
+                </div>
+                <label class="chat-display-setting">
+                  <input type="checkbox" data-chat-display-setting="expandThinking" />
+                  <span>Auto expand thinking</span>
+                </label>
+                <label class="chat-display-setting">
+                  <input type="checkbox" data-chat-display-setting="expandParameters" />
+                  <span>Auto expand parameters</span>
+                </label>
+                <label class="chat-display-setting">
+                  <input type="checkbox" data-chat-display-setting="autoScrollToBottom" />
+                  <span>Auto scroll to bottom</span>
+                </label>
                 <button id="chat-upload-images" class="icon-button" type="button" aria-label="Attach images" title="Attach images" data-symbol="image-plus"></button>
                 <span id="chat-image-count" class="prompt-image-count" aria-live="polite">0</span>
                 <button id="clear-chat-images" class="icon-button" type="button" aria-label="Clear images" title="Clear images" data-symbol="trash"></button>
                 <button id="prompt-history-prev" class="icon-button" type="button" aria-label="Previous prompt" title="Previous prompt" data-symbol="chevron-up"></button>
                 <button id="prompt-history-next" class="icon-button" type="button" aria-label="Next prompt" title="Next prompt" data-symbol="chevron-down"></button>
                 <button id="clear-chat" class="icon-button is-empty" type="button" aria-label="Clear input" title="Clear input" data-symbol="close"></button>
-                <button id="chat-thinking-toggle" class="icon-button" type="button" aria-label="Enable thinking" title="Enable thinking" data-symbol="thinking-off"></button>
                 <button id="reload-chat-session" class="icon-button" type="button" aria-label="Reload chat" title="Reload chat" data-symbol="refresh"></button>
                 <button id="compact-chat-session" class="icon-button" type="button" aria-label="Compact context" title="Compact context" data-symbol="sparkles"></button>
-                <button id="chat-session-config" class="icon-button" type="button" aria-label="Chat config" title="Chat config" data-symbol="settings-2"></button>
               </div>
             </div>
             <div class="composer-input-row">
               <div id="chat-slash-commands" role="listbox" aria-label="Chat commands" hidden></div>
               <textarea id="chat-prompt" class="chat-input-placeholder" rows="1" placeholder="Ask the agent, or / for commands" title="Focus chat prompt (Alt+I)" aria-keyshortcuts="Alt+i" aria-controls="chat-slash-commands" aria-expanded="false"></textarea>
               <button id="prompt-config-toggle" class="icon-button" type="button" aria-label="Prompt config" title="Prompt config" data-symbol="flask-conical" aria-expanded="false" aria-controls="prompt-config-panel"></button>
+              <button id="chat-stop" class="icon-button hidden" type="button" aria-label="Stop response" title="Stop response" data-symbol="stop"></button>
               <button id="chat-submit" type="submit" class="primary-action icon-button" aria-label="Send" title="Send" data-symbol="send"></button>
             </div>
             <div class="composer-tools">
@@ -985,6 +993,6 @@
     </nav>
     <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-    <script src="/app.js?v=20261130-chat-performance-01" defer></script>
+    <script src="/app.js?v=20261204-prompt-actions-display-settings-01" defer></script>
   </body>
 </html>

@@ -323,7 +323,7 @@ function normalizeSessionControls(raw, local = false) {
   if (model.found) controls.model = String(model.value ?? "").trim();
   if (effort.found) controls.effort = normalizeChatEffort(effort.value);
   if (mode.found) controls.mode = normalizeChatMode(mode.value);
-  if (thinking.found) controls.thinking = normalizeChatThinking(thinking.value);
+  if (thinking.found) controls.thinking = false;
   if (fast.found) controls.fast = normalizeChatFast(fast.value);
   return controls;
 }
@@ -365,7 +365,7 @@ function chatEffortValue() {
 }
 
 function chatThinkingValue() {
-  return normalizeChatThinking(state.preferences.chatThinking);
+  return false;
 }
 
 function chatFastValue() {
@@ -386,21 +386,19 @@ function updateChatFastControl() {
   const isCodex = chatCliValue() === "codex";
   const requested = isCodex && normalizeChatFast(state.preferences.chatFast);
   const label = !isCodex
-    ? "Fast priority requests are available only for Codex"
+    ? "Fast is available only for Codex"
     : requested
-      ? "Disable Fast priority request"
-      : "Enable Fast priority request";
+      ? "Turn off Fast"
+      : "Turn on Fast";
   document.querySelectorAll("#chat-fast-toggle, [data-chat-fast-setting]").forEach((toggle) => {
     toggle.checked = requested;
     toggle.disabled = !isCodex;
     toggle.setAttribute("aria-label", label);
-    const control = toggle.closest(".chat-fast-control, .chat-session-config-fast");
+    const control = toggle.closest(".chat-fast-control");
     control?.classList.toggle("active", requested);
     control?.setAttribute("title", `${label}; the service decides the tier actually used`);
   });
   const statusText = isCodex ? (requested ? "Requested" : "Off") : "Codex only";
-  const inlineStatus = qs("#chat-fast-status");
-  if (inlineStatus) inlineStatus.textContent = statusText;
   document.querySelectorAll("[data-chat-fast-setting-status]").forEach((status) => {
     status.textContent = statusText;
   });
@@ -501,9 +499,6 @@ function renderChatReadiness(body) {
     route.disabled = body.pinned === true || Boolean(existing?.runtime);
     route.value = route.disabled ? body.runtime : state.newChatRuntime || "";
   }
-  const label = body.runtime === "io_gateway" ? "IO Gateway" : "Native CLI";
-  const status = qs("#chat-route-status");
-  if (status) status.textContent = `${body.pinned || existing?.runtime ? "Pinned: " : "Selected: "}${label}${body.ready === true ? (body.readiness?.authState === "configured_unverified" && body.runtime === "native_cli" ? " · authentication unverified" : " · ready") : " · setup needed"}`;
   const card = qs("#chat-provider-readiness");
   if (!card) return;
   card.classList.toggle("hidden", body.ready === true);
@@ -632,7 +627,7 @@ function loadSessionOverridesIntoState(sessionId, session = null) {
   state.preferences.chatModel = next.model;
   state.preferences.chatEffort = next.effort;
   state.preferences.chatMode = next.mode;
-  state.preferences.chatThinking = next.thinking;
+  state.preferences.chatThinking = false;
   state.preferences.chatFast = next.fast;
   const effortSelect = qs("#chat-effort");
   if (effortSelect) effortSelect.value = next.effort;
@@ -692,7 +687,7 @@ function applyPreferences() {
   state.preferences.chatModel = String(state.preferences.chatModel ?? "").trim();
   state.preferences.chatEffort = normalizeChatEffort(state.preferences.chatEffort);
   state.preferences.chatMode = normalizeChatMode(state.preferences.chatMode);
-  state.preferences.chatThinking = normalizeChatThinking(state.preferences.chatThinking);
+  state.preferences.chatThinking = false;
   state.preferences.chatFast = normalizeChatFast(state.preferences.chatFast);
   savePreferences();
   document.body.classList.toggle("compact", !!state.preferences.compact);

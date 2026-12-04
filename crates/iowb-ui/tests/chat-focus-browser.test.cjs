@@ -28,11 +28,11 @@ test('Alt+I focuses the web chat prompt safely', { skip: !process.env.PLAYWRIGHT
         assert.deepEqual(await page.locator('#chat-prompt').evaluate(node => [node.value, node.selectionStart, node.selectionEnd]), ['Keep this draft', 2, 6]);
         assert.equal(await page.locator('#chat-output').evaluate(node => node.scrollTop), scrollTop);
         await page.keyboard.press('Alt+k');
-        assert.equal(await page.locator('#chat-session-config-modal').count(), 1);
+        assert.equal(await page.locator('#chat-session-config-modal').count(), 0);
         await page.evaluate(() => document.querySelector('#chat-prompt').blur());
         await page.keyboard.press('Alt+i');
-        assert.notEqual(await focused(), 'chat-prompt');
-        await page.evaluate(() => closeChatSessionConfigModal());
+        assert.equal(await focused(), 'chat-prompt');
+        await page.evaluate(() => document.querySelector('#chat-prompt').blur());
         await page.evaluate(() => {
           document.querySelector('#chat-prompt').disabled = true;
         });

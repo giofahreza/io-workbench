@@ -172,6 +172,10 @@ th {
     grid-template-columns: minmax(0, 1fr) 44px 44px;
   }
 
+  .composer-input-row.is-running {
+    grid-template-columns: minmax(0, 1fr) repeat(3, 44px);
+  }
+
   .composer-input-row textarea,
   .composer-input-row .icon-button,
   .composer-input-row .primary-action {

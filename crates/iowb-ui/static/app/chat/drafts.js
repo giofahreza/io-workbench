@@ -7,76 +7,40 @@ function togglePromptConfigPanel(force) {
   toggle.classList.toggle("active", open);
   toggle.setAttribute("aria-expanded", open ? "true" : "false");
   if (open) {
+    updateChatDisplaySettingControls();
     loadChatModelsIntoSelect(chatCliValue()).catch(() => {});
   }
 }
 
-function closeChatSessionConfigModal() {
-  qs("#chat-session-config-modal")?.remove();
+const CHAT_DISPLAY_SETTING_KEYS = Object.freeze([
+  "expandThinking",
+  "expandParameters",
+  "autoScrollToBottom",
+]);
+
+function updateChatDisplaySettingControls() {
+  const settings = chatDisplaySettings();
+  document.querySelectorAll("[data-chat-display-setting]").forEach((input) => {
+    const key = input.dataset.chatDisplaySetting;
+    if (CHAT_DISPLAY_SETTING_KEYS.includes(key)) input.checked = settings[key] === true;
+  });
 }
 
-function showChatSessionConfigModal() {
-  closeChatEditFromHerePicker();
-  closeChatSessionConfigModal();
-  const settings = chatDisplaySettings();
-  const fastRequested = chatFastValue();
-  const fastAvailable = chatCliValue() === "codex";
-  document.body.insertAdjacentHTML("beforeend", `<div id="chat-session-config-modal" class="chat-session-config-modal">
-    <section class="chat-session-config-dialog" role="dialog" aria-modal="true" aria-labelledby="chat-session-config-title">
-      <header>
-        <h3 id="chat-session-config-title">Chat config</h3>
-        <button type="button" class="icon-button" data-chat-session-config-close aria-label="Close" title="Close" data-symbol="close"></button>
-      </header>
-      <div class="chat-session-config-body">
-        <p class="chat-session-config-scope">${escapeHtml(chatDisplaySettingsScopeLabel())}</p>
-        <label class="chat-session-config-fast${fastRequested ? " active" : ""}" title="${fastAvailable ? "Request Fast priority processing for Codex; the service decides the tier actually used" : "Fast priority requests are available only for Codex"}">
-          <input type="checkbox" data-chat-fast-setting${fastRequested ? " checked" : ""}${fastAvailable ? "" : " disabled"} />
-          <span class="chat-session-config-fast-copy">
-            <strong>Fast priority</strong>
-            <small>Request lower latency; actual availability may vary.</small>
-          </span>
-          <span class="chat-session-config-fast-status" data-chat-fast-setting-status>${fastAvailable ? (fastRequested ? "Requested" : "Off") : "Codex only"}</span>
-        </label>
-        <label><input type="checkbox" data-chat-display-setting="expandThinking"${settings.expandThinking ? " checked" : ""} /> Auto expand thinking</label>
-        <label><input type="checkbox" data-chat-display-setting="expandParameters"${settings.expandParameters ? " checked" : ""} /> Auto expand parameters</label>
-        <label><input type="checkbox" data-chat-display-setting="autoScrollToBottom"${settings.autoScrollToBottom ? " checked" : ""} /> Auto scroll to bottom</label>
-      </div>
-    </section>
-  </div>`);
-  const modal = qs("#chat-session-config-modal");
-  modal?.addEventListener("click", (event) => {
-    if (event.target === modal) closeChatSessionConfigModal();
+function applyChatDisplaySetting(input) {
+  const setting = input?.dataset.chatDisplaySetting;
+  if (!CHAT_DISPLAY_SETTING_KEYS.includes(setting)) return;
+  const viewport = captureChatViewport();
+  const settings = { ...chatDisplaySettings(), [setting]: input.checked };
+  saveChatDisplaySettings(settings);
+  // Apply explicit preference changes to live output without fetching history.
+  const selector = setting === "expandThinking" ? "details.thinking-section"
+    : setting === "expandParameters" ? "details.exec-parameters" : "";
+  if (selector) chatOutputRoot()?.querySelectorAll(selector).forEach((section) => {
+    section.open = settings[setting];
   });
-  modal?.querySelectorAll("[data-chat-session-config-close]").forEach((button) => {
-    button.addEventListener("click", closeChatSessionConfigModal);
-  });
-  modal?.querySelectorAll("[data-chat-display-setting]").forEach((input) => {
-    input.addEventListener("change", () => {
-      const viewport = captureChatViewport();
-      const settings = {
-        expandThinking: modal.querySelector('[data-chat-display-setting="expandThinking"]')?.checked !== false,
-        expandParameters: modal.querySelector('[data-chat-display-setting="expandParameters"]')?.checked !== false,
-        autoScrollToBottom: modal.querySelector('[data-chat-display-setting="autoScrollToBottom"]')?.checked === true,
-      };
-      saveChatDisplaySettings(settings);
-      // Ordinary reconciliation preserves each disclosure's manual state.
-      // An explicit preference change applies locally to its own section kind,
-      // including live output, without replacing history or fetching a snapshot.
-      const setting = input.dataset.chatDisplaySetting;
-      const selector = setting === "expandThinking" ? "details.thinking-section"
-        : setting === "expandParameters" ? "details.exec-parameters" : "";
-      if (selector) chatOutputRoot()?.querySelectorAll(selector).forEach((section) => {
-        section.open = settings[setting];
-      });
-      if (setting === "autoScrollToBottom" && settings.autoScrollToBottom) scrollChatToBottom(true);
-      else restoreChatViewport(viewport);
-      updateChatJumpToLatestButton();
-    });
-  });
-  modal?.querySelector("[data-chat-fast-setting]")?.addEventListener("change", (event) => {
-    setChatFastRequested(event.currentTarget.checked);
-  });
-  updateChatFastControl();
+  if (setting === "autoScrollToBottom" && settings.autoScrollToBottom) scrollChatToBottom(true);
+  else restoreChatViewport(viewport);
+  updateChatJumpToLatestButton();
 }
 
 function chatOutputIsEmpty() {

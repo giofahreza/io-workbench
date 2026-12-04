@@ -860,9 +860,8 @@ mod tests {
         ));
         assert!(navigation.contains("function workspaceShortcutDirection(event)"));
         assert!(navigation.contains("function chatShortcutAction(event)"));
-        assert!(navigation.contains("event.code === \"KeyK\" || key === \"k\""));
         assert!(navigation.contains("event.code === \"ArrowDown\" || event.key === \"ArrowDown\""));
-        assert!(navigation.contains("showChatSessionConfigModal()"));
+        assert!(!navigation.contains("showChatSessionConfigModal"));
         assert!(navigation.contains("jumpToLatestChatMessage()"));
         assert!(navigation.contains("event.ctrlKey || event.metaKey"));
         assert!(navigation.contains("event.altKey || event.shiftKey"));

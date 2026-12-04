@@ -24,7 +24,6 @@ function chatShortcutAction(event) {
   if (event.isComposing || event.keyCode === 229) return "";
   const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
   if (event.code === "KeyI" || key === "i") return "focus-prompt";
-  if (event.code === "KeyK" || key === "k") return "open-config";
   if (event.code === "ArrowDown" || event.key === "ArrowDown") return "jump-latest";
   return "";
 }
@@ -37,20 +36,6 @@ function bindWorkspaceViewShortcuts() {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) focusChatPrompt().catch(showError);
-      return;
-    }
-    if (chatAction === "open-config") {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.repeat) return;
-      const openConfig = () => showChatSessionConfigModal();
-      if (activeView() === "chat") {
-        openConfig();
-      } else {
-        switchView("chat").then((opened) => {
-          if (opened) openConfig();
-        }).catch(showError);
-      }
       return;
     }
     if (chatAction === "jump-latest") {

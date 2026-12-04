@@ -165,13 +165,14 @@ function updateChatComposerState() {
   const input = qs("#chat-prompt");
   const clear = qs("#clear-chat");
   const submit = qs("#chat-submit");
-  const thinking = qs("#chat-thinking-toggle");
+  const stop = qs("#chat-stop");
   const manualCompact = qs("#compact-chat-session");
   const hasPrompt = Boolean(input?.value.trim());
   const hasProject = Boolean(activeProjectPath());
   const canSubmit = hasPrompt || state.chatImages.length > 0;
   const stopping = selectedChatIsStopping();
-  const busy = Boolean(selectedRunningChatSession() || state.chatProcessing || stopping);
+  const runningSession = selectedRunningChatSession();
+  const busy = Boolean(runningSession || state.chatProcessing || stopping);
   const replacing = state.chatEditFromHere.submitting;
   const recovery = state.chatRecoveryBySession[state.chatSessionId || ""];
   const recoveryBlocksSend = chatRecoveryBlocksNormalSend(recovery);
@@ -194,13 +195,6 @@ function updateChatComposerState() {
     clear.setAttribute("aria-hidden", hasPrompt ? "false" : "true");
     clear.tabIndex = hasPrompt ? 0 : -1;
   }
-  if (thinking) {
-    const enabled = chatThinkingValue();
-    thinking.classList.toggle("active", enabled);
-    thinking.dataset.symbol = enabled ? "thinking-on" : "thinking-off";
-    thinking.setAttribute("aria-label", enabled ? "Disable thinking" : "Enable thinking");
-    thinking.title = enabled ? "Disable thinking" : "Enable thinking";
-  }
   if (manualCompact) {
     const manualCompaction = state.chatManualCompactionBySession[state.chatSessionId || ""];
     const manualStarting = chatManualCompactionIsStarting(manualCompaction);
@@ -211,16 +205,25 @@ function updateChatComposerState() {
     manualCompact.title = label;
   }
   updateChatFastControl();
+  updateChatDisplaySettingControls();
   if (submit) {
-    submit.disabled = recoveryBlocksSend || replacing || stopping || (!busy && (!hasProject || !canSubmit));
-    submit.dataset.symbol = busy ? "stop" : "send";
+    submit.disabled = recoveryBlocksSend || replacing || busy || (!hasProject || !canSubmit);
+    submit.dataset.symbol = "send";
     const submitLabel = recoveringContext
       ? "Compacting context"
       : recoveryBlocksSend
       ? "Compact & retry required"
-      : (stopping ? "Stopping" : (busy ? "Abort chat" : "Send"));
+      : (stopping ? "Stopping" : "Send");
     submit.setAttribute("aria-label", submitLabel);
     submit.title = submitLabel;
-    submit.classList.toggle("is-stop", busy);
+    submit.classList.remove("is-stop");
+  }
+  qs(".composer-input-row")?.classList.toggle("is-running", busy);
+  if (stop) {
+    stop.classList.toggle("hidden", !busy);
+    stop.disabled = stopping || !runningSession;
+    const stopLabel = stopping ? "Stopping" : "Stop response";
+    stop.setAttribute("aria-label", stopLabel);
+    stop.title = stopLabel;
   }
 }

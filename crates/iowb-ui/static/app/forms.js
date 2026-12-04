@@ -342,13 +342,8 @@ function bindForms() {
   qs("#clear-chat-images")?.addEventListener("click", clearChatImages);
   qs("#prompt-history-prev")?.addEventListener("click", () => navigateChatPromptHistory(-1));
   qs("#prompt-history-next")?.addEventListener("click", () => navigateChatPromptHistory(1));
-  qs("#chat-thinking-toggle")?.addEventListener("click", () => {
-    state.preferences.chatThinking = !chatThinkingValue();
-    savePreferences();
-    const sid = state.chatSessionId || state.pendingChatSessionId || state.preferences.lastChatSessionId;
-    if (sid) saveSessionOverrides(sid, { thinking: state.preferences.chatThinking });
-    updatePendingChatProvider(chatCliValue());
-    updateChatComposerState();
+  document.querySelectorAll("[data-chat-display-setting]").forEach((input) => {
+    input.addEventListener("change", () => applyChatDisplaySetting(input));
   });
   qs("#chat-fast-toggle")?.addEventListener("change", (event) => {
     setChatFastRequested(event.currentTarget.checked);
@@ -361,7 +356,6 @@ function bindForms() {
 	  qs("#compact-chat-session")?.addEventListener("click", (event) => {
 	    compactChatSessionContext(state.chatSessionId, event.currentTarget).catch(showError);
 	  });
-	  qs("#chat-session-config")?.addEventListener("click", showChatSessionConfigModal);
   qs("#chat-prompt").addEventListener("input", (event) => {
     const prompt = event.currentTarget;
     noteChatPromptUserEdit(prompt.value || "");
@@ -476,10 +470,7 @@ function bindForms() {
     }
     if (selectedChatIsStopping()) return;
     const selectedRun = selectedRunningChatSession();
-    if (selectedRun) {
-      requestAbortSelectedChatSession(selectedRun);
-      return;
-    }
+    if (selectedRun) return;
     const projectPath = activeProjectPath();
     if (!projectPath) {
       showError(new Error("Select a project before sending chat."));
@@ -564,7 +555,7 @@ function bindForms() {
     const model = chatModelValue();
     const effort = chatEffortValue();
     const mode = chatModeValue();
-    const thinking = chatThinkingValue();
+    const thinking = false;
     const fast = chatFastValue();
     state.preferences.chatCli = cli;
     state.preferences.chatModel = model;
@@ -597,7 +588,7 @@ function bindForms() {
       model,
       effort,
       mode,
-      thinking: thinking || undefined,
+      thinking: false,
       fast,
     };
     if (sessionId) message.sessionId = sessionId;
@@ -671,6 +662,7 @@ function bindForms() {
     });
     updateChatComposerState();
   });
+  qs("#chat-stop")?.addEventListener("click", () => requestAbortSelectedChatSession());
   // Chat-controls row: persist model/mode/effort changes immediately.
   qs("#chat-model")?.addEventListener("change", () => {
     state.preferences.chatModel = chatModelValue();
