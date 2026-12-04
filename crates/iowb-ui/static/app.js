@@ -21,6 +21,7 @@ const APP_MODULES = Object.freeze([
   "/app/workspace/git/chat_composer.js",
   "/vendor/markdown-it/markdown-it.min.js",
   "/app/workspace/git/markdown.js",
+  "/vendor/mermaid/mobile.js",
   "/app/workspace/git/session_actions.js",
   "/app/workspace/git/conflicts.js",
   "/app/workspace/git/diff.js",

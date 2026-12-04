@@ -43,7 +43,11 @@ if (mobileMarkdownRenderer) {
   };
 
   const renderMobileCodeBlock = (tokens, index) => {
-    const content = tokens[index]?.content || "";
+    const token = tokens[index];
+    const content = token?.content || "";
+    if (token.type === "fence" && token.info.trim().split(/\s+/)[0].toLowerCase() === "mermaid" && tokens._mermaidClosed?.has(index)) {
+      return `<iframe class="mermaid-preview" title="Mermaid diagram" sandbox="allow-scripts" data-mermaid-source="${escapeHtml(content)}"></iframe>\n`;
+    }
     return `<pre class="markdown-code"><code>${escapeHtml(content)}</code></pre>\n`;
   };
   mobileMarkdownRenderer.renderer.rules.fence = renderMobileCodeBlock;
@@ -111,8 +115,26 @@ function normalizeNestedMarkdownFencesForWeb(lines) {
   const output = [];
   let markdownFence = null;
   let nestedFenceTicks = null;
+  let tildeFence = null;
+  let ordinaryFenceTicks = null;
   for (const line of lines) {
+    const tildeMarker = line.match(/^ {0,3}(~{3,})(.*)$/);
+    if (tildeFence != null) {
+      if (tildeMarker && !tildeMarker[2].trim() && tildeMarker[1].length >= tildeFence) tildeFence = null;
+      output.push(line);
+      continue;
+    }
+    if (markdownFence == null && ordinaryFenceTicks == null && tildeMarker) {
+      tildeFence = tildeMarker[1].length;
+      output.push(line);
+      continue;
+    }
     const fence = markdownFenceMarkerForMobile(line);
+    if (ordinaryFenceTicks != null) {
+      if (fence && !fence.info && fence.tickCount >= ordinaryFenceTicks) ordinaryFenceTicks = null;
+      output.push(line);
+      continue;
+    }
     const activeMarkdownFence = markdownFence;
     if (activeMarkdownFence == null) {
       if (fence && fence.tickCount === 3 && ["markdown", "md", "mdown"].includes(
@@ -121,6 +143,7 @@ function normalizeNestedMarkdownFencesForWeb(lines) {
         markdownFence = fence;
         output.push(`${fence.indent}\`\`\`\`${fence.suffix}`);
       } else {
+        if (fence) ordinaryFenceTicks = fence.tickCount;
         output.push(line);
       }
       continue;
@@ -230,6 +253,7 @@ function formatAssistantMarkdownForWeb(value) {
   const output = [];
   let index = 0;
   let fenceTicks = null;
+  let tildeFence = null;
   const commandLine = /^(?:command|run|running command|shell command|executing)\s*[:>]\s*(.+)$/i;
   const fileLine = /^(file|created|updated|modified|deleted|renamed)\s*:\s*(\S.+)$/i;
   const thinkingLine = /^(thinking|reasoning|analysis)\s*:?[ \t]*(.*)$/i;
@@ -238,6 +262,19 @@ function formatAssistantMarkdownForWeb(value) {
   while (index < lines.length) {
     const line = lines[index];
     const trimmed = line.trim();
+    const tildeMarker = line.match(/^ {0,3}(~{3,})(.*)$/);
+    if (tildeFence != null) {
+      if (tildeMarker && !tildeMarker[2].trim() && tildeMarker[1].length >= tildeFence) tildeFence = null;
+      output.push(line);
+      index += 1;
+      continue;
+    }
+    if (fenceTicks == null && tildeMarker) {
+      tildeFence = tildeMarker[1].length;
+      output.push(line);
+      index += 1;
+      continue;
+    }
     const fence = markdownFenceMarkerForMobile(line);
     if (fence) {
       const activeFenceTicks = fenceTicks;
@@ -343,21 +380,20 @@ function renderMarkdownLiteWithSections(value, options = {}) {
   const phaseLabel = (variant) => variant === "parameters" ? "Parameters" : "Details";
 
   const markdownFenceMarker = (line) => {
-    const trimmedStart = String(line || "").trimStart();
-    if (!trimmedStart.startsWith("```")) return null;
-    const tickMatch = trimmedStart.match(/^`{3,}/);
-    if (!tickMatch) return null;
+    const match = String(line || "").match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (!match) return null;
     return {
-      tickCount: tickMatch[0].length,
-      info: trimmedStart.slice(tickMatch[0].length).trim(),
+      character: match[1][0],
+      tickCount: match[1].length,
+      info: match[2].trim(),
     };
   };
 
   const nextFenceTicks = (activeTicks, line) => {
     const marker = markdownFenceMarker(line);
     if (!marker) return activeTicks;
-    if (activeTicks == null) return marker.tickCount;
-    if (!marker.info && marker.tickCount >= activeTicks) return null;
+    if (activeTicks == null) return marker;
+    if (marker.character === activeTicks.character && !marker.info && marker.tickCount >= activeTicks.tickCount) return null;
     return activeTicks;
   };
 
@@ -629,7 +665,16 @@ function renderMarkdownLiteWithSections(value, options = {}) {
 
 function renderMarkdownSegment(value) {
   if (mobileMarkdownRenderer) {
-    return mobileMarkdownRenderer.render(String(value || ""));
+    const source = String(value || "");
+    const tokens = mobileMarkdownRenderer.parse(source, {});
+    const lines = source.replace(/\r\n?/g, "\n").split("\n");
+    tokens._mermaidClosed = new Set();
+    tokens.forEach((token, index) => {
+      if (token.type !== "fence" || !token.map) return;
+      const closing = lines[token.map[1] - 1]?.trim() || "";
+      if (closing.length >= token.markup.length && [...closing].every((character) => character === token.markup[0])) tokens._mermaidClosed.add(index);
+    });
+    return mobileMarkdownRenderer.renderer.render(tokens, mobileMarkdownRenderer.options, {});
   }
   const lines = String(value || "").replace(/\r\n?/g, "\n").split("\n");
   const html = [];

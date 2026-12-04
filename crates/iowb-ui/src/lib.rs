@@ -386,6 +386,22 @@ pub fn get_asset(path: &str) -> Option<UiAsset> {
             content_type: "application/javascript; charset=utf-8",
             bytes: include_bytes!("../static/app/workspace/git/chat_composer.js"),
         }),
+        "vendor/mermaid/mobile.js" => Some(UiAsset {
+            content_type: "application/javascript; charset=utf-8",
+            bytes: include_bytes!("../static/vendor/mermaid/mobile.js"),
+        }),
+        "vendor/mermaid/diagram.js" => Some(UiAsset {
+            content_type: "application/javascript; charset=utf-8",
+            bytes: include_bytes!("../static/vendor/mermaid/diagram.js"),
+        }),
+        "vendor/mermaid/diagram.html" => Some(UiAsset {
+            content_type: "text/html; charset=utf-8",
+            bytes: include_bytes!("../static/vendor/mermaid/diagram.html"),
+        }),
+        "vendor/mermaid/mermaid.min.js" => Some(UiAsset {
+            content_type: "application/javascript; charset=utf-8",
+            bytes: include_bytes!("../static/vendor/mermaid/mermaid.min.js"),
+        }),
         "vendor/markdown-it/markdown-it.min.js" => Some(UiAsset {
             content_type: "application/javascript; charset=utf-8",
             bytes: include_bytes!("../static/vendor/markdown-it/markdown-it.min.js"),
@@ -648,6 +664,10 @@ mod tests {
             "app/workspace/git/conflicts.js",
             "app/workspace/git/diff.js",
             "app/workspace/git/history.js",
+            "vendor/mermaid/mobile.js",
+            "vendor/mermaid/diagram.html",
+            "vendor/mermaid/diagram.js",
+            "vendor/mermaid/mermaid.min.js",
             "app/workspace/database.js",
             "app/workspace/shell.js",
             "app/workspace/settings.js",

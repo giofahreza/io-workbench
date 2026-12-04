@@ -38,6 +38,14 @@ function patchChatRenderedNode(current, next) {
     return;
   }
   if (current.nodeType !== 1) return;
+  if (current.matches("iframe.mermaid-preview")) {
+    const source = next.getAttribute("data-mermaid-source") || "";
+    if (current.getAttribute("data-mermaid-source") !== source) {
+      current.setAttribute("data-mermaid-source", source);
+      window.updateMermaidFrame?.(current);
+    }
+    return;
+  }
   for (const attribute of Array.from(current.attributes)) {
     if (current.tagName === "DETAILS" && attribute.name === "open") continue;
     if (!next.hasAttribute(attribute.name)) current.removeAttribute(attribute.name);

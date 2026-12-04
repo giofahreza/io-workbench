@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'" />
+    <title>Mermaid diagram</title>
+    <style>
+      :root { color-scheme: light; font: 14px system-ui, sans-serif; color: #344054; background: #fff; }
+      :root[data-dark="true"] { color-scheme: dark; color: #eaecf0; background: #101828; }
+      body { margin: 0; padding: 12px 0; overflow-x: hidden; }
+      #diagram { position: relative; overflow: hidden; min-height: 32px; touch-action: none; }
+      #diagram[data-zoomed="true"] { cursor: grab; }
+      #diagram-canvas { transform-origin: 0 0; }
+      #diagram svg { display: block; width: 100%; height: 100%; max-width: none !important; }
+      #diagram-hint { margin: 8px 0 0; font-size: 12px; opacity: .7; }
+      #error { color: #d92d20; overflow-wrap: anywhere; }
+      details { margin-top: 10px; }
+      summary { cursor: pointer; padding: 6px 0; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+    </style>
+    <script src="./mermaid.min.js" defer></script>
+    <script src="./diagram.js" defer></script>
+  </head>
+  <body>
+    <div id="diagram" role="img" aria-label="Mermaid diagram" aria-describedby="diagram-hint" aria-live="polite" tabindex="0"><div id="diagram-canvas">Rendering diagram…</div></div>
+    <p id="diagram-hint" hidden>Pinch to zoom · Drag to pan · Double-tap to zoom/reset</p>
+    <p id="error" role="alert" hidden></p>
+    <details id="source-details"><summary>Mermaid source</summary><pre id="source"></pre></details>
+  </body>
+</html>

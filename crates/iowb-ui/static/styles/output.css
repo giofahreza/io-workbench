@@ -726,3 +726,12 @@ body:not(.auth-active):not(.auth-pending) .workspace {
 .process-list {
   margin: 12px 0;
 }
+
+.mermaid-preview {
+  display: block;
+  width: 100%;
+  min-height: 120px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--panel);
+}
