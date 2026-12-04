@@ -430,10 +430,6 @@ pub fn get_asset(path: &str) -> Option<UiAsset> {
             content_type: "application/javascript; charset=utf-8",
             bytes: include_bytes!("../static/app/workspace/git/history.js"),
         }),
-        "app/workspace/database.js" => Some(UiAsset {
-            content_type: "application/javascript; charset=utf-8",
-            bytes: include_bytes!("../static/app/workspace/database.js"),
-        }),
         "app/workspace/shell.js" => Some(UiAsset {
             content_type: "application/javascript; charset=utf-8",
             bytes: include_bytes!("../static/app/workspace/shell.js"),
@@ -668,7 +664,6 @@ mod tests {
             "vendor/mermaid/diagram.html",
             "vendor/mermaid/diagram.js",
             "vendor/mermaid/mermaid.min.js",
-            "app/workspace/database.js",
             "app/workspace/shell.js",
             "app/workspace/settings.js",
             "app/workspace/websocket.js",

@@ -1583,11 +1583,6 @@ body.compact button {
   color: var(--muted);
 }
 
-.db-option {
-  align-self: end;
-  min-height: 38px;
-}
-
 pre {
   overflow: auto;
   margin: 0;

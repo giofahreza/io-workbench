@@ -143,33 +143,6 @@ function commandPaletteCommands() {
       },
     },
     {
-      id: "database-explorer",
-      title: "Open Database Explorer",
-      section: "Database",
-      keywords: "schema objects tables",
-      run: async () => {
-        if (await switchView("database")) await loadDbExplorer();
-      },
-    },
-    {
-      id: "database-diagram",
-      title: "Open Relationship Diagram",
-      section: "Database",
-      keywords: "erd foreign keys schema graph",
-      run: async () => {
-        if (await switchView("database")) await loadDbRelationshipDiagram();
-      },
-    },
-    {
-      id: "database-jobs",
-      title: "Show Database Jobs",
-      section: "Database",
-      keywords: "import export transfer history",
-      run: async () => {
-        if (await switchView("database")) await loadDbJobs();
-      },
-    },
-    {
       id: "clear-chat",
       title: "Clear Chat Output",
       section: "Chat",

@@ -114,17 +114,6 @@ const state = {
   deletingChatSessions: new Set(),
   settings: null,
   metrics: null,
-  dbConnections: [],
-  selectedDbConnection: null,
-  selectedDbTargetConnection: null,
-  selectedDbObject: null,
-  editingDbConnection: null,
-  dbExplorerNodes: [],
-  dbDiagram: {
-    zoom: 1,
-    query: "",
-  },
-  lastDbObjectDetails: null,
   lastToolRuns: null,
   lastSettingsRows: null,
   notificationPreferences: null,
@@ -247,7 +236,6 @@ const state = {
     sessions: 100,
     sessionMessages: 80,
     gitFiles: 150,
-    dbConnections: 80,
     toolRuns: 50,
     settingsRows: 80,
   },
@@ -424,7 +412,6 @@ const VIEW_NAMES = {
   chat: "Chat",
   shell: "Shell",
   git: "Git",
-  database: "Database",
   settings: "Settings",
 };
 
@@ -433,7 +420,6 @@ const VIEW_SUBTITLES = {
   chat: "Start or resume agent sessions in the selected project.",
   shell: "Run a PTY-backed terminal in the selected project.",
   git: "Review changes, resolve conflicts, and commit selected work.",
-  database: "Manage connections, explore schemas, and run SQL.",
   settings: "Configure credentials, notifications, IO Gateway, and server state.",
 };
 

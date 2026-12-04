@@ -43,7 +43,6 @@ const CORE_ASSETS = [
   `/app/workspace/git/conflicts.js?v=${APP_VERSION}`,
   `/app/workspace/git/diff.js?v=${APP_VERSION}`,
   `/app/workspace/git/history.js?v=${APP_VERSION}`,
-  `/app/workspace/database.js?v=${APP_VERSION}`,
   `/app/workspace/shell.js?v=${APP_VERSION}`,
   `/app/workspace/settings.js?v=${APP_VERSION}`,
   `/app/workspace/websocket.js?v=${APP_VERSION}`,

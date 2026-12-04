@@ -61,8 +61,6 @@ function showError(error) {
     appendChatLine(`[error] ${message}`);
   } else if (qs("#shell-view")?.classList.contains("active")) {
     appendShell(`[error] ${message}\n`);
-  } else if (qs("#database-view")?.classList.contains("active")) {
-    setOutput("#db-output", message, "error-output");
   } else if (qs("#git-view")?.classList.contains("active")) {
     setOutput("#git-output", message, "error-output");
   } else if (qs("#files-view")?.classList.contains("active")) {

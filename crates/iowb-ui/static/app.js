@@ -26,7 +26,6 @@ const APP_MODULES = Object.freeze([
   "/app/workspace/git/conflicts.js",
   "/app/workspace/git/diff.js",
   "/app/workspace/git/history.js",
-  "/app/workspace/database.js",
   "/app/workspace/shell.js",
   "/app/workspace/settings.js",
   "/app/workspace/websocket.js",

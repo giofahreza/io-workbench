@@ -743,7 +743,6 @@ function bindShowMore(root = document) {
         sessions: () => renderSessions(),
         sessionMessages: () => renderSessionMessages(),
         gitFiles: () => renderGitFiles(),
-        dbConnections: () => renderDbConnections(),
         toolRuns: () => state.lastToolRuns && renderToolRuns("#tools-output", state.lastToolRuns),
         settingsRows: () => renderSettingsRows(),
       })[button.dataset.renderer]?.();

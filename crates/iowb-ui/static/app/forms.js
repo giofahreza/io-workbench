@@ -218,7 +218,6 @@ function bindForms() {
     renderGitBranchSelector(null, null);
     loadGitStatus().catch(showError);
   });
-  qs("#refresh-db").addEventListener("click", (event) => withButtonLoading(event.currentTarget, loadDbConnections).catch(showError));
   qs("#refresh-tool-runs").addEventListener("click", (event) => withButtonLoading(event.currentTarget, loadToolRuns).catch(showError));
   qs("#refresh-metrics").addEventListener("click", (event) => withButtonLoading(event.currentTarget, loadMetrics).catch(showError));
   qs("#refresh-settings").addEventListener("click", (event) => withButtonLoading(event.currentTarget, loadSettings).catch(showError));
@@ -296,7 +295,6 @@ function bindForms() {
     resetVirtualList("sessions");
     renderSessions();
   });
-  qs("#db-filter").addEventListener("input", renderDbConnections);
   qs("#tool-filter").addEventListener("input", () => state.lastToolRuns && renderToolRuns("#tools-output", state.lastToolRuns));
   qs("#settings-filter").addEventListener("input", renderSettingsRows);
   qs("#file-editor-content").addEventListener("input", () => {
@@ -376,25 +374,6 @@ function bindForms() {
   qs("#git-delete-untracked").addEventListener("click", () => gitSelectedFileOperation("/api/git/delete-untracked").catch(showError));
   qs("#git-create-stash").addEventListener("click", () => createGitStash().catch(showError));
   qs("#git-create-tag").addEventListener("click", () => createGitTag().catch(showError));
-  qs("#db-create-form").addEventListener("submit", (event) => createDbConnection(event).catch(showError));
-  qs("#db-new-connection").addEventListener("click", resetDbConnectionForm);
-  qs("#db-test-unsaved").addEventListener("click", () => testDbConnectionForm().catch(showError));
-  qs("#db-delete-selected").addEventListener("click", () => deleteDbConnection().catch(showError));
-  qs("#db-target-connection").addEventListener("change", (event) => {
-    state.selectedDbTargetConnection = Number(event.currentTarget.value) || null;
-  });
-  qs("#db-query-form").addEventListener("submit", (event) => runDbQuery(event).catch(showError));
-  qs("#db-explorer").addEventListener("click", () => loadDbExplorer().catch(showError));
-  qs("#db-describe").addEventListener("click", () => loadDbObjectDetails().catch(showError));
-  qs("#db-diagram").addEventListener("click", () => loadDbRelationshipDiagram().catch(showError));
-  qs("#db-select-sql").addEventListener("click", () => setDbSql("select"));
-  qs("#db-count-sql").addEventListener("click", () => setDbSql("count"));
-  qs("#db-prev-page").addEventListener("click", previousDbPage);
-  qs("#db-table-data").addEventListener("click", () => loadDbTableData().catch(showError));
-  qs("#db-export").addEventListener("click", () => dbFileJob("/api/database/export").catch(showError));
-  qs("#db-import").addEventListener("click", () => dbFileJob("/api/database/import").catch(showError));
-  qs("#db-transfer").addEventListener("click", () => transferDbTable().catch(showError));
-  qs("#db-jobs").addEventListener("click", () => loadDbJobs().catch(showError));
   qs("#tool-run-form").addEventListener("submit", (event) => runTool(event).catch(showError));
   qs("#mcp-server-form").addEventListener("submit", (event) => startMcpServer(event).catch(showError));
   qs("#refresh-mcp-servers").addEventListener("click", (event) => withButtonLoading(event.currentTarget, loadMcpServers).catch(showError));
