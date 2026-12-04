@@ -885,6 +885,25 @@
     }
 
     #[test]
+    fn claude_stream_replays_acknowledge_uuid_and_hide_prompt_echoes() {
+        let mut claude = ClaudeLiveOutputNormalizer::default();
+        let visible = claude.push_chunks(
+            "{\"type\":\"user\",\"uuid\":\"steer-uuid\",\"isReplay\":true,\"message\":{\"role\":\"user\",\"content\":\"change direction\"}}\n",
+        );
+        assert!(visible.is_empty());
+        assert_eq!(claude.take_replayed_user_message_uuids(), ["steer-uuid"]);
+
+        assert!(claude
+            .push_chunks("{\"type\":\"result\",\"queued_turn_count\":1}\n")
+            .is_empty());
+        assert_eq!(claude.take_terminal_turn_boundary(), Some(false));
+        assert!(claude
+            .push_chunks("{\"type\":\"result\",\"queued_turn_count\":0}\n")
+            .is_empty());
+        assert_eq!(claude.take_terminal_turn_boundary(), Some(true));
+    }
+
+    #[test]
     fn claude_normalizer_streams_wrapped_deltas_without_repeating_final_result() {
         let mut claude = ClaudeLiveOutputNormalizer::default();
 

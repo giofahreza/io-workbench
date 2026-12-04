@@ -17,6 +17,8 @@ struct ClaudeLiveOutputNormalizer {
     history_messages: Vec<ClaudeHistoryMessage>,
     history_bytes: usize,
     recorded_activity: HashSet<String>,
+    replayed_user_message_uuids: VecDeque<String>,
+    terminal_turn_boundary: Option<bool>,
     pending_public_text: String,
     streamed_message_text: bool,
 }
@@ -86,6 +88,27 @@ impl ClaudeLiveOutputNormalizer {
         let Some(event_type) = event.get("type").and_then(Value::as_str) else {
             return String::new();
         };
+        if event_type == "user"
+            && let Some(message_uuid) = event
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+        {
+            self.replayed_user_message_uuids
+                .push_back(message_uuid.to_string());
+        }
+        if event_type == "result" {
+            self.terminal_turn_boundary = Some(
+                event
+                    .get("queued_turn_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default()
+                    == 0,
+            );
+        }
+        if event_type == "user" && event.get("isReplay").and_then(Value::as_bool) == Some(true) {
+            return String::new();
+        }
         if event_type == "system" && event.get("subtype").and_then(Value::as_str) == Some("init") {
             let strings = |key: &str| {
                 event.get(key).and_then(Value::as_array).into_iter().flatten()
@@ -478,6 +501,14 @@ impl ClaudeLiveOutputNormalizer {
 
     fn take_session_id(&mut self) -> Option<String> {
         self.pending_session_id.take()
+    }
+
+    fn take_replayed_user_message_uuids(&mut self) -> Vec<String> {
+        self.replayed_user_message_uuids.drain(..).collect()
+    }
+
+    fn take_terminal_turn_boundary(&mut self) -> Option<bool> {
+        self.terminal_turn_boundary.take()
     }
 
     fn take_final_assistant_message(&mut self) -> Option<String> {

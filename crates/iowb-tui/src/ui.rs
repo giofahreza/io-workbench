@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use iowb_protocol::{ChatMessage, MessageRole};
+use iowb_protocol::{ChatMessage, InteractionAction, InteractionFieldKind, InteractionRequest, InteractionStatus, MessageRole};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     activity::{self, Part, Tool},
-    app::{App, Chat, HeadersEditor, LoginForm, Rewind, Screen},
+    app::{App, Chat, HeadersEditor, LoginForm, QueuedPromptInfo, Rewind, Screen},
     icons, markdown,
     switcher::{Load, Row, Switcher},
     text::{truncate, wrap},
@@ -21,6 +21,7 @@ use crate::{
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_INPUT_LINES: usize = 6;
 const MESSAGE_LINES: usize = 3;
+const INTERACTION_DETAIL_LINES_PER_PAGE: usize = 6;
 
 pub fn draw(frame: &mut Frame, app: &App) {
     match app.screen {
@@ -280,15 +281,32 @@ fn draw_chat(frame: &mut Frame, app: &App) {
     let area = frame.area();
     let chat = &app.chat;
     let input_width = (area.width as usize).saturating_sub(2).max(1);
-    let input_lines = chat
-        .input
+    let active_input = if app.answering_interaction_id.is_some() {
+        &app.interaction_answer_input
+    } else {
+        &chat.input
+    };
+    let input_lines = active_input
         .layout(input_width)
         .rows
         .len()
         .clamp(1, MAX_INPUT_LINES) as u16;
-    let [header, body, input, footer] = Layout::vertical([
+    let queue_lines = visible_queue_status_entries(&chat.queued_prompts)
+        .count()
+        .min(3) as u16;
+    let interaction_lines = interaction_display_lines(app, area.width.saturating_sub(2) as usize);
+    let reserved = 1u16
+        .saturating_add(3)
+        .saturating_add(queue_lines)
+        .saturating_add(input_lines + 2)
+        .saturating_add(1);
+    let interaction_height = (area.height.saturating_sub(reserved + 3) as usize)
+        .min(interaction_lines.len().saturating_add(2)) as u16;
+    let [header, body, interactions, queue, input, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
+        Constraint::Length(interaction_height),
+        Constraint::Length(queue_lines),
         Constraint::Length(input_lines + 2),
         Constraint::Length(1),
     ])
@@ -296,6 +314,8 @@ fn draw_chat(frame: &mut Frame, app: &App) {
 
     draw_header(frame, app, header);
     draw_messages(frame, app, body);
+    draw_interaction_status(frame, interactions, interaction_lines);
+    draw_queue_status(frame, app, queue);
     draw_input(frame, app, input);
     draw_footer(frame, app, footer);
     let commands = app.command_matches();
@@ -363,6 +383,254 @@ fn draw_chat(frame: &mut Frame, app: &App) {
             menu,
         );
     }
+}
+
+fn safe_interaction_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            let code = character as u32;
+            if (character.is_control() && !matches!(character, '\n' | '\t'))
+                || matches!(code, 0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
+            {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn interaction_status_label(status: InteractionStatus) -> &'static str {
+    match status {
+        InteractionStatus::Pending => "pending",
+        InteractionStatus::Answering => "sending decision",
+        InteractionStatus::Approved => "approved once",
+        InteractionStatus::Denied => "denied",
+        InteractionStatus::Answered => "answer sent",
+        InteractionStatus::Expired => "expired",
+        InteractionStatus::Cancelled => "cancelled",
+        InteractionStatus::Uncertain => "unconfirmed — no action allowed",
+        InteractionStatus::Unsupported => "unsupported — no action allowed",
+    }
+}
+
+pub(crate) fn interaction_detail_page_count(request: &InteractionRequest, width: usize) -> usize {
+    interaction_detail_lines(request, width).len().div_ceil(INTERACTION_DETAIL_LINES_PER_PAGE).max(1)
+}
+
+fn interaction_detail_lines(request: &InteractionRequest, width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for (label, value) in [
+        ("Title", Some(request.title.as_str())),
+        ("Command", request.command.as_deref()),
+        ("Working directory", request.cwd.as_deref()),
+        ("Details", request.detail.as_deref()),
+        ("Proposed change", request.diff.as_deref()),
+    ] {
+        let Some(value) = value else { continue };
+        lines.extend(
+            wrap(&format!("{label}: {}", safe_interaction_text(value)), width.max(1))
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+    for question in &request.questions {
+        lines.extend(
+            wrap(
+                &format!(
+                    "{} ({}): {}",
+                    safe_interaction_text(&question.header),
+                    safe_interaction_text(&question.id),
+                    safe_interaction_text(&question.question),
+                ),
+                width.max(1),
+            )
+            .into_iter()
+            .map(Line::from),
+        );
+        if !question.options.is_empty() {
+            let options = question.options.iter().map(|choice| {
+                format!("{} ({})", safe_interaction_text(&choice.label), safe_interaction_text(&choice.value))
+            }).collect::<Vec<_>>().join(", ");
+            lines.extend(
+                wrap(&format!("Choices: {options}"), width.max(1))
+                    .into_iter()
+                    .map(Line::from),
+            );
+        }
+        if question.multi_select {
+            lines.push(Line::from("Choose one or more options.").dim());
+        }
+        if question.allow_other {
+            lines.push(Line::from(if question.multi_select {
+                "Other is available; JSON answer: {\"options\":[...],\"other\":\"text\",\"otherSelected\":true}."
+            } else {
+                "Other is available; enter its text as the answer."
+            }).dim());
+        }
+    }
+    for field in &request.fields {
+        let kind = match field.kind {
+            InteractionFieldKind::Text => "text",
+            InteractionFieldKind::Secret => "secret text",
+            InteractionFieldKind::Boolean => "boolean",
+            InteractionFieldKind::Number => "number",
+            InteractionFieldKind::SingleChoice => "single choice",
+            InteractionFieldKind::MultiChoice => "multiple choice",
+        };
+        lines.extend(
+            wrap(
+                &format!(
+                    "{} ({}) · {}{}",
+                    safe_interaction_text(&field.label),
+                    safe_interaction_text(&field.id),
+                    kind,
+                    if field.required { " · required" } else { " · optional" },
+                ),
+                width.max(1),
+            )
+            .into_iter()
+            .map(Line::from),
+        );
+        if !field.choices.is_empty() {
+            let options = field.choices.iter().map(|choice| {
+                format!("{} ({})", safe_interaction_text(&choice.label), safe_interaction_text(&choice.value))
+            }).collect::<Vec<_>>().join(", ");
+            lines.extend(
+                wrap(&format!("Choices: {options}"), width.max(1))
+                    .into_iter()
+                    .map(Line::from),
+            );
+        }
+    }
+    lines
+}
+
+fn interaction_display_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let Some(interaction) = app.selected_interaction() else {
+        return Vec::new();
+    };
+    let indices = app.current_interaction_indices();
+    let prefix = format!(
+        "Request {}/{} · {}",
+        app.selected_interaction.saturating_add(1),
+        indices.len(),
+        interaction_status_label(interaction.status),
+    );
+    let mut lines = vec![Line::from(prefix).yellow().bold()];
+    if let Some(request) = &interaction.request {
+        lines.push(Line::from(truncate(&safe_interaction_text(&request.title), width)).bold());
+        if request.review_incomplete {
+            lines.push(Line::from(
+                "Request details are incomplete; allowing or answering is disabled.",
+            ).red());
+        }
+        if app.expanded_interaction {
+            let details = interaction_detail_lines(request, width);
+            let page_count = interaction_detail_page_count(request, width);
+            let page = if app.interaction_detail_request_id.as_deref()
+                == Some(interaction.interaction_id.as_str())
+            {
+                app.interaction_detail_page.min(page_count.saturating_sub(1))
+            } else {
+                0
+            };
+            let start = page.saturating_mul(INTERACTION_DETAIL_LINES_PER_PAGE);
+            lines.extend(
+                details
+                    .into_iter()
+                    .skip(start)
+                    .take(INTERACTION_DETAIL_LINES_PER_PAGE),
+            );
+            if page_count > 1 {
+                lines.push(Line::from(format!(
+                    "Details page {}/{} · Alt+U/D scroll",
+                    page + 1,
+                    page_count,
+                )).dim());
+            }
+        }
+    } else {
+        lines.push(Line::from("Request details are not available yet."));
+    }
+    if let Some(message) = &interaction.message {
+        lines.push(Line::from(safe_interaction_text(message)).yellow());
+    }
+    let can_answer = interaction.status == InteractionStatus::Pending
+        && interaction.request.as_ref().is_some_and(|request| {
+            !request.review_incomplete && request.actions.contains(&InteractionAction::Answer)
+        });
+    let mut controls = Vec::new();
+    if let Some(request) = interaction.request.as_ref() {
+        if interaction.status == InteractionStatus::Pending {
+            if request.actions.contains(&InteractionAction::Allow) {
+                controls.push(if app.selected_interaction_allow_is_displayable() {
+                    "Alt+Y allow once"
+                } else {
+                    "Allow in web/mobile after inspecting full details"
+                });
+            }
+            if request.actions.contains(&InteractionAction::Deny) { controls.push("Alt+N deny"); }
+            if request.actions.contains(&InteractionAction::Cancel) { controls.push("Alt+X cancel"); }
+            if can_answer { controls.push("Alt+R answer JSON"); }
+        }
+    }
+    controls.push("Alt+J/K switch");
+    controls.push("Alt+I details");
+    lines.push(Line::from(controls.join(" · ")).dim());
+    let maximum = if app.expanded_interaction { 12 } else { 4 };
+    lines.into_iter().take(maximum).collect()
+}
+
+fn draw_interaction_status(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) {
+    if area.height == 0 || lines.is_empty() {
+        return;
+    }
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(" Agent request ")
+        .border_style(Style::new().fg(Color::Yellow));
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        area,
+    );
+}
+
+fn draw_queue_status(frame: &mut Frame, app: &App, area: Rect) {
+    let entries = visible_queue_status_entries(&app.chat.queued_prompts).collect::<Vec<_>>();
+    let first_visible = entries.len().saturating_sub(area.height as usize);
+    let lines = entries[first_visible..]
+        .iter()
+        .map(|entry| {
+            let label = match (entry.action.as_str(), entry.status.as_str()) {
+                ("steer", "steering") => "Steering",
+                ("steer", "steered") => "Steered",
+                ("steer", "failed") => "Could not steer",
+                ("steer", "uncertain") => "Steer unconfirmed",
+                ("queue", "queued") => "Queued",
+                ("queue", "dispatching") => "Sending",
+                ("queue", "delivered") => "Delivered",
+                ("queue", "failed") => "Not delivered",
+                _ => "Delivery unconfirmed",
+            };
+            let detail = entry.error.as_deref().unwrap_or(&entry.prompt);
+            Line::from(format!(
+                "{label} · {}",
+                truncate(detail, area.width.saturating_sub(12) as usize)
+            ))
+            .dim()
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn visible_queue_status_entries(
+    entries: &[QueuedPromptInfo],
+) -> impl DoubleEndedIterator<Item = &QueuedPromptInfo> {
+    entries
+        .iter()
+        .filter(|entry| !matches!(entry.status.as_str(), "delivered" | "steered"))
 }
 
 fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
@@ -647,20 +915,33 @@ fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
 
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let chat = &app.chat;
+    let answer_mode = app.answering_interaction_id.is_some();
+    let input = if answer_mode { &app.interaction_answer_input } else { &chat.input };
+    let title = if answer_mode {
+        " structured answer · JSON object · Enter submit · Esc keep draft "
+    } else if chat.running {
+        " message — Enter queue next · Alt+S steer active turn · Esc stop "
+    } else {
+        " message — Enter send · Alt+Enter newline "
+    };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .title(" message — Enter send · Alt+Enter newline ")
+        .title(title)
         .border_style(Style::new().fg(Color::Cyan));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    chat.input_width.set(inner.width as usize);
-    let layout = chat.input.layout(inner.width.max(1) as usize);
+    if answer_mode {
+        app.interaction_answer_width.set(inner.width as usize);
+    } else {
+        chat.input_width.set(inner.width as usize);
+    }
+    let layout = input.layout(inner.width.max(1) as usize);
     // When the text is taller than the box, show the rows around the cursor.
     let visible = (inner.height as usize).max(1);
     let first = (layout.cursor_row + 1).saturating_sub(visible);
-    let body: Vec<Line> = if chat.input.is_empty() {
-        vec![Line::from("Write a message…").dim()]
+    let body: Vec<Line> = if input.is_empty() {
+        vec![Line::from(if answer_mode { "{\"field\": \"answer\"}" } else { "Write a message…" }).dim()]
     } else {
         layout
             .rows
@@ -906,8 +1187,15 @@ fn draw_rewind(frame: &mut Frame, rewind: &Rewind) {
 #[cfg(test)]
 mod tests {
     use chrono::Duration;
-    use iowb_protocol::{ProjectSessionsPage, ProjectSummary, Provider, SessionSummary};
-    use ratatui::{Terminal, backend::TestBackend};
+    use iowb_protocol::{
+        InteractionKind, InteractionRequest, ProjectSessionsPage, ProjectSummary, Provider,
+        SessionSummary, WsServerEvent,
+    };
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    };
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -919,6 +1207,10 @@ mod tests {
         headers::Header,
         switcher::ProjectNode,
     };
+
+    fn key_with(code: KeyCode, modifiers: KeyModifiers) -> Msg {
+        Msg::Key(KeyEvent::new(code, modifiers))
+    }
 
     fn render(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -969,6 +1261,49 @@ mod tests {
             ..Default::default()
         });
         app
+    }
+
+    #[test]
+    fn completed_follow_up_statuses_are_hidden_above_the_input() {
+        let mut app = open_chat();
+        app.chat.queued_prompts = vec![
+            QueuedPromptInfo {
+                request_id: "delivered-1".into(),
+                prompt: "completed follow up".into(),
+                status: "delivered".into(),
+                error: None,
+                action: "queue".into(),
+            },
+            QueuedPromptInfo {
+                request_id: "steered-1".into(),
+                prompt: "completed steer".into(),
+                status: "steered".into(),
+                error: None,
+                action: "steer".into(),
+            },
+            QueuedPromptInfo {
+                request_id: "queued-1".into(),
+                prompt: "pending follow up".into(),
+                status: "queued".into(),
+                error: None,
+                action: "queue".into(),
+            },
+        ];
+
+        let screen = render(&app, 100, 20);
+        assert!(!screen.contains("completed follow up"), "{screen}");
+        assert!(!screen.contains("completed steer"), "{screen}");
+
+        let lines: Vec<_> = screen.lines().collect();
+        let queued_line = lines
+            .iter()
+            .position(|line| line.contains("Queued · pending follow up"))
+            .expect("an active queued prompt remains visible");
+        let input_line = lines
+            .iter()
+            .position(|line| line.contains("message — Enter send"))
+            .expect("the prompt input remains visible");
+        assert!(queued_line < input_line, "{screen}");
     }
 
     #[test]
@@ -1621,5 +1956,99 @@ mod tests {
         app.update(Msg::Tick);
         let screen = render(&app, 40, 12);
         assert!(screen.lines().all(|line| line.chars().count() <= 40));
+    }
+
+    #[test]
+    fn long_approval_details_page_completely_before_tui_allows_once() {
+        let mut app = open_chat();
+        let command = (0..24)
+            .map(|index| format!("fixture-step-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: InteractionRequest {
+                interaction_id: "long-approval".into(),
+                session_id: "s1".into(),
+                provider: Provider::Codex,
+                kind: InteractionKind::CommandApproval,
+                title: "Review all fixture steps".into(),
+                detail: None,
+                command: Some(command),
+                cwd: Some("/synthetic/project".into()),
+                diff: None,
+                questions: Vec::new(),
+                fields: Vec::new(),
+                review_incomplete: false,
+                actions: vec![InteractionAction::Allow, InteractionAction::Deny],
+                revision: 1,
+                created_at: Utc::now(),
+            },
+            owner_user_id: None,
+        }));
+
+        app.update(key_with(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(!app.selected_interaction_allow_is_displayable());
+        let first_page = render(&app, 100, 40);
+        assert!(first_page.contains("fixture-step-00"), "{first_page}");
+        assert!(!first_page.contains("fixture-step-23"), "{first_page}");
+
+        while !app.selected_interaction_allow_is_displayable() {
+            app.update(key_with(KeyCode::Char('d'), KeyModifiers::ALT));
+        }
+        let final_page = render(&app, 100, 40);
+        assert!(final_page.contains("fixture-step-23"), "{final_page}");
+        assert!(final_page.contains("Details page"), "{final_page}");
+    }
+
+    #[test]
+    fn claude_multi_select_question_displays_selection_and_other_answer_guidance() {
+        let mut app = open_chat();
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: InteractionRequest {
+                interaction_id: "claude-question-multi".into(),
+                session_id: "s1".into(),
+                provider: Provider::Claude,
+                kind: InteractionKind::UserInput,
+                title: "Claude Code asks you a question".into(),
+                detail: None,
+                command: None,
+                cwd: None,
+                diff: None,
+                questions: vec![iowb_protocol::InteractionQuestion {
+                    id: "claude_question_0".into(),
+                    header: "Scope".into(),
+                    question: "Which fixtures should run?".into(),
+                    secret: false,
+                    allow_other: true,
+                    multi_select: true,
+                    options: vec![
+                        iowb_protocol::InteractionChoice {
+                            value: "Unit".into(),
+                            label: "Unit".into(),
+                            description: Some("Fast tests".into()),
+                        },
+                        iowb_protocol::InteractionChoice {
+                            value: "Integration".into(),
+                            label: "Integration".into(),
+                            description: None,
+                        },
+                    ],
+                }],
+                fields: Vec::new(),
+                review_incomplete: false,
+                actions: vec![InteractionAction::Answer, InteractionAction::Cancel],
+                revision: 1,
+                created_at: Utc::now(),
+            },
+            owner_user_id: None,
+        }));
+        app.update(key_with(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(app.selected_interaction().unwrap().request.as_ref().unwrap().questions[0].allow_other);
+
+        let screen = render(&app, 100, 40);
+        assert!(screen.contains("Which fixtures should run?"), "{screen}");
+        assert!(screen.contains("Choose one or more options"), "{screen}");
+        assert!(screen.contains("Other is available"), "{screen}");
+        assert!(screen.contains("\"otherSelected\":true"), "{screen}");
     }
 }

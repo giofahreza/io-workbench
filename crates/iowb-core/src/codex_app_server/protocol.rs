@@ -87,9 +87,13 @@ async fn log_captured_stderr(captured: &AppServerStderr, operation: &str) {
     }
     warn!(
         operation,
-        stderr = %stderr,
+        stderr_summary = %captured_stderr_summary(&stderr),
         "Codex app-server stderr captured for diagnostics"
     );
+}
+
+fn captured_stderr_summary(stderr: &str) -> String {
+    format!("{} bytes omitted for privacy", stderr.len())
 }
 
 fn append_stderr_bounded(output: &mut String, chunk: &str) {
@@ -109,8 +113,9 @@ fn append_stderr_bounded(output: &mut String, chunk: &str) {
 async fn write_json_line(stdin: &mut AppServerWriter, value: &Value) -> Result<()> {
     let mut encoded = serde_json::to_vec(value)?;
     encoded.push(b'\n');
-    stdin.write_all(&encoded).await?;
-    stdin.flush().await?;
+    let mut writer = stdin.0.lock().await;
+    writer.write_all(&encoded).await?;
+    writer.flush().await?;
     Ok(())
 }
 

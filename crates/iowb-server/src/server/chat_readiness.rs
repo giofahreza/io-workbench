@@ -477,5 +477,6 @@ async fn chat_route_catalog_with_status(
     serde_json::json!({ "success": true, "provider": provider.as_str(), "runtime": runtime,
         "ready": problem.is_none(), "readiness": status, "problem": problem,
         "gatewayAvailable": gateway_available, "models": values, "effortOverrideVersion": 1,
+        "gatewayEffortOverrideVersion": 1,
         "verification": if runtime == ChatRuntime::IoGateway { "Catalog connectivity checked; individual model execution is not verified." } else { "Local CLI status; provider credentials can expire." } })
 }

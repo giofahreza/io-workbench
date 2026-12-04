@@ -18,6 +18,7 @@ fn default_agent_args_with(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn default_agent_args_with_resume(
     provider: Provider,
     prompt: &str,
@@ -28,6 +29,33 @@ fn default_agent_args_with_resume(
     model: Option<&str>,
     resume_session_id: Option<&str>,
     runtime: ChatRuntime,
+) -> Vec<String> {
+    default_agent_args_with_resume_mode(
+        provider,
+        prompt,
+        mode,
+        effort,
+        thinking,
+        fast,
+        model,
+        resume_session_id,
+        runtime,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn default_agent_args_with_resume_mode(
+    provider: Provider,
+    prompt: &str,
+    mode: Option<&str>,
+    effort: Option<&str>,
+    thinking: Option<bool>,
+    fast: Option<bool>,
+    model: Option<&str>,
+    resume_session_id: Option<&str>,
+    runtime: ChatRuntime,
+    claude_stream_input: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = match provider {
         Provider::Claude => {
@@ -42,9 +70,16 @@ fn default_agent_args_with_resume(
                 "--verbose".to_string(),
                 "--include-partial-messages".to_string(),
             ];
+            if claude_stream_input {
+                args.extend([
+                    "--input-format".to_string(),
+                    "stream-json".to_string(),
+                    "--replay-user-messages".to_string(),
+                ]);
+            }
             if runtime == ChatRuntime::IoGateway {
                 args.push("--setting-sources".to_string());
-                args.push("project,local".to_string());
+                args.push("user,project,local".to_string());
             }
             args
         }
@@ -181,7 +216,9 @@ fn default_agent_args_with_resume(
         if let Some(session_id) = resume_session_id {
             args.extend(["--resume".to_string(), session_id.to_string()]);
         }
-        args.push(prompt.to_string());
+        if !claude_stream_input {
+            args.push(prompt.to_string());
+        }
     }
     args
 }
@@ -245,7 +282,7 @@ fn is_local_codex_cli_model(model: &str) -> bool {
         && !trimmed.eq_ignore_ascii_case("gpt-5-codex")
 }
 
-fn normalize_agent_mode(mode: &str) -> Option<&'static str> {
+pub(crate) fn normalize_agent_mode(mode: &str) -> Option<&'static str> {
     match mode.trim().to_ascii_lowercase().as_str() {
         "bypass" | "bypass-permissions" | "bypasspermissions" | "danger" | "no-approvals"
         | "no_approvals" => Some("bypass"),

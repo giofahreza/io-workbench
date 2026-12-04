@@ -1,7 +1,7 @@
 impl AppState {
     async fn run_manual_context_compaction(&self, task: ManualContextCompactionTask) {
         let compact_result = {
-            let _mutation = self.codex_app_server_mutation.lock().await;
+            let _mutation = self.codex_thread_mutation_lock(&task.native_session_id).await;
             self.codex_app_server
                 .compact_thread_and_wait_with_options(
                     &task.native_session_id,

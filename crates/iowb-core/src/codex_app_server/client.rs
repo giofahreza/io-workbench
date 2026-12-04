@@ -51,6 +51,104 @@ impl CodexAppServerClient {
             .await
     }
 
+    pub(crate) async fn steer_active_turn_with_options(
+        &self,
+        thread_id: &str,
+        expected_turn_id: &str,
+        request_id: &str,
+        prompt: &str,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+    ) -> Result<()> {
+        let launch_options = launch_options.cloned().unwrap_or_default();
+        let (mut connection, mut stdin, mut lines) =
+            self.connect(&launch_options, "steer active turn").await?;
+        let stderr = connection.stderr.clone();
+
+        let result = timeout(self.request_timeout, async {
+            write_json_line(
+                &mut stdin,
+                &json!({
+                    "method": "initialize",
+                    "id": 1,
+                    "params": {
+                        "clientInfo": {
+                            "name": "io_workbench",
+                            "title": "io_workbench",
+                            "version": env!("CARGO_PKG_VERSION"),
+                        },
+                        "capabilities": {
+                            "optOutNotificationMethods": ["thread/started", "item/agentMessage/delta"],
+                        },
+                    },
+                }),
+            )
+            .await?;
+            let initialized = read_response(&mut lines, 1).await?;
+            if connection.shared {
+                validate_shared_codex_home(&initialized, launch_options.codex_home.as_deref())?;
+            }
+            write_json_line(&mut stdin, &json!({ "method": "initialized" })).await?;
+
+            write_json_line(
+                &mut stdin,
+                &json!({ "method": "thread/loaded/list", "id": 2 }),
+            )
+            .await?;
+            let loaded_threads = read_response(&mut lines, 2).await?;
+            let thread_is_loaded = loaded_threads
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|threads| threads.iter().any(|id| id.as_str() == Some(thread_id)));
+            if !thread_is_loaded {
+                return Err(CoreError::Conflict(
+                    "The Codex app-server no longer has this thread loaded for a live turn; no steer prompt was sent. Use Queue next instead.".into(),
+                ));
+            }
+
+            write_json_line(
+                &mut stdin,
+                &json!({
+                    "method": "turn/steer",
+                    "id": 3,
+                    "params": {
+                        "threadId": thread_id,
+                        "expectedTurnId": expected_turn_id,
+                        "clientUserMessageId": request_id,
+                        "input": [{
+                            "type": "text",
+                            "text": prompt,
+                        }],
+                    },
+                }),
+            )
+            .await?;
+            let accepted = read_response(&mut lines, 3).await?;
+            if accepted.get("turnId").and_then(Value::as_str) != Some(expected_turn_id) {
+                return Err(CoreError::Conflict(
+                    "Codex did not confirm the expected active turn; no steer prompt was confirmed as delivered.".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "Codex app-server steer timed out after {} ms",
+                    self.request_timeout.as_millis()
+                ),
+            ))),
+        };
+        if result.is_err() {
+            log_captured_stderr(&stderr, "steer active turn").await;
+        }
+        let _ = stdin.shutdown().await;
+        connection.close().await;
+        result
+    }
+
     pub(crate) async fn fork_thread_with_options(
         &self,
         thread_id: &str,
@@ -176,6 +274,20 @@ impl CodexAppServerClient {
         abort_rx: oneshot::Receiver<()>,
         events: mpsc::Sender<CodexAppServerLiveTurnEvent>,
     ) -> Result<CodexAppServerLiveTurnOutcome> {
+        let (steer_tx, steer_rx) = mpsc::channel(1);
+        drop(steer_tx);
+        self.run_live_turn_with_steering(params, launch_options, abort_rx, events, steer_rx)
+            .await
+    }
+
+    pub(crate) async fn run_live_turn_with_steering(
+        &self,
+        params: CodexAppServerLiveTurnParams,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+        abort_rx: oneshot::Receiver<()>,
+        events: mpsc::Sender<CodexAppServerLiveTurnEvent>,
+        mut steer_rx: mpsc::Receiver<CodexAppServerSteerRequest>,
+    ) -> Result<CodexAppServerLiveTurnOutcome> {
         let launch_options = launch_options.cloned().unwrap_or_default();
         let request_timeout = self.request_timeout;
         let mut abort_rx = abort_rx;
@@ -276,6 +388,8 @@ impl CodexAppServerClient {
         }
 
         let mut interrupt_request_id = 4_i64;
+        let mut steer_request_id = 5_i64;
+        let mut pending_steers = HashMap::new();
         let mut abort_deadline: Option<std::pin::Pin<Box<Sleep>>> = None;
         let mut abort_requested = false;
         let mut saw_current_turn_notification = false;
@@ -296,9 +410,49 @@ impl CodexAppServerClient {
                         &mut saw_current_turn_notification,
                         &events,
                         connection.shared,
+                        &mut pending_steers,
                     ).await? {
                         break Ok(outcome);
                     }
+                }
+                Some(steer_request) = steer_rx.recv() => {
+                    if abort_requested {
+                        let _ = steer_request.accepted.send(Err(CoreError::Conflict(
+                            "Codex is stopping; no steer prompt was sent.".into(),
+                        )));
+                        continue;
+                    }
+                    if steer_request.expected_thread_id != thread_id {
+                        let _ = steer_request.accepted.send(Err(CoreError::Conflict(
+                            "The active Codex thread changed before the steer was delivered; no prompt was sent.".into(),
+                        )));
+                        continue;
+                    }
+                    let Some(active_turn_id) = turn_id.as_deref() else {
+                        let _ = steer_request.accepted.send(Err(CoreError::Conflict(
+                            "Codex has not confirmed the active turn id; no steer prompt was sent.".into(),
+                        )));
+                        continue;
+                    };
+                    let protocol_request_id = steer_request_id;
+                    steer_request_id += 1;
+                    let request = json!({
+                        "method": "turn/steer",
+                        "id": protocol_request_id,
+                        "params": {
+                            "threadId": thread_id,
+                            "expectedTurnId": active_turn_id,
+                            "clientUserMessageId": steer_request.request_id,
+                            "input": [{"type": "text", "text": steer_request.prompt}],
+                        },
+                    });
+                    if let Err(error) = write_json_line(&mut stdin, &request).await {
+                        let _ = steer_request.accepted.send(Err(CoreError::Io(
+                            std::io::Error::other(error.to_string()),
+                        )));
+                        break Err(error);
+                    }
+                    pending_steers.insert(protocol_request_id, steer_request.accepted);
                 }
                 _ = &mut abort_rx, if !abort_requested => {
                     abort_requested = true;
@@ -345,6 +499,11 @@ impl CodexAppServerClient {
             }
         };
 
+        for (_, accepted) in pending_steers.drain() {
+            let _ = accepted.send(Err(CoreError::Io(std::io::Error::other(
+                "Codex ended before confirming steer delivery; do not resend until the chat is checked.",
+            ))));
+        }
         if outcome.is_err() {
             log_captured_stderr(&stderr, "live turn").await;
         }

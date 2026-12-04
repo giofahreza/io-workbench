@@ -30,3 +30,6 @@ tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true

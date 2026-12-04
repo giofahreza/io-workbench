@@ -2,6 +2,9 @@
 pub struct AgentRuntimeManager {
     runs: Arc<RwLock<HashMap<String, AgentRuntimeRecord>>>,
     admissions: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    pending_interactions: Arc<Mutex<HashMap<String, PendingAgentInteraction>>>,
+    seen_provider_interaction_ids:
+        Arc<Mutex<HashMap<String, HashMap<String, SeenCodexProviderRequest>>>>,
     codex_app_server: CodexAppServerClient,
     max_runs: usize,
     max_replay_events: usize,
@@ -13,7 +16,44 @@ struct AgentRuntimeRecord {
     replay: VecDeque<WsServerEvent>,
     replay_bytes: usize,
     abort_tx: Option<oneshot::Sender<()>>,
+    codex_steer_tx: Option<mpsc::Sender<CodexAppServerSteerRequest>>,
+    claude_steer_tx: Option<mpsc::Sender<ClaudeSteerRequest>>,
+    running: bool,
     last_activity: DateTime<Utc>,
+}
+
+struct ClaudeSteerRequest {
+    request_id: String,
+    message_uuid: String,
+    prompt: String,
+    accepted: oneshot::Sender<Result<()>>,
+}
+
+struct PendingClaudeSteer {
+    message_uuid: String,
+    accepted: oneshot::Sender<Result<()>>,
+}
+
+struct PendingAgentInteraction {
+    request: iowb_protocol::InteractionRequest,
+    user_id: Option<String>,
+    method: String,
+    provider_request_id: Value,
+    provider_params: Value,
+    responder: PendingInteractionResponder,
+    hub: WsHub,
+    response_id: String,
+}
+
+struct SeenCodexProviderRequest {
+    fingerprint: [u8; 32],
+    interaction_id: Option<String>,
+    pending: bool,
+}
+
+enum PendingInteractionResponder {
+    Codex(oneshot::Sender<crate::codex_app_server::CodexAppServerServerResponse>),
+    Claude(oneshot::Sender<crate::claude_approval::ClaudeMcpReply>),
 }
 
 #[derive(Clone)]
@@ -78,6 +118,7 @@ struct AgentCommandSpec {
     command: String,
     args: Vec<String>,
     stdin_prompt: bool,
+    claude_stream_input: bool,
     prompt: String,
 }
 
@@ -136,6 +177,9 @@ struct CodexAppServerLiveOutputNormalizer {
     emitted_agent_stream: bool,
     emitted_reasoning_stream: bool,
     command_output: HashMap<String, String>,
+    file_change_previews: HashMap<String, String>,
+    file_change_preview_order: VecDeque<String>,
+    file_change_preview_bytes: usize,
     completed_items: HashSet<String>,
     final_assistant_message: Option<String>,
     tool_messages: Vec<NormalizedToolMessage>,

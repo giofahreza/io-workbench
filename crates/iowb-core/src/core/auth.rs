@@ -2,11 +2,21 @@
 pub struct AuthManager {
     config: Arc<AppConfig>,
     storage: Storage,
+    auth_changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl AuthManager {
     pub fn new(config: Arc<AppConfig>, storage: Storage) -> Self {
-        Self { config, storage }
+        let (auth_changes, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            config,
+            storage,
+            auth_changes,
+        }
+    }
+
+    pub fn subscribe_auth_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.auth_changes.subscribe()
     }
 
     pub fn status(&self, token: Option<&str>) -> Result<AuthStatusResponse> {
@@ -107,9 +117,15 @@ impl AuthManager {
         if self.config.local_token.as_deref() == Some(token) {
             return Ok(true);
         }
-        self.storage
+        let revoked = self
+            .storage
             .revoke_auth_token(&hash_secret_token(token))
-            .map_err(CoreError::from)
+            .map_err(CoreError::from)?;
+        if revoked {
+            self.auth_changes
+                .send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        Ok(revoked)
     }
 
     pub fn authenticate_token(&self, token: Option<&str>) -> Result<Option<UserProfile>> {

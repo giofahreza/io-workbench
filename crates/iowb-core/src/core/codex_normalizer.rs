@@ -39,6 +39,17 @@ impl CodexAppServerLiveOutputNormalizer {
         if method == "thread/tokenUsage/updated" {
             return self.normalize_token_usage(params);
         }
+        match method {
+            "item/fileChange/patchUpdated" => self.remember_file_change_preview(params, params),
+            "item/started" | "item/updated" => {
+                if let Some(item) = params.get("item")
+                    && item.get("type").and_then(Value::as_str) == Some("fileChange")
+                {
+                    self.remember_file_change_preview(params, item);
+                }
+            }
+            _ => {}
+        }
         let visible = match method {
             "item/agentMessage/delta" => self.push_agent_message_delta(params),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -65,6 +76,86 @@ impl CodexAppServerLiveOutputNormalizer {
             self.emitted_visible_turn_output = true;
         }
         visible
+    }
+
+    fn remember_file_change_preview(&mut self, params: &Value, item: &Value) {
+        const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+        const TOTAL_MAX_BYTES: usize = 256 * 1024;
+        const PREVIEW_MAX_ITEMS: usize = 32;
+
+        let Some(item_id) = params
+            .get("itemId")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(changes) = item.get("changes").and_then(Value::as_array) else {
+            return;
+        };
+        if changes.is_empty() || changes.len() > 48 {
+            return;
+        }
+
+        let mut preview = String::new();
+        for change in changes {
+            let Some(path) = change
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(bounded_interaction_text)
+            else {
+                return;
+            };
+            let kind = change
+                .get("kind")
+                .and_then(|kind| kind.as_str().or_else(|| kind.get("type").and_then(Value::as_str)))
+                .unwrap_or("change");
+            let diff = change
+                .get("diff")
+                .and_then(Value::as_str)
+                .and_then(bounded_interaction_text)
+                .unwrap_or_else(|| "No textual diff supplied by Codex.".into());
+            let section = format!("--- {path} ({kind})\n{diff}\n");
+            for character in section.chars() {
+                if preview.len() + character.len_utf8() > PREVIEW_MAX_BYTES.saturating_sub(16) {
+                    preview.push_str("… [truncated]\n");
+                    break;
+                }
+                preview.push(character);
+            }
+            if preview.ends_with("… [truncated]\n") {
+                break;
+            }
+        }
+        if preview.is_empty() {
+            return;
+        }
+
+        if let Some(previous) = self.file_change_previews.remove(item_id) {
+            self.file_change_preview_bytes = self.file_change_preview_bytes.saturating_sub(previous.len());
+            self.file_change_preview_order.retain(|entry| entry != item_id);
+        }
+        while self.file_change_previews.len() >= PREVIEW_MAX_ITEMS
+            || self.file_change_preview_bytes.saturating_add(preview.len()) > TOTAL_MAX_BYTES
+        {
+            let Some(oldest) = self.file_change_preview_order.pop_front() else {
+                break;
+            };
+            if let Some(previous) = self.file_change_previews.remove(&oldest) {
+                self.file_change_preview_bytes = self.file_change_preview_bytes.saturating_sub(previous.len());
+            }
+        }
+        if preview.len() > TOTAL_MAX_BYTES {
+            return;
+        }
+        self.file_change_preview_bytes += preview.len();
+        self.file_change_preview_order.push_back(item_id.to_string());
+        self.file_change_previews.insert(item_id.to_string(), preview);
+    }
+
+    fn file_change_preview(&self, item_id: &str) -> Option<&str> {
+        self.file_change_previews.get(item_id).map(String::as_str)
     }
 
     fn finish(&mut self) -> String {

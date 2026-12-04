@@ -2,6 +2,7 @@
 // by responsibility below while remaining one private module namespace.
 mod chat_commands;
 pub mod claude_bridge;
+pub mod claude_approval;
 mod codex_app_server;
 mod external_sessions;
 

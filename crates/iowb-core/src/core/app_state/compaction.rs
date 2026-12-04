@@ -4,7 +4,7 @@ impl AppState {
             return;
         };
         let result = {
-            let _mutation = self.codex_app_server_mutation.lock().await;
+            let _mutation = self.codex_thread_mutation_lock(thread_id).await;
             self.codex_app_server.delete_thread(thread_id).await
         };
         if let Err(error) = result {

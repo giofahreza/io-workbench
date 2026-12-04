@@ -2,9 +2,11 @@ use std::cell::Cell;
 
 use chrono::Utc;
 use iowb_protocol::{
-    ChatCommandAction, ChatMessage, ForkSessionResponse, MessageRole, MessagesResponse,
-    ProjectSessionsPage, ProjectSummary, SessionRuntimeStatus, SessionSnapshotResponse,
-    SessionSummary, WsClientCommand, WsServerEvent,
+    ChatCommandAction, ChatMessage, ForkSessionResponse, InteractionAction, InteractionRequest,
+    InteractionStatus, MessageRole, MessagesResponse, ProjectSessionsPage, ProjectSummary,
+    QueueSessionPromptRequest, ResolveInteractionRequest, SessionRuntimeStatus,
+    SessionSnapshotResponse, SessionSummary, SteerSessionPromptRequest, WsClientCommand,
+    WsServerEvent,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc::UnboundedSender;
@@ -225,6 +227,9 @@ pub struct Chat {
     pub running: bool,
     pub request_id: Option<String>,
     pub pending_prompt: Option<String>,
+    pub pending_queue_prompt: Option<(String, String)>,
+    pub pending_steer_prompt: Option<(String, String)>,
+    pub queued_prompts: Vec<QueuedPromptInfo>,
     /// The server has said the run began; until then the prompt is still being sent.
     pub started: bool,
     /// An abort was asked for and the run has not ended yet.
@@ -239,6 +244,26 @@ pub struct Chat {
     pub input: Input,
     /// Tool calls and their output in full instead of a few lines each.
     pub show_tools: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TuiInteraction {
+    pub request: Option<InteractionRequest>,
+    pub session_id: String,
+    pub interaction_id: String,
+    pub status: InteractionStatus,
+    pub action: Option<InteractionAction>,
+    pub revision: u64,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueuedPromptInfo {
+    pub request_id: String,
+    pub prompt: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub action: String,
 }
 
 impl Chat {
@@ -299,6 +324,16 @@ pub struct App {
     pub screen: Screen,
     pub login: LoginForm,
     pub chat: Chat,
+    pub interactions: Vec<TuiInteraction>,
+    pub selected_interaction: usize,
+    pub expanded_interaction: bool,
+    pub interaction_detail_request_id: Option<String>,
+    pub interaction_detail_page: usize,
+    pub interaction_detail_reviewed_pages: usize,
+    pub answering_interaction_id: Option<String>,
+    pub interaction_answer_input: Input,
+    pub interaction_answer_width: Cell<usize>,
+    interaction_answer_draft_id: Option<String>,
     pub switcher: Option<Switcher>,
     pub rewind: Option<Rewind>,
     pub notice: Option<(String, u32)>,
@@ -376,6 +411,16 @@ impl App {
                 error: None,
             },
             chat: Chat::default(),
+            interactions: Vec::new(),
+            selected_interaction: 0,
+            expanded_interaction: false,
+            interaction_detail_request_id: None,
+            interaction_detail_page: 0,
+            interaction_detail_reviewed_pages: 0,
+            answering_interaction_id: None,
+            interaction_answer_input: Input::default(),
+            interaction_answer_width: Cell::new(0),
+            interaction_answer_draft_id: None,
             switcher: None,
             rewind: None,
             notice: None,
@@ -649,6 +694,309 @@ impl App {
         self.ws.as_ref().is_some_and(|ws| ws.send(command).is_ok())
     }
 
+    fn accept_interaction_request(&mut self, request: InteractionRequest) {
+        let interaction_id = request.interaction_id.clone();
+        let session_id = request.session_id.clone();
+        let revision = request.revision;
+        if let Some(existing) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+            if let Some(previous) = &existing.request
+                && {
+                    let mut previous_value = serde_json::to_value(previous).ok();
+                    if let Some(object) = previous_value.as_mut().and_then(serde_json::Value::as_object_mut) {
+                        object.insert("revision".into(), serde_json::json!(revision));
+                    }
+                    previous_value != serde_json::to_value(&request).ok()
+                }
+            {
+                existing.status = InteractionStatus::Unsupported;
+                existing.revision = existing.revision.max(revision);
+                existing.message = Some("The provider reused an interaction ID with different content. No action is available.".into());
+                if let Some(request) = &mut existing.request {
+                    request.actions.clear();
+                }
+                return;
+            }
+            if revision >= existing.revision {
+                let was_uncertain = matches!(existing.status, InteractionStatus::Uncertain | InteractionStatus::Answering);
+                existing.request = Some(request);
+                existing.session_id = session_id;
+                existing.revision = revision.max(existing.revision);
+                if was_uncertain {
+                    existing.status = InteractionStatus::Pending;
+                    existing.action = None;
+                    existing.message = None;
+                }
+            }
+        } else {
+            self.interactions.push(TuiInteraction {
+                request: Some(request),
+                session_id,
+                interaction_id,
+                status: InteractionStatus::Pending,
+                action: None,
+                revision,
+                message: None,
+            });
+        }
+        while self.interactions.len() > 64 {
+            let Some(index) = self.interactions.iter().position(|entry| !matches!(entry.status, InteractionStatus::Pending | InteractionStatus::Answering)) else {
+                break;
+            };
+            self.interactions.remove(index);
+        }
+        self.selected_interaction = self.selected_interaction.min(self.current_interaction_count().saturating_sub(1));
+    }
+
+    pub fn current_interaction_indices(&self) -> Vec<usize> {
+        let Some(session_id) = self.chat.current_id.as_deref() else {
+            return Vec::new();
+        };
+        self.interactions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, interaction)| (interaction.session_id == session_id).then_some(index))
+            .collect()
+    }
+
+    fn current_interaction_count(&self) -> usize {
+        self.current_interaction_indices().len()
+    }
+
+    pub fn selected_interaction(&self) -> Option<&TuiInteraction> {
+        let indices = self.current_interaction_indices();
+        self.interactions.get(*indices.get(self.selected_interaction)?)
+    }
+
+    pub fn selected_interaction_allow_is_displayable(&self) -> bool {
+        let Some(interaction) = self.selected_interaction() else { return false };
+        let Some(request) = interaction.request.as_ref() else { return false };
+        if request.review_incomplete
+            || !self.expanded_interaction
+            || self.interaction_detail_request_id.as_deref() != Some(interaction.interaction_id.as_str())
+            || !request.actions.contains(&InteractionAction::Allow)
+        {
+            return false;
+        }
+        let width = match self.chat.input_width.get() {
+            0 => 78,
+            width => width.saturating_sub(2).max(1),
+        };
+        let page_count = crate::ui::interaction_detail_page_count(request, width);
+        page_count > 0 && self.interaction_detail_reviewed_pages >= page_count
+    }
+
+    fn step_interaction(&mut self, delta: isize) {
+        let count = self.current_interaction_count();
+        if count == 0 {
+            self.selected_interaction = 0;
+        } else {
+            self.selected_interaction = (self.selected_interaction as isize + delta)
+                .rem_euclid(count as isize) as usize;
+        }
+        self.reset_interaction_detail_review();
+    }
+
+    fn reset_interaction_detail_review(&mut self) {
+        self.interaction_detail_request_id = None;
+        self.interaction_detail_page = 0;
+        self.interaction_detail_reviewed_pages = 0;
+    }
+
+    fn open_or_close_interaction_details(&mut self) {
+        let Some(interaction_id) = self
+            .selected_interaction()
+            .map(|interaction| interaction.interaction_id.clone())
+        else {
+            return;
+        };
+        if self.expanded_interaction
+            && self.interaction_detail_request_id.as_deref() == Some(interaction_id.as_str())
+        {
+            self.expanded_interaction = false;
+            self.reset_interaction_detail_review();
+            return;
+        }
+        self.expanded_interaction = true;
+        self.interaction_detail_request_id = Some(interaction_id);
+        self.interaction_detail_page = 0;
+        self.interaction_detail_reviewed_pages = 1;
+    }
+
+    fn step_interaction_detail_page(&mut self, delta: isize) {
+        if !self.expanded_interaction
+            || self
+                .selected_interaction()
+                .is_none_or(|interaction| {
+                    self.interaction_detail_request_id.as_deref()
+                        != Some(interaction.interaction_id.as_str())
+                })
+        {
+            return;
+        }
+        let Some(request) = self
+            .selected_interaction()
+            .and_then(|interaction| interaction.request.as_ref())
+        else {
+            return;
+        };
+        let width = match self.chat.input_width.get() {
+            0 => 78,
+            width => width.saturating_sub(2).max(1),
+        };
+        let page_count = crate::ui::interaction_detail_page_count(request, width);
+        let current_page = self.interaction_detail_page.min(page_count.saturating_sub(1));
+        let next_page = (current_page as isize + delta)
+            .clamp(0, page_count.saturating_sub(1) as isize) as usize;
+        self.interaction_detail_page = next_page;
+        if delta > 0 {
+            self.interaction_detail_reviewed_pages =
+                self.interaction_detail_reviewed_pages.max(next_page.saturating_add(1));
+        }
+    }
+
+    fn resolve_selected_interaction(
+        &mut self,
+        action: InteractionAction,
+        answers: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> bool {
+        let Some(interaction) = self.selected_interaction() else {
+            self.notify("There is no interaction request in this chat.");
+            return false;
+        };
+        let Some(request) = interaction.request.as_ref() else {
+            self.notify("Waiting for the request details before responding.");
+            return false;
+        };
+        if interaction.status != InteractionStatus::Pending {
+            self.notify("This interaction is not in a safely actionable state.");
+            return false;
+        }
+        if !request.actions.contains(&action) {
+            self.notify("That action is not available for this interaction.");
+            return false;
+        }
+        if request.review_incomplete
+            && matches!(action, InteractionAction::Allow | InteractionAction::Answer)
+        {
+            self.notify("The request details are incomplete; allowing or answering is disabled.");
+            return false;
+        }
+        if action == InteractionAction::Allow && !self.selected_interaction_allow_is_displayable() {
+            self.notify("This request does not fit safely in the TUI. Inspect and approve it in web or mobile.");
+            return false;
+        }
+        let interaction_id = interaction.interaction_id.clone();
+        let session_id = interaction.session_id.clone();
+        if !self.send_ws(WsClientCommand::ResolveInteraction {
+            request: ResolveInteractionRequest {
+                interaction_id: interaction_id.clone(),
+                session_id,
+                action,
+                answers,
+            },
+        }) {
+            self.notify("Not connected; no decision was sent.");
+            return false;
+        }
+        if let Some(interaction) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+            interaction.status = InteractionStatus::Answering;
+            interaction.action = Some(action);
+            interaction.message = Some("Decision sent; waiting for provider confirmation.".into());
+        }
+        true
+    }
+
+    fn open_interaction_answer(&mut self) {
+        let Some(interaction) = self.selected_interaction() else {
+            self.notify("There is no interaction request in this chat.");
+            return;
+        };
+        let Some(request) = interaction.request.as_ref() else {
+            self.notify("Waiting for the request details before answering.");
+            return;
+        };
+        if interaction.status != InteractionStatus::Pending || !request.actions.contains(&InteractionAction::Answer) {
+            self.notify("This interaction does not accept a structured answer.");
+            return;
+        }
+        let interaction_id = interaction.interaction_id.clone();
+        if self.interaction_answer_draft_id.as_deref() != Some(interaction_id.as_str()) {
+            self.interaction_answer_input.clear();
+            self.interaction_answer_draft_id = Some(interaction_id.clone());
+        }
+        self.answering_interaction_id = Some(interaction_id);
+        self.notify("Enter one JSON object with the answer fields; Enter submits, Esc keeps the draft.");
+    }
+
+    fn submit_interaction_answer(&mut self) {
+        let Some(interaction_id) = self.answering_interaction_id.clone() else {
+            return;
+        };
+        let raw = self.interaction_answer_input.text().trim().to_string();
+        if raw.len() > 32 * 1024 {
+            self.notify("Answer exceeds the 32 KiB limit; the draft is preserved.");
+            return;
+        }
+        let parsed = match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(serde_json::Value::Object(object)) => object.into_iter().collect(),
+            Ok(_) => {
+                self.notify("Answer must be a JSON object; the draft is preserved.");
+                return;
+            }
+            Err(error) => {
+                self.notify(format!("Invalid JSON answer: {error}"));
+                return;
+            }
+        };
+        if self.resolve_selected_interaction(InteractionAction::Answer, parsed) {
+            self.answering_interaction_id = None;
+        } else if self.selected_interaction().is_none_or(|entry| entry.interaction_id != interaction_id) {
+            self.answering_interaction_id = None;
+        }
+    }
+
+    fn interaction_answer_key(&mut self, key: KeyEvent) {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => {
+                self.answering_interaction_id = None;
+                self.notify("Answer draft kept. Press Alt+R to continue editing it.");
+            }
+            KeyCode::Enter if !alt && !shift => self.submit_interaction_answer(),
+            KeyCode::Enter => self.interaction_answer_input.insert("\n"),
+            _ => {
+                let prompt_width = self.chat.input_width.replace(self.interaction_answer_width.get());
+                std::mem::swap(&mut self.chat.input, &mut self.interaction_answer_input);
+                self.edit_input(key);
+                std::mem::swap(&mut self.chat.input, &mut self.interaction_answer_input);
+                self.chat.input_width.set(prompt_width);
+            }
+        }
+    }
+
+    fn interaction_key(&mut self, key: KeyEvent) -> bool {
+        if !key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        if self.selected_interaction().is_none() {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('y') => { self.resolve_selected_interaction(InteractionAction::Allow, Default::default()); }
+            KeyCode::Char('n') => { self.resolve_selected_interaction(InteractionAction::Deny, Default::default()); }
+            KeyCode::Char('x') => { self.resolve_selected_interaction(InteractionAction::Cancel, Default::default()); }
+            KeyCode::Char('r') => self.open_interaction_answer(),
+            KeyCode::Char('i') => self.open_or_close_interaction_details(),
+            KeyCode::Char('u') => self.step_interaction_detail_page(-1),
+            KeyCode::Char('d') => self.step_interaction_detail_page(1),
+            KeyCode::Char('j') => self.step_interaction(1),
+            KeyCode::Char('k') => self.step_interaction(-1),
+            _ => return false,
+        }
+        true
+    }
+
     fn on_ws_connection(&mut self, connected: bool, detail: String) {
         self.ws_connected = connected;
         self.ws_detail = detail;
@@ -662,12 +1010,121 @@ impl App {
             self.ws_dropped = false;
         } else {
             self.ws_dropped = true;
+            for interaction in &mut self.interactions {
+                if matches!(interaction.status, InteractionStatus::Pending | InteractionStatus::Answering) {
+                    interaction.status = InteractionStatus::Uncertain;
+                    interaction.message = Some("Connection lost. Reconnect to verify whether this request is still live.".into());
+                }
+            }
+            if let Some((request_id, prompt)) = self.chat.pending_queue_prompt.take() {
+                self.chat.queued_prompts.push(QueuedPromptInfo {
+                    request_id,
+                    prompt,
+                    status: "uncertain".into(),
+                    error: Some("Connection lost before queue confirmation".into()),
+                    action: "queue".into(),
+                });
+                if self.chat.queued_prompts.len() > 5 {
+                    self.chat.queued_prompts.remove(0);
+                }
+                self.notify("Queue status unconfirmed. Don’t resend until it reconnects.");
+            }
+            if let Some((request_id, prompt)) = self.chat.pending_steer_prompt.take() {
+                self.chat.queued_prompts.push(QueuedPromptInfo {
+                    request_id,
+                    prompt,
+                    status: "uncertain".into(),
+                    error: Some("Connection lost before steer confirmation".into()),
+                    action: "steer".into(),
+                });
+                if self.chat.queued_prompts.len() > 5 {
+                    self.chat.queued_prompts.remove(0);
+                }
+                self.notify("Steer delivery unconfirmed. Don’t resend until status is known.");
+            }
         }
     }
 
     fn on_ws_event(&mut self, event: WsServerEvent) {
         let current = self.chat.current_id.clone();
         match event {
+            WsServerEvent::InteractionRequired { interaction, .. }
+                if current.as_deref() == Some(interaction.session_id.as_str()) =>
+            {
+                self.accept_interaction_request(interaction);
+            }
+            WsServerEvent::InteractionUpdated {
+                interaction_id,
+                session_id,
+                status,
+                action,
+                revision,
+                message,
+                ..
+            } if current.as_deref() == Some(session_id.as_str()) => {
+                if let Some(existing) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+                    if revision > existing.revision {
+                        existing.status = status;
+                        existing.action = action;
+                        existing.revision = revision;
+                        existing.message = message;
+                    }
+                } else {
+                    self.interactions.push(TuiInteraction {
+                        request: None,
+                        session_id,
+                        interaction_id,
+                        status,
+                        action,
+                        revision,
+                        message,
+                    });
+                }
+                self.selected_interaction = self.selected_interaction.min(self.current_interaction_count().saturating_sub(1));
+                if matches!(status, InteractionStatus::Approved | InteractionStatus::Denied | InteractionStatus::Answered | InteractionStatus::Cancelled | InteractionStatus::Expired | InteractionStatus::Uncertain | InteractionStatus::Unsupported) {
+                    self.answering_interaction_id = None;
+                }
+            }
+            WsServerEvent::InteractionDecisionRejected {
+                interaction_id,
+                session_id,
+                message,
+                ..
+            } if current.as_deref() == Some(session_id.as_str()) => {
+                if let Some(existing) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+                    let stale = message.to_lowercase().contains("no longer pending")
+                        || message.to_lowercase().contains("does not belong");
+                    existing.status = if stale { InteractionStatus::Uncertain } else { InteractionStatus::Pending };
+                    existing.message = Some(message.clone());
+                    if !stale && existing.request.as_ref().is_some_and(|request| request.actions.contains(&InteractionAction::Answer)) {
+                        self.answering_interaction_id = Some(interaction_id.clone());
+                    }
+                }
+                if self.answering_interaction_id.as_deref() == Some(interaction_id.as_str())
+                    && (message.to_lowercase().contains("no longer pending") || message.to_lowercase().contains("does not belong"))
+                {
+                    self.answering_interaction_id = None;
+                }
+                self.notify(format!("Interaction was not accepted: {message}"));
+            }
+            WsServerEvent::InteractionSnapshotComplete { session_ids, pending_interaction_ids, .. }
+                if current.as_ref().is_some_and(|id| session_ids.contains(id)) =>
+            {
+                let pending = pending_interaction_ids.into_iter().collect::<std::collections::HashSet<_>>();
+                for interaction in self.interactions.iter_mut().filter(|entry| current.as_deref() == Some(entry.session_id.as_str())) {
+                    if !pending.contains(&interaction.interaction_id)
+                        && matches!(interaction.status, InteractionStatus::Pending | InteractionStatus::Answering)
+                    {
+                        interaction.status = InteractionStatus::Uncertain;
+                        interaction.message = Some("The live provider no longer owns this request. It cannot be approved from stale state.".into());
+                    }
+                }
+                if self.answering_interaction_id.as_ref().is_some_and(|id| !pending.contains(id)) {
+                    self.answering_interaction_id = None;
+                    self.interaction_answer_input.clear();
+                    self.interaction_answer_draft_id = None;
+                }
+            }
             WsServerEvent::Output {
                 session_id,
                 content,
@@ -714,6 +1171,45 @@ impl App {
             } => {
                 let ours = session_id.is_none() || session_id == current;
                 if ours {
+                    if let Some((request_id, prompt)) = self.chat.pending_steer_prompt.take() {
+                        if self.chat.input.is_empty() {
+                            self.chat.input.set(prompt.clone());
+                        }
+                        self.chat.queued_prompts.push(QueuedPromptInfo {
+                            request_id,
+                            prompt,
+                            status: "failed".into(),
+                            error: Some(details.clone().unwrap_or_else(|| message.clone())),
+                            action: "steer".into(),
+                        });
+                        if self.chat.queued_prompts.len() > 5 {
+                            self.chat.queued_prompts.remove(0);
+                        }
+                        self.notify(format!("Steer request failed: {message}"));
+                        return;
+                    }
+                    if let Some((request_id, prompt)) = self.chat.pending_queue_prompt.take() {
+                        if self.chat.input.is_empty() {
+                            self.chat.input.set(prompt.clone());
+                        }
+                        self.chat.queued_prompts.push(QueuedPromptInfo {
+                            request_id,
+                            prompt,
+                            status: "failed".into(),
+                            error: Some(details.clone().unwrap_or_else(|| message.clone())),
+                            action: "queue".into(),
+                        });
+                        if self.chat.queued_prompts.len() > 5 {
+                            self.chat.queued_prompts.remove(0);
+                        }
+                        self.notify(match details {
+                            Some(details) if !details.is_empty() => {
+                                format!("Queue request failed: {details}")
+                            }
+                            _ => format!("Queue request failed: {message}"),
+                        });
+                        return;
+                    }
                     self.chat.running = false;
                     self.chat.stopping = false;
                     self.notify(match details {
@@ -748,6 +1244,123 @@ impl App {
                 if current.as_deref() == Some(session_id.as_str()) =>
             {
                 self.notify("This chat needs its context recovered; use the web or mobile app.");
+            }
+            WsServerEvent::SessionDeleted { session_id }
+                if current.as_deref() == Some(session_id.as_str()) =>
+            {
+                self.interactions.retain(|entry| entry.session_id != session_id);
+                self.chat = Chat::default();
+                self.notify("This chat session was deleted.");
+            }
+            WsServerEvent::PromptQueueStatus {
+                session_id,
+                request_id,
+                action,
+                prompt,
+                status,
+                error,
+            } if current.as_deref() == Some(session_id.as_str()) => {
+                let prior_status = self
+                    .chat
+                    .queued_prompts
+                    .iter()
+                    .find(|item| item.request_id == request_id)
+                    .map(|item| item.status.clone());
+                if let Some(existing) = self
+                    .chat
+                    .queued_prompts
+                    .iter_mut()
+                    .find(|item| item.request_id == request_id)
+                {
+                    existing.status = status.clone();
+                    existing.error = error.clone();
+                    existing.action = action.clone();
+                } else {
+                    self.chat.queued_prompts.push(QueuedPromptInfo {
+                        request_id: request_id.clone(),
+                        prompt: prompt.clone(),
+                        status: status.clone(),
+                        error: error.clone(),
+                        action: action.clone(),
+                    });
+                    if self.chat.queued_prompts.len() > 5 {
+                        self.chat.queued_prompts.remove(0);
+                    }
+                }
+                let pending = if action == "steer" {
+                    self.chat.pending_steer_prompt.take()
+                } else {
+                    self.chat.pending_queue_prompt.take()
+                };
+                if pending.as_ref().is_some_and(|(id, _)| id != &request_id) {
+                    if action == "steer" {
+                        self.chat.pending_steer_prompt = pending;
+                    } else {
+                        self.chat.pending_queue_prompt = pending;
+                    }
+                } else {
+                    match status.as_str() {
+                        "steering" => {
+                            self.chat.pending_steer_prompt = pending;
+                            self.notify("Steering the current response…");
+                        }
+                        "steered" => {
+                            if let Some((_, draft)) = pending
+                                && self.chat.input.text() == draft
+                            {
+                                self.chat.input.clear();
+                            } else if matches!(
+                                prior_status.as_deref(),
+                                Some("uncertain" | "sending")
+                            ) && self.chat.input.text() == prompt
+                            {
+                                self.chat.input.clear();
+                            }
+                            self.notify("Prompt steered into the current response.");
+                        }
+                        "uncertain" => {
+                            self.notify("Steer delivery is unconfirmed. Don’t resend yet.");
+                        }
+                        "queued" => {
+                            if let Some((_, draft)) = pending
+                                && self.chat.input.text() == draft
+                            {
+                                self.chat.input.clear();
+                            } else if matches!(
+                                prior_status.as_deref(),
+                                Some("uncertain" | "sending")
+                            ) && self.chat.input.text() == prompt
+                            {
+                                self.chat.input.clear();
+                            }
+                            self.notify("Queued for next turn.");
+                        }
+                        "delivered" => self.notify("Queued prompt delivered to the agent."),
+                        "failed" => {
+                            if self.chat.input.is_empty() {
+                                self.chat
+                                    .input
+                                    .set(pending.map(|(_, draft)| draft).unwrap_or(prompt));
+                            }
+                            self.notify(format!(
+                                "Prompt was not {}: {}",
+                                if action == "steer" {
+                                    "steered"
+                                } else {
+                                    "delivered"
+                                },
+                                error.unwrap_or_else(|| "retry required".into())
+                            ));
+                        }
+                        _ => {
+                            if action == "steer" {
+                                self.chat.pending_steer_prompt = pending;
+                            } else {
+                                self.chat.pending_queue_prompt = pending;
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -922,6 +1535,14 @@ impl App {
     fn open_session(&mut self, session_id: String) {
         self.command_ui = CommandUi::default();
         self.switcher = None;
+        if let Some(previous_id) = self.chat.current_id.clone().filter(|id| id != &session_id) {
+            for interaction in self.interactions.iter_mut().filter(|entry| entry.session_id == previous_id) {
+                if matches!(interaction.status, InteractionStatus::Pending | InteractionStatus::Answering) {
+                    interaction.status = InteractionStatus::Uncertain;
+                    interaction.message = Some("This chat is not selected. Reopen it to verify the live request before responding.".into());
+                }
+            }
+        }
         let show_tools = self.chat.show_tools;
         self.chat = Chat::opening(session_id.clone());
         self.chat.show_tools = show_tools;
@@ -939,6 +1560,48 @@ impl App {
         self.send_prompt_checked(false);
     }
 
+    fn steer_prompt(&mut self) {
+        let Some(session) = self.chat.session.clone() else {
+            self.notify("Open a chat first (Ctrl+K).");
+            return;
+        };
+        if !self.chat.running || !self.chat.started || self.chat.stopping {
+            self.notify("Steering is available only while a response is running.");
+            return;
+        }
+        if !matches!(session.provider.as_str(), "codex" | "claude") {
+            self.notify("Steering is currently supported only for Codex and Claude chats.");
+            return;
+        }
+        if self
+            .chat
+            .queued_prompts
+            .iter()
+            .any(|item| item.status == "uncertain" || item.status == "sending")
+        {
+            self.notify("A previous prompt delivery is unconfirmed. Don’t resend yet.");
+            return;
+        }
+        let prompt = self.chat.input.text().trim().to_string();
+        if prompt.is_empty() {
+            self.notify("Enter a prompt to steer the response.");
+            return;
+        }
+        let request_id = format!("tui-steer-{}", Utc::now().timestamp_micros());
+        if !self.send_ws(WsClientCommand::SteerSessionPrompt {
+            request: SteerSessionPromptRequest {
+                request_id: request_id.clone(),
+                session_id: session.id,
+                prompt: prompt.clone(),
+            },
+        }) {
+            self.notify("Not connected; steer was not sent.");
+            return;
+        }
+        self.chat.pending_steer_prompt = Some((request_id, prompt));
+        self.notify("Sending steer request…");
+    }
+
     fn send_prompt_checked(&mut self, validated: bool) {
         let prompt = self.chat.input.text().trim().to_string();
         if prompt.is_empty() {
@@ -953,7 +1616,42 @@ impl App {
             return;
         }
         if self.chat.running {
-            self.notify("A reply is still running. Esc stops it.");
+            if !self.chat.started || self.chat.stopping {
+                self.notify("Wait until the response starts before queueing a follow-up.");
+                return;
+            }
+            if self
+                .chat
+                .queued_prompts
+                .iter()
+                .any(|item| item.status == "uncertain")
+            {
+                self.notify("Queue status is unconfirmed. Wait for reconnection before retrying.");
+                return;
+            }
+            let request_id = format!("tui-queue-{}", Utc::now().timestamp_micros());
+            let command = WsClientCommand::QueueSessionPrompt {
+                request: QueueSessionPromptRequest {
+                    request_id: request_id.clone(),
+                    provider: session.provider,
+                    runtime: session.runtime,
+                    project_path: session.project_path.clone(),
+                    prompt: prompt.clone(),
+                    session_id: session.id.clone(),
+                    model: session.model.clone(),
+                    effort: session.effort.clone(),
+                    effort_override: None,
+                    mode: session.mode.clone(),
+                    thinking: session.thinking,
+                    fast: session.fast,
+                },
+            };
+            if !self.send_ws(command) {
+                self.notify("Not connected; prompt was not queued.");
+                return;
+            }
+            self.chat.pending_queue_prompt = Some((request_id, prompt));
+            self.notify("Adding prompt to next-turn queue…");
             return;
         }
         let request_id = format!("tui-{}", Utc::now().timestamp_micros());
@@ -1034,6 +1732,7 @@ impl App {
                     switcher.clamp();
                 }
                 None if self.rewind.is_some() => {}
+                None if self.answering_interaction_id.is_some() => self.interaction_answer_input.insert(&text),
                 None => self.chat.input.insert(&text),
             },
             Screen::Login => {}
@@ -1134,6 +1833,13 @@ impl App {
     /// get in the way of typing are Esc, Ctrl combinations, the paging keys and
     /// Up/Down once the cursor has no row left to move to.
     fn chat_key(&mut self, key: KeyEvent) {
+        if self.answering_interaction_id.is_some() {
+            self.interaction_answer_key(key);
+            return;
+        }
+        if self.interaction_key(key) {
+            return;
+        }
         if self.command_key(key) {
             return;
         }
@@ -1151,6 +1857,7 @@ impl App {
             KeyCode::Char('l') if ctrl => self.sign_out("Signed out.", false),
             KeyCode::Char('c') if ctrl => self.interrupt(),
             KeyCode::Char('o') if ctrl => self.toggle_tools(),
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::ALT) => self.steer_prompt(),
             KeyCode::PageUp => self.page_up(page),
             KeyCode::PageDown => self.scroll_down(page),
             KeyCode::Home if ctrl => self.scroll_up(usize::MAX / 2),
@@ -1509,7 +2216,9 @@ include!("app_commands.rs");
 
 #[cfg(test)]
 mod tests {
-    use iowb_protocol::Provider;
+    use iowb_protocol::{
+        InteractionChoice, InteractionKind, InteractionQuestion, Provider,
+    };
     use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -1596,6 +2305,30 @@ mod tests {
         (app, rx, ws_rx)
     }
 
+    fn interaction_request(
+        id: &str,
+        kind: InteractionKind,
+        actions: Vec<InteractionAction>,
+    ) -> InteractionRequest {
+        InteractionRequest {
+            interaction_id: id.into(),
+            session_id: "s1".into(),
+            provider: Provider::Codex,
+            kind,
+            title: "Codex request".into(),
+            detail: Some("fixture details".into()),
+            command: Some("printf safe".into()),
+            cwd: Some("/tmp/fixture".into()),
+            diff: None,
+            questions: Vec::new(),
+            fields: Vec::new(),
+            review_incomplete: false,
+            actions,
+            revision: 1,
+            created_at: Utc::now(),
+        }
+    }
+
     #[test]
     fn login_form_moves_between_fields_and_hides_nothing_until_submitted() {
         let (mut app, _rx) = app();
@@ -1611,6 +2344,142 @@ mod tests {
         );
         app.update(ctrl('u'));
         assert!(app.login.username.is_empty());
+    }
+
+    #[test]
+    fn interaction_allow_is_single_use_and_stale_snapshot_cannot_reopen_it() {
+        let (mut app, _events, mut commands) = open_chat();
+        let request = interaction_request(
+            "interaction-1",
+            InteractionKind::CommandApproval,
+            vec![InteractionAction::Allow, InteractionAction::Deny],
+        );
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: request.clone(),
+            owner_user_id: None,
+        }));
+        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Pending);
+
+        app.update(key_with(KeyCode::Char('i'), KeyModifiers::ALT));
+        app.update(key_with(KeyCode::Char('y'), KeyModifiers::ALT));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            WsClientCommand::ResolveInteraction { request }
+                if request.interaction_id == "interaction-1"
+                    && request.session_id == "s1"
+                    && request.action == InteractionAction::Allow
+        ));
+        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Answering);
+        app.update(key_with(KeyCode::Char('n'), KeyModifiers::ALT));
+        assert!(commands.try_recv().is_err());
+
+        app.update(Msg::Ws(WsServerEvent::InteractionUpdated {
+            interaction_id: "interaction-1".into(),
+            session_id: "s1".into(),
+            status: InteractionStatus::Approved,
+            action: Some(InteractionAction::Allow),
+            revision: 3,
+            message: Some("confirmed".into()),
+            owner_user_id: None,
+        }));
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: request,
+            owner_user_id: None,
+        }));
+        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Approved);
+        app.update(key_with(KeyCode::Char('y'), KeyModifiers::ALT));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn interaction_id_content_change_fails_closed_even_with_a_newer_revision() {
+        let (mut app, _events, _commands) = open_chat();
+        let request = interaction_request(
+            "interaction-reused",
+            InteractionKind::CommandApproval,
+            vec![InteractionAction::Allow, InteractionAction::Deny],
+        );
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: request.clone(),
+            owner_user_id: None,
+        }));
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: InteractionRequest {
+                title: "A different command".into(),
+                revision: 2,
+                ..request
+            },
+            owner_user_id: None,
+        }));
+
+        let interaction = app.selected_interaction().unwrap();
+        assert_eq!(interaction.status, InteractionStatus::Unsupported);
+        assert!(interaction.request.as_ref().unwrap().actions.is_empty());
+        assert!(interaction.message.as_deref().unwrap().contains("different content"));
+    }
+
+    #[test]
+    fn incomplete_interaction_review_cannot_be_allowed_from_tui() {
+        let (mut app, _events, mut commands) = open_chat();
+        let mut request = interaction_request(
+            "incomplete-review",
+            InteractionKind::CommandApproval,
+            vec![InteractionAction::Allow, InteractionAction::Deny],
+        );
+        request.review_incomplete = true;
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: request,
+            owner_user_id: None,
+        }));
+
+        app.update(key_with(KeyCode::Char('i'), KeyModifiers::ALT));
+        assert!(!app.selected_interaction_allow_is_displayable());
+        app.update(key_with(KeyCode::Char('y'), KeyModifiers::ALT));
+
+        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Pending);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn interaction_answers_keep_invalid_drafts_and_send_typed_json() {
+        let (mut app, _events, mut commands) = open_chat();
+        let mut request = interaction_request(
+            "interaction-question",
+            InteractionKind::UserInput,
+            vec![InteractionAction::Answer, InteractionAction::Cancel],
+        );
+        request.questions = vec![InteractionQuestion {
+            id: "goal".into(),
+            header: "Goal".into(),
+            question: "What should the command do?".into(),
+            secret: false,
+            allow_other: false,
+            multi_select: false,
+            options: vec![InteractionChoice {
+                value: "safe".into(),
+                label: "Safe fixture".into(),
+                description: None,
+            }],
+        }];
+        app.update(Msg::Ws(WsServerEvent::InteractionRequired {
+            interaction: request,
+            owner_user_id: None,
+        }));
+        app.update(key_with(KeyCode::Char('r'), KeyModifiers::ALT));
+        app.update(Msg::Paste("[]".into()));
+        app.update(key(KeyCode::Enter));
+        assert_eq!(app.interaction_answer_input.text(), "[]");
+        assert!(commands.try_recv().is_err());
+
+        app.interaction_answer_input.set("{\"goal\":\"safe\"}");
+        app.update(key(KeyCode::Enter));
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            WsClientCommand::ResolveInteraction { request }
+                if request.action == InteractionAction::Answer
+                    && request.answers.get("goal").and_then(serde_json::Value::as_str) == Some("safe")
+        ));
+        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Answering);
     }
 
     fn header(name: &str, value: &str) -> Header {
@@ -1908,12 +2777,151 @@ mod tests {
         assert_eq!(app.chat.messages.last().unwrap().content, "fix it");
         assert_eq!(app.chat.phase(), Some("Sending"));
 
-        // While the reply runs a second prompt is refused rather than queued.
+        // A follow-up queues only once the response is running.
+        app.chat.started = true;
         typed(&mut app, "again");
         app.update(key(KeyCode::Enter));
-        assert!(ws.try_recv().is_err());
-        assert!(app.notice.is_some());
-        assert_eq!(app.chat.input.text(), "again", "the draft is kept");
+        let queue_id = match ws.try_recv().unwrap() {
+            WsClientCommand::QueueSessionPrompt { request } => {
+                assert_eq!(request.prompt, "again");
+                assert_eq!(request.session_id, "s1");
+                request.request_id
+            }
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(
+            app.chat.input.text(),
+            "again",
+            "keep the draft until acknowledgement"
+        );
+        app.update(Msg::Ws(WsServerEvent::PromptQueueStatus {
+            session_id: "s1".into(),
+            request_id: queue_id.clone(),
+            action: "queue".into(),
+            prompt: "again".into(),
+            status: "queued".into(),
+            error: None,
+        }));
+        assert!(app.chat.input.is_empty());
+        app.update(Msg::Ws(WsServerEvent::PromptQueueStatus {
+            session_id: "s1".into(),
+            request_id: queue_id,
+            action: "queue".into(),
+            prompt: "again".into(),
+            status: "delivered".into(),
+            error: None,
+        }));
+        assert_eq!(
+            app.chat.input.text(),
+            "",
+            "only an acknowledged queue entry clears the draft"
+        );
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Queued prompt delivered to the agent.")
+        );
+
+        typed(&mut app, "keep this retry draft");
+        app.update(key(KeyCode::Enter));
+        let uncertain_id = match ws.try_recv().unwrap() {
+            WsClientCommand::QueueSessionPrompt { request } => request.request_id,
+            other => panic!("unexpected command {other:?}"),
+        };
+        app.on_ws_connection(false, "connection lost".into());
+        assert_eq!(app.chat.input.text(), "keep this retry draft");
+        app.update(key(KeyCode::Enter));
+        assert!(
+            ws.try_recv().is_err(),
+            "uncertain delivery must not be duplicated"
+        );
+
+        app.update(Msg::Ws(WsServerEvent::PromptQueueStatus {
+            session_id: "s1".into(),
+            request_id: uncertain_id,
+            action: "queue".into(),
+            prompt: "keep this retry draft".into(),
+            status: "failed".into(),
+            error: Some("queue unavailable".into()),
+        }));
+        assert_eq!(app.chat.input.text(), "keep this retry draft");
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Prompt was not delivered: queue unavailable")
+        );
+    }
+
+    #[test]
+    fn codex_steer_keeps_the_draft_until_ack_and_blocks_uncertain_retry() {
+        let (mut app, _rx, mut ws) = open_chat();
+        app.chat.running = true;
+        app.chat.started = true;
+        typed(&mut app, "steer the current turn");
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::ALT,
+        )));
+        let first_request_id = match ws.try_recv().unwrap() {
+            WsClientCommand::SteerSessionPrompt { request } => {
+                assert_eq!(request.session_id, "s1");
+                assert_eq!(request.prompt, "steer the current turn");
+                request.request_id
+            }
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(app.chat.input.text(), "steer the current turn");
+        app.update(Msg::Ws(WsServerEvent::PromptQueueStatus {
+            session_id: "s1".into(),
+            request_id: first_request_id.clone(),
+            action: "steer".into(),
+            prompt: "steer the current turn".into(),
+            status: "steering".into(),
+            error: None,
+        }));
+        assert_eq!(app.chat.input.text(), "steer the current turn");
+        app.update(Msg::Ws(WsServerEvent::PromptQueueStatus {
+            session_id: "s1".into(),
+            request_id: first_request_id,
+            action: "steer".into(),
+            prompt: "steer the current turn".into(),
+            status: "steered".into(),
+            error: None,
+        }));
+        assert!(app.chat.input.is_empty());
+        assert_eq!(
+            app.chat
+                .queued_prompts
+                .last()
+                .map(|entry| entry.status.as_str()),
+            Some("steered")
+        );
+
+        typed(&mut app, "keep this unconfirmed steer");
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::ALT,
+        )));
+        let uncertain_request_id = match ws.try_recv().unwrap() {
+            WsClientCommand::SteerSessionPrompt { request } => request.request_id,
+            other => panic!("unexpected command {other:?}"),
+        };
+        app.update(Msg::Ws(WsServerEvent::PromptQueueStatus {
+            session_id: "s1".into(),
+            request_id: uncertain_request_id,
+            action: "steer".into(),
+            prompt: "keep this unconfirmed steer".into(),
+            status: "uncertain".into(),
+            error: None,
+        }));
+        assert_eq!(app.chat.input.text(), "keep this unconfirmed steer");
+        app.update(Msg::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::ALT,
+        )));
+        assert!(
+            ws.try_recv().is_err(),
+            "an uncertain steer must not be duplicated"
+        );
+        assert_eq!(app.chat.input.text(), "keep this unconfirmed steer");
     }
 
     #[test]

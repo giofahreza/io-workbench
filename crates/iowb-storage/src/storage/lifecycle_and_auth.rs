@@ -247,6 +247,22 @@ impl Storage {
                 CREATE INDEX IF NOT EXISTS idx_session_drafts_session
                     ON session_drafts(session_id, updated_at DESC);
 
+                CREATE TABLE IF NOT EXISTS queued_chat_prompts (
+                    request_id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT 'queue',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_queued_chat_prompts_session
+                    ON queued_chat_prompts(session_id, status, created_at, request_id);
+
                 CREATE TABLE IF NOT EXISTS session_forks (
                     user_id TEXT NOT NULL,
                     source_session_id TEXT NOT NULL,
@@ -397,6 +413,20 @@ impl Storage {
             if has_fast == 0 {
                 conn.execute_batch("ALTER TABLE durable_chat_runs ADD COLUMN fast INTEGER;")?;
             }
+
+            let has_prompt_action: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('queued_chat_prompts') WHERE name = 'action'",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_prompt_action == 0 {
+                conn.execute_batch(
+                    "ALTER TABLE queued_chat_prompts ADD COLUMN action TEXT NOT NULL DEFAULT 'queue';",
+                )?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_queued_chat_prompts_action_session ON queued_chat_prompts(action, session_id, status, created_at, request_id);",
+            )?;
 
             let has_rollover_kind: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM pragma_table_info('session_context_rollovers') WHERE name = 'kind'",

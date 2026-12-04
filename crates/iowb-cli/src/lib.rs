@@ -53,6 +53,9 @@ enum Command {
         #[arg(long)]
         cwd: PathBuf,
     },
+    /// Private MCP helper owned by a managed Claude Code process.
+    #[command(name = "claude-approval-mcp", hide = true)]
+    ClaudeApprovalMcp,
     /// Inspect local configuration, optional host tools, and the running health endpoint.
     Doctor(DoctorArgs),
     /// Print a safe, non-mutating first-run and repair checklist.
@@ -189,12 +192,20 @@ struct DoctorReport {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if matches!(&cli.command, Some(Command::ClaudeApprovalMcp)) {
+        unsafe {
+            env::remove_var("IO_WORKBENCH_TOKEN");
+        }
+        return tokio::runtime::Runtime::new()?
+            .block_on(iowb_core::claude_approval::serve_mcp_stdio())
+            .map_err(Into::into);
+    }
     // Capture the local bearer in AppConfig, then remove its bootstrap
     // environment variable before tracing or Tokio can create threads. This
     // keeps it out of every ordinary server, Git, MCP, doctor, and provider
     // child process while the in-memory config continues to authenticate the
     // loopback host.
-    let cli = Cli::parse();
     let config = apply_overrides(AppConfig::from_env()?, &cli);
     // SAFETY: this happens before tracing initialization and runtime creation,
     // so no library worker thread can concurrently access the process
@@ -240,7 +251,7 @@ pub fn run() -> anyhow::Result<()> {
                 println!("io-workbench {}", iowb_server::VERSION);
                 Ok(())
             }
-            Command::Claude { .. } | Command::ClaudeBridge { .. } => {
+            Command::Claude { .. } | Command::ClaudeBridge { .. } | Command::ClaudeApprovalMcp => {
                 unreachable!("handled before runtime startup")
             }
         }
@@ -972,6 +983,17 @@ mod tests {
 
         let config = test_config(IpAddr::V6(Ipv6Addr::LOCALHOST), 8123);
         assert_eq!(health_url(&config), "http://[::1]:8123/health");
+    }
+
+    #[test]
+    fn claude_permission_mcp_helper_is_hidden_but_parsable() {
+        let cli = Cli::try_parse_from(["io-workbench", "claude-approval-mcp"])
+            .expect("hidden helper command parses");
+        assert!(matches!(cli.command, Some(Command::ClaudeApprovalMcp)));
+        let help = <Cli as clap::CommandFactory>::command()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("claude-approval-mcp"));
     }
 
     #[test]

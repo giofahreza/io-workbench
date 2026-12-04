@@ -1,13 +1,147 @@
+fn claude_stream_input_message(prompt: &str, message_uuid: &str, steering: bool) -> Value {
+    let mut message = serde_json::json!({
+        "type": "user",
+        "uuid": message_uuid,
+        "message": { "role": "user", "content": prompt },
+        "parent_tool_use_id": null,
+        "origin": { "kind": "human" },
+    });
+    if steering {
+        message["priority"] = serde_json::json!("now");
+    }
+    message
+}
+
+async fn write_claude_stream_input(
+    stdin: &mut tokio::process::ChildStdin,
+    prompt: &str,
+    message_uuid: &str,
+    steering: bool,
+) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(&claude_stream_input_message(prompt, message_uuid, steering))
+        .map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    stdin.write_all(&line).await?;
+    stdin.flush().await
+}
+
 impl AgentRuntimeManager {
     pub fn new(max_runs: usize) -> Self {
         Self {
             runs: Arc::new(RwLock::new(HashMap::new())),
             admissions: Arc::new(Mutex::new(HashMap::new())),
+            pending_interactions: Arc::new(Mutex::new(HashMap::new())),
+            seen_provider_interaction_ids: Arc::new(Mutex::new(HashMap::new())),
             codex_app_server: default_codex_app_server_client(),
             max_runs,
             max_replay_events: 256,
             max_replay_bytes: AGENT_REPLAY_MAX_BYTES,
             max_output_bytes: AGENT_ASSISTANT_MESSAGE_MAX_BYTES,
+        }
+    }
+
+    pub async fn steer_claude_session_prompt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        let key = agent_run_key(Provider::Claude, session_id);
+        let sender = {
+            let runs = self.runs.read().await;
+            let record = runs
+                .get(&key)
+                .filter(|record| record.running)
+                .ok_or_else(|| {
+                    CoreError::Conflict(
+                        "The Claude response has already finished; use Queue next instead.".into(),
+                    )
+                })?;
+            record.claude_steer_tx.clone().ok_or_else(|| {
+                CoreError::Conflict(
+                    "This Claude session cannot accept live steering. Workbench requires Claude Code v2.1.286 or newer with its default CLI arguments; use Queue next instead.".into(),
+                )
+            })?
+        };
+        let (accepted, receipt) = oneshot::channel();
+        let request = ClaudeSteerRequest {
+            request_id: request_id.to_string(),
+            message_uuid: Uuid::new_v4().to_string(),
+            prompt: prompt.to_string(),
+            accepted,
+        };
+        match tokio::time::timeout(Duration::from_secs(15), async {
+            sender.send(request).await.map_err(|_| {
+                CoreError::Conflict(
+                    "The Claude process stopped accepting steering; use Queue next instead.".into(),
+                )
+            })?;
+            receipt.await.map_err(|_| {
+                CoreError::Io(std::io::Error::other(
+                    "Claude ended before confirming the steered message.",
+                ))
+            })?
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Io(std::io::Error::other(
+                "Claude did not confirm the steered message before the delivery timeout. Do not resend it until its status is checked.",
+            ))),
+        }
+    }
+
+    pub async fn steer_codex_session_prompt(
+        &self,
+        session_id: &str,
+        expected_thread_id: &str,
+        request_id: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        let key = agent_run_key(Provider::Codex, session_id);
+        let sender = {
+            let runs = self.runs.read().await;
+            let record = runs
+                .get(&key)
+                .filter(|record| record.running)
+                .ok_or_else(|| {
+                    CoreError::Conflict(
+                        "The Codex response has already finished; use Queue next instead.".into(),
+                    )
+                })?;
+            record.codex_steer_tx.clone().ok_or_else(|| {
+                CoreError::Conflict(
+                    "This Codex runtime cannot accept live steering; use Queue next instead."
+                        .into(),
+                )
+            })?
+        };
+        let (accepted, receipt) = oneshot::channel();
+        let request = CodexAppServerSteerRequest {
+            expected_thread_id: expected_thread_id.to_string(),
+            request_id: request_id.to_string(),
+            prompt: prompt.to_string(),
+            accepted,
+        };
+        match tokio::time::timeout(Duration::from_secs(15), async {
+            sender.send(request).await.map_err(|_| {
+                CoreError::Conflict(
+                    "The Codex app-server stopped accepting steer requests; use Queue next instead."
+                        .into(),
+                )
+            })?;
+            receipt.await.map_err(|_| {
+                CoreError::Io(std::io::Error::other(
+                    "Codex ended before confirming the steered message.",
+                ))
+            })?
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CoreError::Io(std::io::Error::other(
+                "Codex did not confirm the steered message before the delivery timeout. Do not resend it until its status is checked.",
+            ))),
         }
     }
 
@@ -29,13 +163,21 @@ impl AgentRuntimeManager {
                 return self.start_codex_app_server_live(context).await;
             }
             if context.provider == Provider::Claude && context.runtime == ChatRuntime::NativeCli {
-                let attempted = context.durable_run_id.as_deref()
-                    .map(|id| context.storage.native_run_submission(id)).transpose()?.flatten();
-                if attempted.as_ref().is_some_and(|(transport, _)| transport != "claude_bridge") {
+                let attempted = context
+                    .durable_run_id
+                    .as_deref()
+                    .map(|id| context.storage.native_run_submission(id))
+                    .transpose()?
+                    .flatten();
+                if attempted
+                    .as_ref()
+                    .is_some_and(|(transport, _)| transport != "claude_bridge")
+                {
                     return Err(CoreError::Conflict("Claude delivery was previously attempted in a separate runtime. Inspect the native conversation before retrying; this prompt was not resent.".into()));
                 }
                 if let Some(id) = context.native_resume_session_id.as_deref()
-                    && let Some(client) = claude_bridge::Client::discover(id, &context.project_path).await?
+                    && let Some(client) =
+                        claude_bridge::Client::discover(id, &context.project_path).await?
                 {
                     if attempted.is_some() {
                         // A new helper with an empty ledger cannot establish
@@ -48,11 +190,59 @@ impl AgentRuntimeManager {
                 if attempted.is_some() {
                     return Err(CoreError::Conflict("Claude delivery was previously attempted. Inspect the native conversation before retrying; this prompt was not resent.".into()));
                 }
-                if claude_bridge::private_owner(&context.project_path, context.native_resume_session_id.as_deref()) {
+                if claude_bridge::private_owner(
+                    &context.project_path,
+                    context.native_resume_session_id.as_deref(),
+                ) {
                     return Err(CoreError::Conflict("This Claude chat may be owned by a separate CLI runtime. Finish its turn and exit, or reopen it with `io-workbench claude --resume <native-session-id>` to keep the terminal open. No message was sent.".into()));
                 }
             }
 
+            let claude_stream_input_supported = runtime_provider == Provider::Claude
+                && !custom_agent_args_configured(runtime_provider)
+                && claude_cli_supports_realtime_steering(&provider_executable(runtime_provider))
+                    .await;
+            let custom_args_configured = custom_agent_args_configured(runtime_provider);
+            let claude_question_check_applicable = claude_question_bridge_enabled(
+                runtime_provider,
+                context.runtime,
+                custom_args_configured,
+                true,
+            );
+            let claude_question_tool_supported = if claude_question_check_applicable {
+                claude_cli_supports_workbench_question_tool(&provider_executable(runtime_provider))
+                    .await
+            } else {
+                false
+            };
+            let claude_question_bridge_enabled = claude_question_bridge_enabled(
+                runtime_provider,
+                context.runtime,
+                custom_args_configured,
+                claude_question_tool_supported,
+            );
+            let claude_permission_check_applicable = claude_permission_bridge_enabled(
+                runtime_provider,
+                context.runtime,
+                context.mode.as_deref(),
+                custom_args_configured,
+                true,
+            );
+            let claude_permission_tool_supported = if claude_permission_check_applicable {
+                claude_cli_supports_permission_prompt_tool(&provider_executable(runtime_provider))
+                    .await
+            } else {
+                false
+            };
+            let claude_permission_bridge_enabled = claude_permission_bridge_enabled(
+                runtime_provider,
+                context.runtime,
+                context.mode.as_deref(),
+                custom_args_configured,
+                claude_permission_tool_supported,
+            );
+            let claude_mcp_bridge_enabled =
+                claude_question_bridge_enabled || claude_permission_bridge_enabled;
             let mut command = match resolve_agent_command(
                 runtime_provider,
                 &context.prompt,
@@ -64,6 +254,7 @@ impl AgentRuntimeManager {
                 context.fast,
                 context.native_resume_session_id.as_deref(),
                 context.runtime,
+                claude_stream_input_supported,
             ) {
                 Ok(command) => command,
                 Err(error) => {
@@ -89,6 +280,78 @@ impl AgentRuntimeManager {
                     .await;
                     return Ok(());
                 }
+            };
+            let claude_interaction_broker = if claude_mcp_bridge_enabled {
+                match crate::claude_approval::ClaudeApprovalBroker::start().await {
+                    Ok(mut broker) => {
+                        let arguments = std::env::current_exe()
+                            .map_err(|error| error.to_string())
+                            .and_then(|executable| {
+                                broker.args(
+                                    &executable.to_string_lossy(),
+                                    claude_permission_bridge_enabled,
+                                )
+                            });
+                        match arguments {
+                            Ok(arguments) => {
+                                command.args.extend(arguments);
+                                Some(broker)
+                            }
+                            Err(error) => {
+                                let message = format!(
+                                    "Claude Workbench interaction bridge could not be started safely: {error}"
+                                );
+                                self.publish(
+                                    &context.hub,
+                                    &key,
+                                    WsServerEvent::Error {
+                                        history_message: None,
+                                        message: "Claude interaction bridge unavailable".into(),
+                                        details: Some(message.clone()),
+                                        session_id: Some(context.session_id.clone()),
+                                    },
+                                )
+                                .await;
+                                self.finish(
+                                    &key,
+                                    &context,
+                                    iowb_protocol::SessionRuntimeStatus::Failed,
+                                    Some(message),
+                                    None,
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!(
+                            "Claude Workbench interaction bridge could not be started safely: {error}"
+                        );
+                        self.publish(
+                            &context.hub,
+                            &key,
+                            WsServerEvent::Error {
+                                history_message: None,
+                                message: "Claude interaction bridge unavailable".into(),
+                                details: Some(message.clone()),
+                                session_id: Some(context.session_id.clone()),
+                            },
+                        )
+                        .await;
+                        self.finish(
+                            &key,
+                            &context,
+                            iowb_protocol::SessionRuntimeStatus::Failed,
+                            Some(message),
+                            None,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
             };
             if context.runtime == ChatRuntime::IoGateway && runtime_provider == Provider::Codex {
                 let Some(config) = context.direct_ai_config.as_ref() else {
@@ -199,11 +462,22 @@ impl AgentRuntimeManager {
 
             // Persist intent before the child can accept input. If persistence
             // fails, there is no orphan provider and no untracked delivery.
-            if context.provider == Provider::Claude && context.runtime == ChatRuntime::NativeCli
+            if context.provider == Provider::Claude
+                && context.runtime == ChatRuntime::NativeCli
                 && let Some(run_id) = context.durable_run_id.as_deref()
-                && let Err(error) = context.storage.record_native_run_submission(run_id, "claude_print", None)
+                && let Err(error) =
+                    context
+                        .storage
+                        .record_native_run_submission(run_id, "claude_print", None)
             {
-                self.finish(&key, &context, iowb_protocol::SessionRuntimeStatus::Failed, None, None).await;
+                self.finish(
+                    &key,
+                    &context,
+                    iowb_protocol::SessionRuntimeStatus::Failed,
+                    None,
+                    None,
+                )
+                .await;
                 return Err(error.into());
             }
             let mut child = match child_command.spawn() {
@@ -244,16 +518,69 @@ impl AgentRuntimeManager {
                 }
             };
 
-            if command.stdin_prompt {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let prompt = command.prompt.clone();
-                    tokio::spawn(async move {
-                        let _ = stdin.write_all(prompt.as_bytes()).await;
-                        let _ = stdin.write_all(b"\n").await;
-                        let _ = stdin.shutdown().await;
-                    });
+            let (mut claude_stdin, mut claude_steer_rx) = if command.claude_stream_input {
+                let Some(mut stdin) = child.stdin.take() else {
+                    let error_message = "Claude stream input was not available.".to_string();
+                    terminate_agent_process_tree(&mut child, &context.session_id).await;
+                    self.finish(
+                        &key,
+                        &context,
+                        iowb_protocol::SessionRuntimeStatus::Failed,
+                        Some(error_message),
+                        None,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                let initial_message_uuid = Uuid::new_v4().to_string();
+                if let Err(error) = write_claude_stream_input(
+                    &mut stdin,
+                    &command.prompt,
+                    &initial_message_uuid,
+                    false,
+                )
+                .await
+                {
+                    let error_message =
+                        format!("failed to send the initial Claude prompt: {error}");
+                    terminate_agent_process_tree(&mut child, &context.session_id).await;
+                    self.publish(
+                        &context.hub,
+                        &key,
+                        WsServerEvent::Error {
+                            history_message: None,
+                            message: "failed to send the Claude prompt".into(),
+                            details: Some(error_message.clone()),
+                            session_id: Some(context.session_id.clone()),
+                        },
+                    )
+                    .await;
+                    self.finish(
+                        &key,
+                        &context,
+                        iowb_protocol::SessionRuntimeStatus::Failed,
+                        Some(error_message),
+                        None,
+                    )
+                    .await;
+                    return Ok(());
                 }
-            }
+                let (steer_tx, steer_rx) = mpsc::channel(16);
+                self.set_claude_steer_sender(&key, steer_tx).await;
+                (Some(stdin), Some(steer_rx))
+            } else {
+                if command.stdin_prompt {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let prompt = command.prompt.clone();
+                        tokio::spawn(async move {
+                            let _ = stdin.write_all(prompt.as_bytes()).await;
+                            let _ = stdin.write_all(b"\n").await;
+                            let _ = stdin.shutdown().await;
+                        });
+                    }
+                }
+                (None, None)
+            };
 
             let (output_tx, mut output_rx) = mpsc::channel::<AgentProcessEvent>(256);
             if let Some(stdout) = child.stdout.take() {
@@ -281,7 +608,9 @@ impl AgentRuntimeManager {
             let manager = self.clone();
             tokio::spawn(async move {
                 let mut abort_rx = abort_rx;
+                let mut claude_interaction_broker = claude_interaction_broker;
                 let mut output = String::new();
+                let mut pending_claude_steers = VecDeque::new();
                 let mut codex_normalizer =
                     (runtime_provider == Provider::Codex).then(CodexLiveOutputNormalizer::default);
                 let mut claude_normalizer = (runtime_provider == Provider::Claude)
@@ -291,7 +620,7 @@ impl AgentRuntimeManager {
                 loop {
                     tokio::select! {
                         Some(event) = output_rx.recv() => {
-                            process_agent_event(
+                            let turn_finished = process_agent_event(
                                 &manager,
                                 &context,
                                 &key,
@@ -299,8 +628,67 @@ impl AgentRuntimeManager {
                                 &mut codex_normalizer,
                                 &mut claude_normalizer,
                                 &mut gemini_normalizer,
+                                &mut pending_claude_steers,
                                 &mut output,
                             ).await;
+                            if turn_finished {
+                                manager.disable_claude_steering(&key).await;
+                                claude_stdin.take();
+                                claude_steer_rx.take();
+                                fail_pending_claude_steers(&mut pending_claude_steers);
+                            }
+                        }
+                        request = async {
+                            match claude_steer_rx.as_mut() {
+                                Some(receiver) => receiver.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        }, if claude_stdin.is_some() => {
+                            match request {
+                                Some(request) => {
+                                    let Some(stdin) = claude_stdin.as_mut() else { continue };
+                                    info!(
+                                        session_id = %context.session_id,
+                                        request_id = %request.request_id,
+                                        "sending active Claude steer message"
+                                    );
+                                    match write_claude_stream_input(
+                                        stdin,
+                                        &request.prompt,
+                                        &request.message_uuid,
+                                        true,
+                                    ).await {
+                                        Ok(()) => pending_claude_steers.push_back(PendingClaudeSteer {
+                                            message_uuid: request.message_uuid,
+                                            accepted: request.accepted,
+                                        }),
+                                        Err(error) => {
+                                            let _ = request.accepted.send(Err(CoreError::Io(error)));
+                                            manager.disable_claude_steering(&key).await;
+                                            claude_stdin.take();
+                                            claude_steer_rx.take();
+                                        }
+                                    }
+                                }
+                                None => {
+                                    claude_steer_rx.take();
+                                }
+                            }
+                        }
+                        claude_interaction = async {
+                            match claude_interaction_broker.as_mut() {
+                                Some(broker) => broker.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        }, if claude_interaction_broker.is_some() => {
+                            match claude_interaction {
+                                Some(prompt) => manager
+                                    .register_claude_mcp_interaction(&context, prompt)
+                                    .await,
+                                None => {
+                                    claude_interaction_broker.take();
+                                }
+                            }
                         }
                         status = child.wait() => {
                             while let Some(event) = output_rx.recv().await {
@@ -312,9 +700,12 @@ impl AgentRuntimeManager {
                                     &mut codex_normalizer,
                                     &mut claude_normalizer,
                                     &mut gemini_normalizer,
+                                    &mut pending_claude_steers,
                                     &mut output,
                                 ).await;
                             }
+                            manager.disable_claude_steering(&key).await;
+                            fail_pending_claude_steers(&mut pending_claude_steers);
                             flush_codex_live_output(
                                 &manager,
                                 &context,
@@ -327,6 +718,7 @@ impl AgentRuntimeManager {
                                 &context,
                                 &key,
                                 &mut claude_normalizer,
+                                &mut pending_claude_steers,
                                 &mut output,
                             ).await;
                             flush_gemini_live_output(
@@ -472,8 +864,12 @@ impl AgentRuntimeManager {
                             break;
                         }
                         _ = &mut abort_rx => {
+                            manager.disable_claude_steering(&key).await;
+                            claude_stdin.take();
+                            claude_steer_rx.take();
                             terminate_agent_process_tree(&mut child, &context.session_id).await;
                             drain_aborted_agent_output(&mut output_rx).await;
+                            fail_pending_claude_steers(&mut pending_claude_steers);
                             let codex_final_assistant = codex_normalizer
                                 .as_mut()
                                 .and_then(CodexLiveOutputNormalizer::take_final_assistant_message);
@@ -582,6 +978,8 @@ impl AgentRuntimeManager {
         let client = self.codex_app_server.clone();
         let manager = self.clone();
         let (event_tx, mut event_rx) = mpsc::channel::<CodexAppServerLiveTurnEvent>(256);
+        let (steer_tx, steer_rx) = mpsc::channel(16);
+        self.set_codex_steer_sender(&key, steer_tx).await;
 
         tokio::spawn(async move {
             let mut output = String::new();
@@ -593,11 +991,12 @@ impl AgentRuntimeManager {
             );
             let mut runner = tokio::spawn(async move {
                 client
-                    .run_live_turn_with_options(
+                    .run_live_turn_with_steering(
                         turn_params,
                         launch_options.as_ref(),
                         abort_rx,
                         event_tx,
+                        steer_rx,
                     )
                     .await
             });
@@ -912,7 +1311,7 @@ impl AgentRuntimeManager {
         Ok(())
     }
 
-    async fn lock_admission(
+    pub(crate) async fn lock_admission(
         &self,
         provider: Provider,
         session_id: &str,
@@ -1011,10 +1410,7 @@ impl AgentRuntimeManager {
 
     async fn register(&self, key: String, abort_tx: oneshot::Sender<()>) -> Result<()> {
         let mut runs = self.runs.write().await;
-        if runs
-            .get(&key)
-            .is_some_and(|record| record.abort_tx.is_some())
-        {
+        if runs.get(&key).is_some_and(|record| record.running) {
             return Err(CoreError::Conflict(
                 "This chat already has a running turn".into(),
             ));
@@ -1025,13 +1421,16 @@ impl AgentRuntimeManager {
                 replay: VecDeque::new(),
                 replay_bytes: 0,
                 abort_tx: Some(abort_tx),
+                codex_steer_tx: None,
+                claude_steer_tx: None,
+                running: true,
                 last_activity: Utc::now(),
             },
         );
         while runs.len() > self.max_runs {
             if let Some(oldest_key) = runs
                 .iter()
-                .filter(|(_, record)| record.abort_tx.is_none())
+                .filter(|(_, record)| !record.running)
                 .min_by_key(|(_, record)| record.last_activity)
                 .map(|(key, _)| key.clone())
             {
@@ -1043,13 +1442,31 @@ impl AgentRuntimeManager {
         Ok(())
     }
 
-    async fn is_running(&self, provider: Provider, session_id: &str) -> bool {
+    pub async fn is_running(&self, provider: Provider, session_id: &str) -> bool {
         let key = agent_run_key(provider, session_id);
         self.runs
             .read()
             .await
             .get(&key)
-            .is_some_and(|record| record.abort_tx.is_some())
+            .is_some_and(|record| record.running)
+    }
+
+    pub async fn wait_until_stopped(
+        &self,
+        provider: Provider,
+        session_id: &str,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !self.is_running(provider, session_id).await {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn publish_context_recovery_if_needed(
@@ -1132,6 +1549,7 @@ impl AgentRuntimeManager {
         assistant_output: Option<String>,
         usage: Option<NormalizedRunUsage>,
     ) -> Option<ContextRolloverFollowUp> {
+        self.cancel_pending_interactions(context).await;
         let mut status = status;
         let received_at = Utc::now();
         let rejected = context
@@ -1461,12 +1879,7 @@ impl AgentRuntimeManager {
             sessions: context.sessions.list_active().await,
         });
 
-        let mut runs = self.runs.write().await;
-        if let Some(record) = runs.get_mut(key) {
-            record.abort_tx = None;
-            record.last_activity = Utc::now();
-        }
-        drop(runs);
+        self.mark_run_stopped(key).await;
 
         rollover_follow_up
     }
@@ -1623,13 +2036,57 @@ impl AgentRuntimeManager {
         let key = agent_run_key(provider, session_id);
         let abort_tx = {
             let mut runs = self.runs.write().await;
-            runs.get_mut(&key).and_then(|record| record.abort_tx.take())
+            let Some(record) = runs.get_mut(&key) else {
+                return false;
+            };
+            if !record.running {
+                return false;
+            }
+            record.abort_tx.take()
         };
+        self.cancel_pending_interactions_for_session(provider, session_id)
+            .await;
         if let Some(abort_tx) = abort_tx {
             let _ = abort_tx.send(());
             true
         } else {
-            false
+            true
+        }
+    }
+
+    async fn mark_run_stopped(&self, key: &str) {
+        let mut runs = self.runs.write().await;
+        if let Some(record) = runs.get_mut(key) {
+            record.abort_tx = None;
+            record.codex_steer_tx = None;
+            record.claude_steer_tx = None;
+            record.running = false;
+            record.last_activity = Utc::now();
+        }
+    }
+
+    async fn set_claude_steer_sender(&self, key: &str, sender: mpsc::Sender<ClaudeSteerRequest>) {
+        let mut runs = self.runs.write().await;
+        if let Some(record) = runs.get_mut(key).filter(|record| record.running) {
+            record.claude_steer_tx = Some(sender);
+        }
+    }
+
+    async fn set_codex_steer_sender(
+        &self,
+        key: &str,
+        sender: mpsc::Sender<CodexAppServerSteerRequest>,
+    ) {
+        let mut runs = self.runs.write().await;
+        if let Some(record) = runs.get_mut(key).filter(|record| record.running) {
+            record.codex_steer_tx = Some(sender);
+        }
+    }
+
+    async fn disable_claude_steering(&self, key: &str) {
+        let mut runs = self.runs.write().await;
+        if let Some(record) = runs.get_mut(key) {
+            record.claude_steer_tx = None;
         }
     }
 
@@ -1658,5 +2115,39 @@ impl AgentRuntimeManager {
             }
         }
         replay.into()
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abort_remains_running_until_finalization_finishes() {
+        let manager = AgentRuntimeManager::new(4);
+        let session_id = "session-delete-race";
+        let key = agent_run_key(Provider::Codex, session_id);
+        let (abort_tx, abort_rx) = oneshot::channel();
+        manager
+            .register(key.clone(), abort_tx)
+            .await
+            .expect("register run");
+
+        assert!(manager.abort(Provider::Codex, session_id).await);
+        assert!(abort_rx.await.is_ok());
+        assert!(manager.abort(Provider::Codex, session_id).await);
+        assert!(manager.is_running(Provider::Codex, session_id).await);
+        assert!(
+            !manager
+                .wait_until_stopped(Provider::Codex, session_id, Duration::from_millis(5))
+                .await
+        );
+
+        manager.mark_run_stopped(&key).await;
+        assert!(
+            manager
+                .wait_until_stopped(Provider::Codex, session_id, Duration::from_millis(5))
+                .await
+        );
     }
 }

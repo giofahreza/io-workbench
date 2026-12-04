@@ -41,6 +41,40 @@ impl Storage {
         })
     }
 
+    pub fn list_messages_through_message(
+        &self,
+        session_id: &str,
+        through_message_id: &str,
+    ) -> Result<Option<Vec<ChatMessage>>> {
+        self.with_connection(|conn| {
+            let mut statement = conn.prepare(
+                r#"
+                SELECT message.id, message.role, message.content, message.timestamp, message.metadata
+                FROM messages AS message
+                WHERE message.session_id = ?1
+                  AND (message.timestamp, message.id) <= (
+                      SELECT timestamp, id
+                      FROM messages
+                      WHERE session_id = ?1 AND id = ?2
+                  )
+                ORDER BY message.timestamp ASC, message.id ASC
+                "#,
+            )?;
+            let rows = statement.query_map(params![session_id, through_message_id], |row| {
+                let metadata_raw: String = row.get(4)?;
+                Ok(ChatMessage {
+                    id: row.get(0)?,
+                    role: parse_role(&row.get::<_, String>(1)?),
+                    content: row.get(2)?,
+                    timestamp: parse_time_sql(row.get::<_, String>(3)?)?,
+                    metadata: serde_json::from_str(&metadata_raw).unwrap_or(Value::Null),
+                })
+            })?;
+            let messages = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok((!messages.is_empty()).then_some(messages))
+        })
+    }
+
     pub fn visit_messages_ordered(
         &self,
         session_id: &str,

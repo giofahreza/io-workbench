@@ -13,6 +13,41 @@ pub struct AppState {
     pub watch: WatchManager,
     pub ws_hub: WsHub,
     codex_app_server: CodexAppServerClient,
-    codex_app_server_mutation: Arc<Mutex<()>>,
+    codex_app_server_mutations: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    queued_prompt_workers: Arc<Mutex<HashSet<String>>>,
     chat_command_cache: Arc<Mutex<chat_commands::CommandCatalogCache>>,
+}
+
+impl AppState {
+    pub async fn claim_queued_prompt_worker(&self, user_id: &str, session_id: &str) -> bool {
+        self.queued_prompt_workers
+            .lock()
+            .await
+            .insert(format!("{user_id}:{session_id}"))
+    }
+
+    pub async fn release_queued_prompt_worker(&self, user_id: &str, session_id: &str) {
+        self.queued_prompt_workers
+            .lock()
+            .await
+            .remove(&format!("{user_id}:{session_id}"));
+    }
+
+    async fn codex_thread_mutation_lock(
+        &self,
+        thread_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.codex_app_server_mutations.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = locks.get(thread_id).and_then(std::sync::Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(thread_id.to_string(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
 }

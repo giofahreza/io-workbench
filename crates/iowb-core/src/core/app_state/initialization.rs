@@ -22,7 +22,8 @@ impl AppState {
             watch: WatchManager::new(),
             ws_hub: WsHub::with_storage(storage),
             codex_app_server: default_codex_app_server_client(),
-            codex_app_server_mutation: Arc::new(Mutex::new(())),
+            codex_app_server_mutations: Arc::new(Mutex::new(HashMap::new())),
+            queued_prompt_workers: Arc::new(Mutex::new(HashSet::new())),
             chat_command_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
@@ -65,6 +66,7 @@ impl AppState {
             direct_ai_config,
             user_id,
             None,
+            false,
         )
         .await
     }
@@ -100,6 +102,43 @@ impl AppState {
             direct_ai_config,
             user_id,
             request_id,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_queued_agent_session_with_request(
+        &self,
+        provider: Provider,
+        project_path: impl Into<String>,
+        prompt: impl Into<String>,
+        session_id: String,
+        model: Option<String>,
+        effort: Option<String>,
+        mode: Option<String>,
+        thinking: Option<bool>,
+        fast: Option<bool>,
+        runtime: ChatRuntime,
+        direct_ai_config: Option<DirectAiRuntimeConfig>,
+        user_id: Option<String>,
+        request_id: Option<String>,
+    ) -> Result<SessionSummary> {
+        self.start_agent_session_scoped(
+            provider,
+            project_path,
+            prompt,
+            Some(session_id),
+            model,
+            effort,
+            mode,
+            thinking,
+            fast,
+            runtime,
+            direct_ai_config,
+            user_id,
+            request_id,
+            true,
         )
         .await
     }

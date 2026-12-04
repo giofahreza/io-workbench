@@ -243,7 +243,12 @@ async fn handle_nonmatching_jsonrpc_message(
         return Ok(());
     };
     if let Some(id) = value.get("id").cloned() {
-        if !shared {
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        let thread_matches = baseline_thread_id
+            .is_some_and(|thread_id| server_request_thread_id(&params) == Some(thread_id));
+        if supported_interaction_method(method) && thread_matches {
+            queue_server_interaction(stdin, events, method, id, params).await?;
+        } else {
             respond_to_server_request(stdin, id, method).await?;
         }
         return Ok(());
@@ -286,24 +291,37 @@ async fn handle_live_jsonrpc_line(
     turn_id: &mut Option<String>,
     saw_current_turn_notification: &mut bool,
     events: &mpsc::Sender<CodexAppServerLiveTurnEvent>,
-    shared: bool,
+    _shared: bool,
+    pending_steers: &mut HashMap<i64, oneshot::Sender<Result<()>>>,
 ) -> Result<Option<CodexAppServerLiveTurnOutcome>> {
     let value: Value = serde_json::from_str(line)?;
+    if value.get("method").is_none()
+        && let Some(request_id) = value.get("id").and_then(Value::as_i64)
+        && let Some(accepted) = pending_steers.remove(&request_id)
+    {
+        let result = if let Some(error) = value.get("error") {
+            Err(app_server_response_error(error))
+        } else if value.get("result").is_some() {
+            Ok(())
+        } else {
+            Err(CoreError::InvalidInput(
+                "Codex app-server did not confirm the steer request".into(),
+            ))
+        };
+        let _ = accepted.send(result);
+        return Ok(None);
+    }
     let Some(method) = value.get("method").and_then(Value::as_str) else {
         return Ok(None);
     };
     if let Some(id) = value.get("id").cloned() {
-        if !shared {
-            respond_to_server_request(stdin, id, method).await?;
-        } else if value.pointer("/params/threadId").and_then(Value::as_str)
-            == Some(expected_thread_id)
-            && value.pointer("/params/turnId").and_then(Value::as_str) == turn_id.as_deref()
+        let params = value.get("params").cloned().unwrap_or(Value::Null);
+        if supported_interaction_method(method)
+            && server_request_matches_turn(&params, expected_thread_id, turn_id.as_deref(), method)
         {
-            let _ = events.send(CodexAppServerLiveTurnEvent::Notification {
-                method: "warning".into(),
-                params: json!({"threadId": expected_thread_id, "turnId": turn_id,
-                    "message": format!("Codex needs approval or user input ({method}). Answer in the attached Codex CLI, or open `codex --remote unix:// resume {expected_thread_id}`. Workbench has not declined the request or changed your permission policy.")}),
-            }).await;
+            queue_server_interaction(stdin, events, method, id, params).await?;
+        } else {
+            respond_to_server_request(stdin, id, method).await?;
         }
         return Ok(None);
     }
@@ -367,20 +385,75 @@ async fn handle_live_jsonrpc_line(
     }))
 }
 
+async fn queue_server_interaction(
+    stdin: &mut AppServerWriter,
+    events: &mpsc::Sender<CodexAppServerLiveTurnEvent>,
+    method: &str,
+    request_id: Value,
+    params: Value,
+) -> Result<()> {
+    let (responder, response_rx) = oneshot::channel();
+    let mut response_writer = stdin.clone();
+    let fallback_id = request_id.clone();
+    let fallback_method = method.to_string();
+    tokio::spawn(async move {
+        let response = response_rx.await.unwrap_or_else(|_| {
+            let (acknowledgement, _) = oneshot::channel();
+            CodexAppServerServerResponse {
+                response: Some(rejected_server_request(&fallback_id, &fallback_method)),
+                acknowledgement,
+            }
+        });
+        let result = match response.response {
+            Some(response) => write_json_line(&mut response_writer, &response)
+                .await
+                .map_err(|error| error.to_string()),
+            None => Ok(()),
+        };
+        let _ = response.acknowledgement.send(result);
+    });
+    let event = CodexAppServerLiveTurnEvent::InteractionRequired {
+        method: method.to_string(),
+        request_id,
+        params,
+        responder,
+    };
+    events
+        .send(event)
+        .await
+        .map_err(|_| CoreError::InvalidInput("Codex interaction broker is unavailable".into()))
+}
+
 async fn respond_to_server_request(
     stdin: &mut AppServerWriter,
     id: Value,
     method: &str,
 ) -> Result<()> {
-    let result = match method {
+    let response = match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            json!({ "decision": "decline" })
+            json!({ "id": id, "result": { "decision": "decline" } })
         }
-        "item/permissions/requestApproval" => json!({ "permissions": {} }),
-        "item/tool/requestUserInput" => json!({ "answers": {} }),
-        "mcpServer/elicitation/request" => json!({ "action": "decline", "content": null }),
-        "item/tool/call" => {
-            json!({
+        "execCommandApproval" | "applyPatchApproval" => json!({
+            "id": id,
+            "result": { "decision": { "denied": { "rejection": "Denied by io-workbench because the request could not be displayed safely." } } }
+        }),
+        "item/permissions/requestApproval" => {
+            json!({ "id": id, "result": { "permissions": {}, "scope": "turn" } })
+        }
+        "item/tool/requestUserInput" => json!({
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": "Workbench could not present this user-input request",
+            },
+        }),
+        "mcpServer/elicitation/request" => json!({
+            "id": id,
+            "result": { "action": "decline", "content": null },
+        }),
+        "item/tool/call" => json!({
+            "id": id,
+            "result": {
                 "contentItems": [
                     {
                         "type": "inputText",
@@ -388,51 +461,101 @@ async fn respond_to_server_request(
                     }
                 ],
                 "success": false,
+            },
+        }),
+        "account/chatgptAuthTokens/refresh" => {
+            json!({
+                "id": id,
+                "error": {
+                    "code": -32000,
+                    "message": "io-workbench does not provide external ChatGPT auth tokens for Codex app-server",
+                },
             })
         }
-        "account/chatgptAuthTokens/refresh" => {
-            write_json_line(
-                stdin,
-                &json!({
-                    "id": id,
-                    "error": {
-                        "code": -32000,
-                        "message": "io-workbench does not provide external ChatGPT auth tokens for Codex app-server",
-                    },
-                }),
-            )
-            .await?;
-            return Ok(());
-        }
         "attestation/generate" => {
-            write_json_line(
-                stdin,
-                &json!({
-                    "id": id,
-                    "error": {
-                        "code": -32000,
-                        "message": "io-workbench does not provide client attestation for Codex app-server",
-                    },
-                }),
-            )
-            .await?;
-            return Ok(());
+            json!({
+                "id": id,
+                "error": {
+                    "code": -32000,
+                    "message": "io-workbench does not provide client attestation for Codex app-server",
+                },
+            })
         }
-        "execCommandApproval" | "applyPatchApproval" => json!({ "decision": "denied" }),
-        _ => {
-            write_json_line(
-                stdin,
-                &json!({
-                    "id": id,
-                    "error": {
-                        "code": -32601,
-                        "message": format!("io-workbench cannot satisfy app-server request: {method}"),
-                    },
-                }),
-            )
-            .await?;
-            return Ok(());
-        }
+        _ => rejected_server_request(&id, method),
     };
-    write_json_line(stdin, &json!({ "id": id, "result": result })).await
+    write_json_line(stdin, &response).await
+}
+
+fn supported_interaction_method(method: &str) -> bool {
+    matches!(
+        method,
+        "item/commandExecution/requestApproval"
+            | "item/fileChange/requestApproval"
+            | "item/permissions/requestApproval"
+            | "item/tool/requestUserInput"
+            | "mcpServer/elicitation/request"
+            | "execCommandApproval"
+            | "applyPatchApproval"
+    )
+}
+
+fn server_request_matches_turn(
+    params: &Value,
+    expected_thread_id: &str,
+    turn_id: Option<&str>,
+    method: &str,
+) -> bool {
+    if server_request_thread_id(params) != Some(expected_thread_id) {
+        return false;
+    }
+    let request_turn_id = notification_turn_id(params);
+    if matches!(method, "execCommandApproval" | "applyPatchApproval") {
+        return true;
+    }
+    match (turn_id, request_turn_id) {
+        (Some(expected), Some(requested)) => expected == requested,
+        (None, Some(_)) => true,
+        (_, None) => method == "mcpServer/elicitation/request",
+    }
+}
+
+fn server_request_thread_id(params: &Value) -> Option<&str> {
+    params
+        .get("threadId")
+        .or_else(|| params.get("thread_id"))
+        .or_else(|| params.get("conversationId"))
+        .and_then(Value::as_str)
+}
+
+fn rejected_server_request(request_id: &Value, method: &str) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "id": request_id, "result": { "decision": "decline" } })
+        }
+        "execCommandApproval" | "applyPatchApproval" => json!({
+            "id": request_id,
+            "result": { "decision": { "denied": { "rejection": "Denied by io-workbench because the request could not be displayed safely." } } }
+        }),
+        "item/permissions/requestApproval" => {
+            json!({ "id": request_id, "result": { "permissions": {}, "scope": "turn" } })
+        }
+        "mcpServer/elicitation/request" => json!({
+            "id": request_id,
+            "result": { "action": "decline", "content": null },
+        }),
+        "item/tool/requestUserInput" => json!({
+            "id": request_id,
+            "error": {
+                "code": -32000,
+                "message": "Workbench could not present this user-input request",
+            },
+        }),
+        _ => json!({
+            "id": request_id,
+            "error": {
+                "code": -32601,
+                "message": format!("io-workbench cannot satisfy app-server request: {method}"),
+            },
+        }),
+    }
 }

@@ -1,14 +1,28 @@
-type AppServerWriter = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+#[derive(Clone)]
+struct AppServerWriter(Arc<Mutex<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>);
+
+impl AppServerWriter {
+    fn new(writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send>) -> Self {
+        Self(Arc::new(Mutex::new(writer)))
+    }
+
+    async fn shutdown(&mut self) -> std::io::Result<()> {
+        self.0.lock().await.shutdown().await
+    }
+}
+
 type AppServerReader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+const APP_SERVER_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 struct AppServerLines {
-    lines: tokio::io::Lines<BufReader<AppServerReader>>,
+    reader: BufReader<AppServerReader>,
     pending: std::collections::VecDeque<String>,
 }
 
 impl AppServerLines {
     fn new(reader: AppServerReader) -> Self {
         Self {
-            lines: BufReader::new(reader).lines(),
+            reader: BufReader::new(reader),
             pending: Default::default(),
         }
     }
@@ -17,7 +31,38 @@ impl AppServerLines {
         if let Some(line) = self.pending.pop_front() {
             return Ok(Some(line));
         }
-        self.lines.next_line().await
+        let mut bytes = Vec::new();
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let count = newline.map_or(available.len(), |index| index + 1);
+            if bytes.len().saturating_add(count) > APP_SERVER_MAX_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Codex app-server message exceeded the line size limit",
+                ));
+            }
+            bytes.extend_from_slice(&available[..count]);
+            self.reader.consume(count);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
 
     fn prepend(&mut self, messages: Vec<String>) {
@@ -89,11 +134,11 @@ impl CodexAppServerClient {
             .kill_on_drop(true)
             .spawn()?;
         let stderr = start_stderr_capture(&mut child, operation);
-        let stdin: AppServerWriter = Box::new(child.stdin.take().ok_or_else(|| {
+        let stdin = AppServerWriter::new(Box::new(child.stdin.take().ok_or_else(|| {
             CoreError::Io(std::io::Error::other(
                 "Codex app-server stdin was unavailable",
             ))
-        })?);
+        })?));
         let stdout: AppServerReader = Box::new(child.stdout.take().ok_or_else(|| {
             CoreError::Io(std::io::Error::other(
                 "Codex app-server stdout was unavailable",
@@ -204,7 +249,7 @@ impl CodexAppServerClient {
                 stderr,
                 shared: true,
             },
-            Box::new(writer),
+            AppServerWriter::new(Box::new(writer)),
             AppServerLines::new(Box::new(reader)),
         ))
     }

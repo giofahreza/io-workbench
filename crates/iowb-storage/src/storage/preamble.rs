@@ -112,6 +112,19 @@ pub struct StoredFcmToken {
 /// Status values are intentionally stored as strings so the runtime can add a
 /// terminal status without requiring a storage schema migration. Storage uses
 /// `running` and `recovering` to identify work eligible for restart recovery.
+#[derive(Debug, Clone)]
+pub struct StoredQueuedChatPrompt {
+    pub request_id: String,
+    pub user_id: String,
+    pub session_id: String,
+    pub payload: Value,
+    pub action: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDurableChatRun {
     pub id: String,

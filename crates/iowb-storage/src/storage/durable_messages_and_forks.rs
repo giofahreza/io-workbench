@@ -1,4 +1,152 @@
 impl Storage {
+    pub fn enqueue_chat_prompt(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        request_id: &str,
+        payload: &Value,
+    ) -> Result<StoredQueuedChatPrompt> {
+        self.enqueue_chat_prompt_with_action(user_id, session_id, request_id, payload, "queue")
+            .map(|(record, _)| record)
+    }
+
+    pub fn begin_steer_chat_prompt(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        request_id: &str,
+        payload: &Value,
+    ) -> Result<(StoredQueuedChatPrompt, bool)> {
+        self.enqueue_chat_prompt_with_action(user_id, session_id, request_id, payload, "steer")
+    }
+
+    fn enqueue_chat_prompt_with_action(
+        &self,
+        user_id: &str,
+        session_id: &str,
+        request_id: &str,
+        payload: &Value,
+        action: &str,
+    ) -> Result<(StoredQueuedChatPrompt, bool)> {
+        let payload = serde_json::to_string(payload)?;
+        let now = Utc::now().to_rfc3339();
+        let initial_status = if action == "steer" { "steering" } else { "queued" };
+        self.with_connection(|conn| {
+            let inserted = conn.execute(
+                r#"INSERT OR IGNORE INTO queued_chat_prompts
+                   (request_id, user_id, session_id, payload, action, status, created_at, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)"#,
+                params![request_id, user_id, session_id, payload, action, initial_status, now],
+            )? > 0;
+            let record = conn.query_row(
+                r#"SELECT request_id, user_id, session_id, payload, action, status, error, created_at, updated_at
+                   FROM queued_chat_prompts WHERE request_id = ?1"#,
+                params![request_id],
+                queued_chat_prompt_from_row,
+            )?;
+            Ok((record, inserted))
+        })
+    }
+
+    pub fn claim_next_queued_chat_prompt(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<StoredQueuedChatPrompt>> {
+        self.with_connection(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let candidate = tx
+                .query_row(
+                    r#"SELECT request_id FROM queued_chat_prompts
+                       WHERE session_id = ?1 AND action = 'queue' AND status = 'queued'
+                       ORDER BY created_at ASC, rowid ASC LIMIT 1"#,
+                    params![session_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(request_id) = candidate else {
+                tx.commit()?;
+                return Ok(None);
+            };
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "UPDATE queued_chat_prompts SET status = 'dispatching', error = NULL, updated_at = ?1 WHERE request_id = ?2 AND status = 'queued'",
+                params![now, request_id],
+            )?;
+            let record = tx.query_row(
+                r#"SELECT request_id, user_id, session_id, payload, action, status, error, created_at, updated_at
+                   FROM queued_chat_prompts WHERE request_id = ?1"#,
+                params![request_id],
+                queued_chat_prompt_from_row,
+            )?;
+            tx.commit()?;
+            Ok(Some(record))
+        })
+    }
+
+    pub fn update_queued_chat_prompt(
+        &self,
+        request_id: &str,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        self.with_connection(|conn| {
+            Ok(conn.execute(
+                "UPDATE queued_chat_prompts SET status = ?1, error = ?2, updated_at = ?3 WHERE request_id = ?4",
+                params![status, error, now, request_id],
+            )? > 0)
+        })
+    }
+
+    pub fn list_queued_chat_prompts(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<StoredQueuedChatPrompt>> {
+        self.with_connection(|conn| {
+            let mut statement = conn.prepare(
+                r#"SELECT request_id, user_id, session_id, payload, action, status, error, created_at, updated_at
+                   FROM (
+                   SELECT request_id, user_id, session_id, payload, action, status, error, created_at, updated_at, rowid
+                   FROM queued_chat_prompts
+                   WHERE user_id = ?1 AND session_id = ?2
+                         AND status IN ('queued', 'dispatching', 'steering', 'steered', 'uncertain', 'failed', 'delivered')
+                       ORDER BY created_at DESC, rowid DESC
+                       LIMIT 50
+                   )
+                   ORDER BY created_at ASC, rowid ASC"#,
+            )?;
+            let rows = statement.query_map(params![user_id, session_id], queued_chat_prompt_from_row)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    pub fn list_queued_chat_prompt_sessions(&self) -> Result<Vec<(String, String)>> {
+        self.with_connection(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT DISTINCT user_id, session_id FROM queued_chat_prompts WHERE action = 'queue' AND status IN ('queued', 'dispatching') ORDER BY user_id, session_id",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(StorageError::from)
+        })
+    }
+
+    pub fn reset_dispatching_chat_prompts(&self) -> Result<usize> {
+        self.with_connection(|conn| {
+            let queued = conn.execute(
+                "UPDATE queued_chat_prompts SET status = 'queued', updated_at = ?1 WHERE status = 'dispatching'",
+                params![Utc::now().to_rfc3339()],
+            )?;
+            let uncertain = conn.execute(
+                "UPDATE queued_chat_prompts SET status = 'uncertain', error = 'Steer outcome could not be confirmed after server restart; inspect the chat before retrying.', updated_at = ?1 WHERE action = 'steer' AND status = 'steering'",
+                params![Utc::now().to_rfc3339()],
+            )?;
+            Ok(queued + uncertain)
+        })
+    }
+
     pub fn native_run_submission(&self, run_id: &str) -> Result<Option<(String, Option<String>)>> {
         self.with_connection(|conn| {
             conn.query_row("SELECT transport, native_turn_id FROM native_run_submissions WHERE run_id = ?1", params![run_id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -18,6 +166,27 @@ impl Storage {
             conn.query_row("SELECT run_id, native_turn_id FROM codex_run_submissions WHERE run_id = ?1",
                 params![run_id], |row| Ok((row.get(0)?, row.get(1)?)))
                 .optional().map_err(StorageError::from)
+        })
+    }
+
+    pub fn active_codex_turn_id_for_session(&self, session_id: &str) -> Result<Option<String>> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                r#"SELECT submission.native_turn_id
+                   FROM durable_chat_runs AS run
+                   JOIN codex_run_submissions AS submission ON submission.run_id = run.id
+                   WHERE run.session_id = ?1
+                     AND run.provider = 'codex'
+                     AND run.status IN ('running', 'recovering')
+                     AND submission.native_turn_id IS NOT NULL
+                   ORDER BY run.created_at DESC, run.id DESC
+                   LIMIT 1"#,
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(Option::flatten)
+            .map_err(StorageError::from)
         })
     }
 
@@ -863,4 +1032,19 @@ impl Storage {
         })
     }
 
+}
+
+fn queued_chat_prompt_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredQueuedChatPrompt> {
+    let payload: String = row.get(3)?;
+    Ok(StoredQueuedChatPrompt {
+        request_id: row.get(0)?,
+        user_id: row.get(1)?,
+        session_id: row.get(2)?,
+        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+        action: row.get(4)?,
+        status: row.get(5)?,
+        error: row.get(6)?,
+        created_at: parse_time_sql(row.get(7)?)?,
+        updated_at: parse_time_sql(row.get(8)?)?,
+    })
 }

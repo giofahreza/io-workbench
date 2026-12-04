@@ -24,14 +24,17 @@ async fn process_agent_event(
     codex_normalizer: &mut Option<CodexLiveOutputNormalizer>,
     claude_normalizer: &mut Option<ClaudeLiveOutputNormalizer>,
     gemini_normalizer: &mut Option<GeminiLiveOutputNormalizer>,
+    pending_claude_steers: &mut VecDeque<PendingClaudeSteer>,
     output: &mut String,
-) {
+) -> bool {
     match event {
         AgentProcessEvent::Output { stream, data } => {
             if stream == AgentOutputStream::Stdout
                 && let Some(normalizer) = claude_normalizer.as_mut()
             {
                 let visible_chunks = normalizer.push_chunks(&data);
+                acknowledge_claude_steers(normalizer, pending_claude_steers);
+                let turn_finished = normalizer.take_terminal_turn_boundary().unwrap_or(false);
                 chat_commands::persist_claude_commands(context, normalizer.pending_init.take())
                     .await;
                 let native_session_id = normalizer.take_session_id();
@@ -39,7 +42,7 @@ async fn process_agent_event(
                 for visible in visible_chunks {
                     publish_agent_output(manager, context, key, output, visible).await;
                 }
-                return;
+                return turn_finished;
             }
             let (visible, native_session_id) = if stream == AgentOutputStream::Stdout {
                 if let Some(normalizer) = codex_normalizer.as_mut() {
@@ -72,6 +75,30 @@ async fn process_agent_event(
                 .await;
         }
     }
+    false
+}
+
+fn acknowledge_claude_steers(
+    normalizer: &mut ClaudeLiveOutputNormalizer,
+    pending: &mut VecDeque<PendingClaudeSteer>,
+) {
+    for message_uuid in normalizer.take_replayed_user_message_uuids() {
+        if let Some(position) = pending
+            .iter()
+            .position(|steer| steer.message_uuid == message_uuid)
+            && let Some(steer) = pending.remove(position)
+        {
+            let _ = steer.accepted.send(Ok(()));
+        }
+    }
+}
+
+fn fail_pending_claude_steers(pending: &mut VecDeque<PendingClaudeSteer>) {
+    while let Some(steer) = pending.pop_front() {
+        let _ = steer.accepted.send(Err(CoreError::Io(std::io::Error::other(
+            "Claude ended before confirming the steered message.",
+        ))));
+    }
 }
 
 async fn flush_codex_live_output(
@@ -95,12 +122,14 @@ async fn flush_claude_live_output(
     context: &AgentStartContext,
     key: &str,
     claude_normalizer: &mut Option<ClaudeLiveOutputNormalizer>,
+    pending_claude_steers: &mut VecDeque<PendingClaudeSteer>,
     output: &mut String,
 ) {
     let Some(normalizer) = claude_normalizer.as_mut() else {
         return;
     };
     let visible = normalizer.finish();
+    acknowledge_claude_steers(normalizer, pending_claude_steers);
     let native_session_id = normalizer.take_session_id();
     chat_commands::persist_claude_commands(context, normalizer.pending_init.take()).await;
     persist_native_session_id(context, native_session_id).await;
@@ -182,6 +211,28 @@ async fn process_codex_app_server_live_event(
             }
             let visible = normalizer.push_notification(&method, &params);
             publish_agent_output(manager, context, key, output, visible).await;
+        }
+        CodexAppServerLiveTurnEvent::InteractionRequired {
+            method,
+            request_id,
+            params,
+            responder,
+        } => {
+            let file_change_preview = params
+                .get("itemId")
+                .and_then(Value::as_str)
+                .and_then(|item_id| normalizer.file_change_preview(item_id))
+                .map(str::to_string);
+            manager
+                .register_codex_interaction(
+                    context,
+                    method,
+                    request_id,
+                    params,
+                    file_change_preview,
+                    responder,
+                )
+                .await;
         }
     }
 }

@@ -47,6 +47,15 @@ pub enum WsClientCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fast: Option<bool>,
     },
+    QueueSessionPrompt {
+        request: QueueSessionPromptRequest,
+    },
+    SteerSessionPrompt {
+        request: SteerSessionPromptRequest,
+    },
+    ResolveInteraction {
+        request: ResolveInteractionRequest,
+    },
     AbortSession {
         provider: Provider,
         #[serde(rename = "sessionId")]
@@ -118,6 +127,65 @@ pub enum WsServerEvent {
     },
     ProjectsUpdated {
         projects: Vec<ProjectSummary>,
+    },
+    SessionDeleted {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
+    SessionForked {
+        #[serde(rename = "sourceSessionId")]
+        source_session_id: String,
+        session: SessionSummary,
+        #[serde(rename = "sourceHidden")]
+        source_hidden: bool,
+    },
+    PromptQueueStatus {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
+        #[serde(default = "default_prompt_action")]
+        action: String,
+        prompt: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    InteractionRequired {
+        interaction: InteractionRequest,
+        #[serde(skip)]
+        owner_user_id: Option<String>,
+    },
+    InteractionUpdated {
+        #[serde(rename = "interactionId")]
+        interaction_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        status: InteractionStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<InteractionAction>,
+        revision: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(skip)]
+        owner_user_id: Option<String>,
+    },
+    InteractionDecisionRejected {
+        #[serde(rename = "interactionId")]
+        interaction_id: String,
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        message: String,
+        #[serde(skip)]
+        owner_user_id: Option<String>,
+    },
+    InteractionSnapshotComplete {
+        #[serde(rename = "sessionIds")]
+        session_ids: Vec<String>,
+        #[serde(rename = "pendingInteractionIds")]
+        pending_interaction_ids: Vec<String>,
+        #[serde(skip)]
+        owner_user_id: Option<String>,
     },
     ProjectFilesChanged {
         #[serde(rename = "projectPath")]
@@ -219,6 +287,10 @@ pub enum WsServerEvent {
         process_id: String,
         code: Option<i32>,
     },
+}
+
+fn default_prompt_action() -> String {
+    "queue".into()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -17,6 +17,152 @@ pub struct ChatMessage {
     pub metadata: Value,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionKind {
+    CommandApproval,
+    FileChangeApproval,
+    PermissionApproval,
+    UserInput,
+    McpElicitation,
+    ClaudePermission,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionAction {
+    Allow,
+    Deny,
+    Cancel,
+    Answer,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionStatus {
+    Pending,
+    Answering,
+    Approved,
+    Denied,
+    Answered,
+    Expired,
+    Cancelled,
+    Uncertain,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionFieldKind {
+    Text,
+    Secret,
+    Boolean,
+    Number,
+    SingleChoice,
+    MultiChoice,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionChoice {
+    pub value: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionQuestion {
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub allow_other: bool,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub options: Vec<InteractionChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionField {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub kind: InteractionFieldKind,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub choices: Vec<InteractionChoice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionRequest {
+    pub interaction_id: String,
+    pub session_id: String,
+    pub provider: Provider,
+    pub kind: InteractionKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<InteractionQuestion>,
+    #[serde(default)]
+    pub fields: Vec<InteractionField>,
+    #[serde(default)]
+    pub review_incomplete: bool,
+    pub actions: Vec<InteractionAction>,
+    pub revision: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveInteractionRequest {
+    pub interaction_id: String,
+    pub session_id: String,
+    pub action: InteractionAction,
+    #[serde(default)]
+    pub answers: std::collections::BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSessionPromptRequest {
+    pub request_id: String,
+    pub provider: Provider,
+    pub runtime: Option<ChatRuntime>,
+    pub project_path: String,
+    pub prompt: String,
+    pub session_id: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub effort_override: Option<String>,
+    pub mode: Option<String>,
+    pub thinking: Option<bool>,
+    pub fast: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerSessionPromptRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub prompt: String,
+}
+
 /// One page of a project's sessions, newest activity first.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

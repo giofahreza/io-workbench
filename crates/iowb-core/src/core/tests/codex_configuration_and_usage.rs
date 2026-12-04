@@ -12,6 +12,28 @@ fn codex_thinking_without_effort_preserves_configured_default() {
 }
 
 #[test]
+fn codex_file_change_patch_update_is_retained_for_approval_display() {
+    let mut normalizer = CodexAppServerLiveOutputNormalizer::for_live_turn(false);
+    let params = serde_json::json!({
+        "itemId":"file-item-1",
+        "threadId":"thread-1",
+        "turnId":"turn-1",
+        "changes":[{
+            "path":"src/fixture.txt",
+            "kind":{"type":"update"},
+            "diff":"@@ -1 +1 @@\n-safe\n+safe update\u{001b}[31m"
+        }]
+    });
+    normalizer.push_notification("item/fileChange/patchUpdated", &params);
+    let preview = normalizer
+        .file_change_preview("file-item-1")
+        .expect("retained file change preview");
+    assert!(preview.contains("src/fixture.txt"));
+    assert!(preview.contains("safe update"));
+    assert!(!preview.contains('\u{1b}'));
+}
+
+#[test]
 fn codex_profile_defaults_preserve_chat_choices_and_gateway_routing() {
     let root = env::temp_dir().join(format!("iowb-profile-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();

@@ -1,4 +1,135 @@
 impl AppState {
+    pub async fn steer_codex_session_prompt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        let _admission = self.lock_agent_admission(Provider::Codex, session_id).await;
+        let session = self.sessions.get(session_id).await?;
+        if session.provider != Provider::Codex {
+            return Err(CoreError::InvalidInput(
+                "Steering is currently supported only for Codex chats.".into(),
+            ));
+        }
+        if !session.active {
+            return Err(CoreError::Conflict(
+                "The Codex response has already finished; use Queue next instead.".into(),
+            ));
+        }
+        let native_session_id = session
+            .native_session_id
+            .clone()
+            .or_else(|| session.external.then(|| session.id.clone()))
+            .ok_or_else(|| {
+                CoreError::Conflict(
+                    "This Codex chat has no native thread to steer; queue the next prompt instead."
+                        .into(),
+                )
+            })?;
+        if self.agents.is_running(Provider::Codex, session_id).await {
+            let steer_started = Instant::now();
+            self.agents
+                .steer_codex_session_prompt(session_id, &native_session_id, request_id, prompt)
+                .await?;
+            tracing::info!(
+                session_id,
+                native_session_id,
+                steer_ms = steer_started.elapsed().as_millis() as u64,
+                "steered Codex through the active app-server connection"
+            );
+            return Ok(());
+        }
+        let runtime = session.runtime.unwrap_or_default();
+        if runtime != ChatRuntime::NativeCli {
+            return Err(CoreError::Conflict(
+                "The IO Gateway Codex runtime no longer has a live steering connection; no prompt was sent. Use Queue next instead.".into(),
+            ));
+        }
+        let launch_options = codex_app_server_launch_options(runtime, None)?.ok_or_else(|| {
+            CoreError::InvalidInput("Codex app-server options are unavailable".into())
+        })?;
+        let lock_wait_started = Instant::now();
+        let _mutation = self.codex_thread_mutation_lock(&native_session_id).await;
+        let lock_wait_ms = lock_wait_started.elapsed().as_millis() as u64;
+        let lookup_started = Instant::now();
+        let persisted_turn_id = self.storage.active_codex_turn_id_for_session(session_id)?;
+        let lookup_ms = lookup_started.elapsed().as_millis() as u64;
+        let (active_turn_id, read_ms, turn_source) = if let Some(turn_id) = persisted_turn_id {
+            (turn_id, 0, "durable_submission")
+        } else {
+            let read_started = Instant::now();
+            let snapshot = self
+                .codex_app_server
+                .read_thread_with_options(&native_session_id, Some(&launch_options))
+                .await?;
+            let read_ms = read_started.elapsed().as_millis() as u64;
+            if snapshot.id != native_session_id {
+                return Err(CoreError::Conflict(
+                    "Codex returned a different thread while steering; no prompt was sent.".into(),
+                ));
+            }
+            let active_turn_id = snapshot.active_turn_id().ok_or_else(|| {
+                CoreError::Conflict(
+                    "The Codex response has already finished; use Queue next instead.".into(),
+                )
+            })?;
+            (active_turn_id.to_string(), read_ms, "native_thread_read")
+        };
+        let steer_started = Instant::now();
+        self.codex_app_server
+            .steer_active_turn_with_options(
+                &native_session_id,
+                &active_turn_id,
+                request_id,
+                prompt,
+                Some(&launch_options),
+            )
+            .await?;
+        tracing::info!(
+            session_id,
+            native_session_id,
+            lock_wait_ms,
+            lookup_ms,
+            read_ms,
+            turn_source,
+            steer_ms = steer_started.elapsed().as_millis() as u64,
+            "steered active Codex turn"
+        );
+        Ok(())
+    }
+
+    pub async fn steer_claude_session_prompt(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        prompt: &str,
+    ) -> Result<()> {
+        let _admission = self
+            .lock_agent_admission(Provider::Claude, session_id)
+            .await;
+        let session = self.sessions.get(session_id).await?;
+        if session.provider != Provider::Claude {
+            return Err(CoreError::InvalidInput("This is not a Claude chat.".into()));
+        }
+        if !session.active {
+            return Err(CoreError::Conflict(
+                "The Claude response has already finished; use Queue next instead.".into(),
+            ));
+        }
+        self.agents
+            .steer_claude_session_prompt(session_id, request_id, prompt)
+            .await
+    }
+
+    pub async fn lock_agent_admission(
+        &self,
+        provider: Provider,
+        session_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.agents.lock_admission(provider, session_id).await
+    }
+
     pub async fn native_chat_configuration(
         &self,
         provider: Provider,
@@ -51,6 +182,7 @@ impl AppState {
         direct_ai_config: Option<DirectAiRuntimeConfig>,
         user_id: Option<String>,
         request_id: Option<String>,
+        require_existing_session: bool,
     ) -> Result<SessionSummary> {
         let project_path = project_path.into();
         let prompt = prompt.into();
@@ -59,6 +191,14 @@ impl AppState {
         } else {
             None
         };
+        if require_existing_session {
+            let Some(id) = session_id.as_deref() else {
+                return Err(CoreError::InvalidInput(
+                    "A queued prompt must target an existing chat.".into(),
+                ));
+            };
+            self.sessions.get(id).await?;
+        }
         let requested_run_id =
             request_id
                 .as_deref()
@@ -194,7 +334,9 @@ impl AppState {
         if provider == Provider::Claude && runtime == ChatRuntime::NativeCli {
             let bridge = if let Some(id) = native_resume_session_id.as_deref() {
                 claude_bridge::Client::discover(id, &resolved_project_path).await?
-            } else { None };
+            } else {
+                None
+            };
             if let Some(client) = bridge {
                 if mode.is_some() || thinking.is_some() || fast.is_some() {
                     return Err(CoreError::Conflict("Keep native Claude session settings while attached. Change permission, thinking, or fast settings in the terminal before sending; no message was sent.".into()));
@@ -203,7 +345,10 @@ impl AppState {
                 if status["busy"] == true || status["stopped"] == true {
                     return Err(CoreError::Conflict("Claude is busy or stopped in the terminal. Finish the turn or type a message there to continue; no message was sent.".into()));
                 }
-            } else if claude_bridge::private_owner(&resolved_project_path, native_resume_session_id.as_deref()) {
+            } else if claude_bridge::private_owner(
+                &resolved_project_path,
+                native_resume_session_id.as_deref(),
+            ) {
                 return Err(CoreError::Conflict("A separate Claude CLI still owns this project. Exit that chat, or reopen it with `io-workbench claude --resume <native-session-id>` to keep the CLI open; no message was sent.".into()));
             }
         }
@@ -459,8 +604,17 @@ impl AppState {
                 .await;
         }
 
+        let initial_source = self.sessions.get(source_session_id).await?;
+        let _admission = self
+            .lock_agent_admission(initial_source.provider, source_session_id)
+            .await;
         let source = self.sessions.get(source_session_id).await?;
-        if source.active {
+        if source.active
+            || self
+                .agents
+                .is_running(source.provider, source_session_id)
+                .await
+        {
             return Err(CoreError::Conflict(
                 "session_active: stop the current response before editing from here".to_string(),
             ));
@@ -469,25 +623,24 @@ impl AppState {
             .storage
             .get_session_summary(source_session_id)?
             .is_some();
-        let source_messages = self
+        let fork_started = std::time::Instant::now();
+        let (target, prefix) = self
             .sessions
-            .messages_including_external(source_session_id)
+            .fork_prefix_before_message(source_session_id, before_message_id)
             .await?;
-        let target_index = source_messages
-            .iter()
-            .position(|message| message.id == before_message_id)
-            .ok_or_else(|| {
-                CoreError::InvalidInput(format!(
-                    "message {before_message_id} was not found in session {source_session_id}"
-                ))
-            })?;
-        let target = &source_messages[target_index];
+        tracing::info!(
+            session_id = source_session_id,
+            elapsed_ms = fork_started.elapsed().as_millis() as u64,
+            prefix_message_count = prefix.len(),
+            "loaded prompt-edit fork prefix"
+        );
         if target.role != MessageRole::User {
             return Err(CoreError::InvalidInput(
                 "Edit from here requires a user prompt".to_string(),
             ));
         }
-        let prefix = &source_messages[..target_index];
+        let mut fork_history = prefix.clone();
+        fork_history.push(target.clone());
         let draft_content = draft_content.unwrap_or(&target.content);
         let has_prior_user_turn = prefix
             .iter()
@@ -515,29 +668,58 @@ impl AppState {
                             .to_string(),
                     )
                 })?;
-                let snapshot = self
-                    .codex_app_server
-                    .read_thread(&native_session_id)
-                    .await?;
-                if snapshot.id != native_session_id {
-                    warn!(
-                        requested_thread_id = %native_session_id,
-                        returned_thread_id = %snapshot.id,
-                        "Codex thread/read returned a different thread id"
+                let lock_wait_started = Instant::now();
+                let _mutation = self.codex_thread_mutation_lock(&native_session_id).await;
+                let lock_wait_ms = lock_wait_started.elapsed().as_millis() as u64;
+                let last_turn_id = if let Some(boundary) =
+                    self.recorded_codex_fork_boundary(source_session_id, &target)?
+                {
+                    info!(
+                        session_id = source_session_id,
+                        native_session_id, lock_wait_ms, "using persisted Codex fork boundary"
                     );
-                }
-                let last_turn_id = self.resolve_codex_fork_boundary(
-                    source_session_id,
-                    target,
-                    &source_messages,
-                    &snapshot,
-                )?;
-                native_forked_thread_id = Some({
-                    let _mutation = self.codex_app_server_mutation.lock().await;
+                    boundary
+                } else {
+                    let native_read_started = Instant::now();
+                    let snapshot = self
+                        .codex_app_server
+                        .read_thread(&native_session_id)
+                        .await?;
+                    let native_read_ms = native_read_started.elapsed().as_millis() as u64;
+                    info!(
+                        session_id = source_session_id,
+                        native_session_id,
+                        lock_wait_ms,
+                        elapsed_ms = native_read_ms,
+                        "read Codex thread for prompt edit"
+                    );
+                    if snapshot.id != native_session_id {
+                        warn!(
+                            requested_thread_id = %native_session_id,
+                            returned_thread_id = %snapshot.id,
+                            "Codex thread/read returned a different thread id"
+                        );
+                    }
+                    self.resolve_codex_fork_boundary(
+                        source_session_id,
+                        &target,
+                        &fork_history,
+                        &snapshot,
+                    )?
+                };
+                let fork_started = Instant::now();
+                native_forked_thread_id = Some(
                     self.codex_app_server
                         .fork_thread(&native_session_id, &last_turn_id)
-                        .await?
-                });
+                        .await?,
+                );
+                info!(
+                    session_id = source_session_id,
+                    native_session_id,
+                    lock_wait_ms,
+                    fork_ms = fork_started.elapsed().as_millis() as u64,
+                    "forked Codex thread for prompt edit"
+                );
             } else if !should_use_direct_ai_gateway_runtime(
                 source.provider,
                 source.model.as_deref(),
@@ -590,6 +772,7 @@ impl AppState {
             spent_token_usage: None,
         };
 
+        let persist_started = Instant::now();
         let outcome = self.storage.create_session_fork(
             user_id,
             source_session_id,
@@ -600,6 +783,14 @@ impl AppState {
             draft_content,
             source_is_stored,
             replace,
+        );
+        let persist_ms = persist_started.elapsed().as_millis() as u64;
+        info!(
+            session_id = source_session_id,
+            request_id,
+            persist_ms,
+            forked_message_count = cloned_messages.len(),
+            "persisted prompt-edit fork"
         );
         match outcome {
             Ok(CreateSessionForkOutcome::Created) => {

@@ -1,4 +1,6 @@
-use std::{ffi::OsString, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, ffi::OsString, path::PathBuf, process::Stdio, sync::Arc, time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};

@@ -10,6 +10,7 @@ fn resolve_agent_command(
     fast: Option<bool>,
     native_resume_session_id: Option<&str>,
     runtime: ChatRuntime,
+    claude_stream_input_supported: bool,
 ) -> Result<AgentCommandSpec> {
     let command_provider = if runtime == ChatRuntime::IoGateway {
         provider
@@ -25,6 +26,9 @@ fn resolve_agent_command(
     let args_template = env::var(format!("{provider_prefix}ARGS_JSON"))
         .ok()
         .or_else(|| env::var("IO_WORKBENCH_AGENT_ARGS_JSON").ok());
+    let claude_stream_input = command_provider == Provider::Claude
+        && args_template.is_none()
+        && claude_stream_input_supported;
     let cli_prompt = resolve_cli_slash_prompt(command_provider, prompt)?;
     let mut args = if let Some(args_template) = args_template.as_ref() {
         let raw_args: Vec<String> = serde_json::from_str(args_template).map_err(|error| {
@@ -43,7 +47,7 @@ fn resolve_agent_command(
             })
             .collect()
     } else {
-        default_agent_args_with_resume(
+        default_agent_args_with_resume_mode(
             command_provider,
             &cli_prompt,
             mode,
@@ -53,20 +57,139 @@ fn resolve_agent_command(
             model,
             native_resume_session_id,
             runtime,
+            claude_stream_input,
         )
     };
     if command_provider == Provider::Codex && args_template.is_none() {
         apply_codex_profile_args(&mut args, runtime)?;
     }
 
-    let stdin_prompt = env_bool(&format!("{provider_prefix}STDIN"), false)
+    let stdin_prompt = claude_stream_input
+        || env_bool(&format!("{provider_prefix}STDIN"), false)
         || env_bool("IO_WORKBENCH_AGENT_STDIN", false);
 
     Ok(AgentCommandSpec {
         command,
         args,
         stdin_prompt,
+        claude_stream_input,
         prompt: cli_prompt,
+    })
+}
+
+fn custom_agent_args_configured(provider: Provider) -> bool {
+    let provider_prefix = format!("IO_WORKBENCH_{}_", provider.as_str().to_ascii_uppercase());
+    env::var(format!("{provider_prefix}ARGS_JSON")).is_ok()
+        || env::var("IO_WORKBENCH_AGENT_ARGS_JSON").is_ok()
+}
+
+async fn claude_cli_supports_realtime_steering(command: &str) -> bool {
+    let output = Command::new(command)
+        .arg("--version")
+        .env("PATH", augmented_user_path())
+        .env_remove("IO_WORKBENCH_TOKEN")
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return false;
+    };
+    let version = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.status.success()
+        && parse_claude_code_version(&version).is_some_and(|version| version >= (2, 1, 286))
+}
+
+pub(crate) async fn claude_cli_supports_permission_prompt_tool(command: &str) -> bool {
+    let output = Command::new(command)
+        .args([
+            "--permission-prompts",
+            "host",
+            "--permission-prompt-tool",
+            "mcp__workbench__permission_prompt",
+            "--version",
+        ])
+        .env("PATH", augmented_user_path())
+        .env_remove("IO_WORKBENCH_TOKEN")
+        .env_remove(crate::claude_approval::APPROVAL_PORT_ENV)
+        .env_remove(crate::claude_approval::APPROVAL_TOKEN_ENV)
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return false;
+    };
+    let version = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.status.success()
+        && parse_claude_code_version(&version).is_some_and(|version| version >= (2, 1, 335))
+}
+
+pub(crate) async fn claude_cli_supports_workbench_question_tool(command: &str) -> bool {
+    let output = Command::new(command)
+        .args([
+            "--disallowedTools",
+            "AskUserQuestion",
+            "--append-system-prompt",
+            crate::claude_approval::CLAUDE_QUESTION_SYSTEM_PROMPT,
+            "--version",
+        ])
+        .env("PATH", augmented_user_path())
+        .env_remove("IO_WORKBENCH_TOKEN")
+        .env_remove(crate::claude_approval::APPROVAL_PORT_ENV)
+        .env_remove(crate::claude_approval::APPROVAL_TOKEN_ENV)
+        .output()
+        .await;
+    let Ok(output) = output else {
+        return false;
+    };
+    let version = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.status.success()
+        && parse_claude_code_version(&version).is_some_and(|version| version >= (2, 1, 335))
+}
+
+pub(crate) fn claude_question_bridge_enabled(
+    provider: Provider,
+    runtime: ChatRuntime,
+    custom_args: bool,
+    cli_supported: bool,
+) -> bool {
+    provider == Provider::Claude
+        && runtime == ChatRuntime::NativeCli
+        && !custom_args
+        && cli_supported
+}
+
+pub(crate) fn claude_permission_bridge_enabled(
+    provider: Provider,
+    runtime: ChatRuntime,
+    mode: Option<&str>,
+    custom_args: bool,
+    cli_supported: bool,
+) -> bool {
+    provider == Provider::Claude
+        && runtime == ChatRuntime::NativeCli
+        && !custom_args
+        && mode.and_then(normalize_agent_mode) != Some("bypass")
+        && cli_supported
+}
+
+fn parse_claude_code_version(input: &str) -> Option<(u64, u64, u64)> {
+    input.split_whitespace().find_map(|token| {
+        let token = token.strip_prefix('v').unwrap_or(token);
+        let mut components = token.split('.');
+        let major = components.next()?.parse().ok()?;
+        let minor = components.next()?.parse().ok()?;
+        let patch = components.next()?.parse().ok()?;
+        components.next().is_none().then_some((major, minor, patch))
     })
 }
 

@@ -631,11 +631,23 @@
                 .expect("other destination lookup")
                 .is_none()
         );
+        storage
+            .enqueue_chat_prompt(
+                "user-1",
+                &destination.id,
+                "queued-before-delete",
+                &serde_json::json!({"prompt": "must not run after deletion"}),
+            )
+            .expect("queue prompt before delete");
         assert!(
             storage
                 .delete_session(&destination.id)
                 .expect("delete replacement")
         );
+        assert!(storage
+            .list_queued_chat_prompts("user-1", &destination.id)
+            .expect("queue after delete")
+            .is_empty());
         assert_eq!(
             storage
                 .list_sessions()
@@ -745,6 +757,187 @@
 
         drop(storage);
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn queued_prompts_claim_in_insertion_order_when_timestamps_tie() {
+        let (storage, root) = temporary_storage("queued-prompt-fifo");
+        let session = test_session("queued-prompt-fifo-session", false);
+        storage.upsert_session(&session).expect("session");
+        for request_id in ["z-first", "a-second"] {
+            storage
+                .enqueue_chat_prompt(
+                    "user-1",
+                    &session.id,
+                    request_id,
+                    &serde_json::json!({"prompt": request_id}),
+                )
+                .expect("enqueue prompt");
+        }
+        storage
+            .with_connection(|connection| {
+                connection.execute(
+                    "UPDATE queued_chat_prompts SET created_at = '2026-01-01T00:00:00Z' WHERE session_id = ?1",
+                    rusqlite::params![session.id],
+                )?;
+                Ok(())
+            })
+            .expect("tie queue timestamps");
+
+        assert_eq!(
+            storage
+                .claim_next_queued_chat_prompt(&session.id)
+                .expect("claim first")
+                .expect("first prompt")
+                .request_id,
+            "z-first"
+        );
+        assert_eq!(
+            storage
+                .claim_next_queued_chat_prompt(&session.id)
+                .expect("claim second")
+                .expect("second prompt")
+                .request_id,
+            "a-second"
+        );
+        drop(storage);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn queue_status_reconciliation_includes_delivered_prompts() {
+        let (storage, root) = temporary_storage("queued-prompt-reconciliation");
+        let session = test_session("queued-prompt-reconciliation-session", false);
+        storage.upsert_session(&session).expect("session");
+        storage
+            .enqueue_chat_prompt(
+                "user-1",
+                &session.id,
+                "request-delivered",
+                &serde_json::json!({"prompt": "already delivered"}),
+            )
+            .expect("enqueue prompt");
+        storage
+            .update_queued_chat_prompt("request-delivered", "delivered", None)
+            .expect("mark delivered");
+
+        let prompts = storage
+            .list_queued_chat_prompts("user-1", &session.id)
+            .expect("reconcile queue status");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].status, "delivered");
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn steer_requests_are_idempotent_and_recovered_as_uncertain() {
+        let (storage, root) = temporary_storage("steer-request-idempotency");
+        let session = test_session("steer-request-session", false);
+        storage.upsert_session(&session).expect("session");
+        let payload = serde_json::json!({"sessionId": session.id, "requestId": "steer-once", "prompt": "continue"});
+
+        let (first, created) = storage
+            .begin_steer_chat_prompt("user-1", &session.id, "steer-once", &payload)
+            .expect("begin first steer");
+        assert!(created);
+        assert_eq!(first.action, "steer");
+        assert_eq!(first.status, "steering");
+
+        let (duplicate, created) = storage
+            .begin_steer_chat_prompt("user-1", &session.id, "steer-once", &payload)
+            .expect("begin duplicate steer");
+        assert!(!created);
+        assert_eq!(duplicate.status, "steering");
+
+        storage
+            .reset_dispatching_chat_prompts()
+            .expect("reconcile interrupted dispatches");
+        let recovered = storage
+            .list_queued_chat_prompts("user-1", &session.id)
+            .expect("steer status");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].action, "steer");
+        assert_eq!(recovered[0].status, "uncertain");
+        assert!(storage
+            .claim_next_queued_chat_prompt(&session.id)
+            .expect("queue claim")
+            .is_none());
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_codex_turn_lookup_uses_the_durable_run_submission() {
+        let (storage, root) = temporary_storage("active-codex-turn-lookup");
+        let session = test_session("codex-turn-session", true);
+        storage.upsert_session(&session).expect("session");
+        let run = StoredDurableChatRun::new(
+            "run-codex-turn",
+            Some("user-1".to_string()),
+            session.id.clone(),
+            "codex",
+            "prompt",
+            session.project_path.clone(),
+        );
+        storage.create_durable_chat_run(&run).expect("durable run");
+        storage
+            .record_codex_run_submission(&run.id, Some("native-turn-active"))
+            .expect("record native turn");
+
+        assert_eq!(
+            storage
+                .active_codex_turn_id_for_session(&session.id)
+                .expect("lookup active native turn"),
+            Some("native-turn-active".to_string())
+        );
+        storage
+            .mark_durable_chat_run_completed(&run.id)
+            .expect("complete run");
+        assert_eq!(
+            storage
+                .active_codex_turn_id_for_session(&session.id)
+                .expect("no active native turn"),
+            None
+        );
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn messages_through_fork_boundary_return_prefix_and_target_in_one_ordered_read() {
+        let (storage, root) = temporary_storage("messages-through-fork-boundary");
+        let session = test_session("messages-through-fork-boundary-session", false);
+        storage.upsert_session(&session).expect("session");
+        for message in [
+            test_message("before-user", MessageRole::User, "before", -3),
+            test_message("before-assistant", MessageRole::Assistant, "answer", -2),
+            test_message("target", MessageRole::User, "edited prompt", -1),
+            test_message("after", MessageRole::Assistant, "discarded", 0),
+        ] {
+            storage
+                .append_message(&session.id, &message)
+                .expect("append message");
+        }
+
+        let through = storage
+            .list_messages_through_message(&session.id, "target")
+            .expect("load prefix through target")
+            .expect("boundary exists");
+        assert_eq!(
+            through.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(),
+            ["before-user", "before-assistant", "target"]
+        );
+        assert!(storage
+            .list_messages_through_message(&session.id, "missing")
+            .expect("missing boundary")
+            .is_none());
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

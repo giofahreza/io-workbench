@@ -47,8 +47,9 @@ use uuid::Uuid;
 
 use codex_app_server::{
     CodexAppServerClient, CodexAppServerLaunchOptions, CodexAppServerLiveTurnEvent,
-    CodexAppServerLiveTurnOutcome, CodexAppServerLiveTurnParams, CodexAppServerTurnTerminalStatus,
-    CodexThreadSnapshot, CodexAppServerTransport, CodexTurnRecovery,
+    CodexAppServerLiveTurnOutcome, CodexAppServerLiveTurnParams, CodexAppServerSteerRequest,
+    CodexAppServerTurnTerminalStatus, CodexThreadSnapshot, CodexAppServerTransport,
+    CodexTurnRecovery,
 };
 use external_sessions::{
     EXTERNAL_MESSAGE_PARSER_VERSION, ExternalFileFingerprint, ExternalSessionRecord, external_file_fingerprint,

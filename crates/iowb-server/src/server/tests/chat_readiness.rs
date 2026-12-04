@@ -278,6 +278,7 @@ async fn mismatch_event_preserves_request_identity_and_creates_retryable_draft()
             &state,
             &tx,
             &user,
+            None,
             WsClientCommand::StartSession {
                 provider,
                 request_id: Some("attempt-2".into()),

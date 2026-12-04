@@ -379,6 +379,10 @@ impl Storage {
                 "DELETE FROM session_forks WHERE destination_session_id = ?1",
                 params![session_id],
             )?;
+            transaction.execute(
+                "DELETE FROM queued_chat_prompts WHERE session_id = ?1",
+                params![session_id],
+            )?;
             let changed =
                 transaction.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
             transaction.commit()?;

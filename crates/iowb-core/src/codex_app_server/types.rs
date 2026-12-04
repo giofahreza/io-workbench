@@ -9,6 +9,14 @@ pub(crate) struct CodexThreadSnapshot {
 }
 
 impl CodexThreadSnapshot {
+    pub(crate) fn active_turn_id(&self) -> Option<&str> {
+        self.turns
+            .iter()
+            .rev()
+            .find(|turn| turn.status == "inProgress")
+            .map(|turn| turn.id.as_str())
+    }
+
     pub(crate) fn latest_forkable_turn_id(&self) -> Option<&str> {
         self.turns
             .iter()
@@ -88,6 +96,25 @@ pub(crate) enum CodexAppServerLiveTurnEvent {
         method: String,
         params: Value,
     },
+    InteractionRequired {
+        method: String,
+        request_id: Value,
+        params: Value,
+        responder: oneshot::Sender<CodexAppServerServerResponse>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct CodexAppServerServerResponse {
+    pub(crate) response: Option<Value>,
+    pub(crate) acknowledgement: oneshot::Sender<std::result::Result<(), String>>,
+}
+
+pub(crate) struct CodexAppServerSteerRequest {
+    pub(crate) expected_thread_id: String,
+    pub(crate) request_id: String,
+    pub(crate) prompt: String,
+    pub(crate) accepted: oneshot::Sender<Result<()>>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

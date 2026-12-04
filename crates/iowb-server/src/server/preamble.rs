@@ -46,6 +46,7 @@ use iowb_protocol::{
     PlaceholderResponse, ProcessInputRequest, ProcessResizeRequest, ProcessStartRequest,
     ProcessStartResponse, ProjectListResponse, ProjectSessionsPage, ProjectSummary,
     PromptHistoryCursor, PromptHistoryResponse, Provider, RegisterFcmTokenRequest,
+    QueueSessionPromptRequest,
     RenameFileRequest,
     ServerStatusResponse, SessionDraftResponse, SessionSnapshotResponse, SessionSummary,
     SessionTokenUsage, UpdateSessionDraftRequest, WS_COMMAND_CHANNEL_CAPACITY, WorkspaceType,
@@ -154,6 +155,7 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
     let addr = config.socket_addr();
     let state = AppState::initialize(config).await?;
     recover_interrupted_chat_runs(&state).await?;
+    recover_queued_prompt_workers(&state).await?;
     spawn_process_event_bridge(state.clone());
     spawn_project_watch_bridge(state.clone());
     spawn_fcm_notification_bridge(state.clone());
