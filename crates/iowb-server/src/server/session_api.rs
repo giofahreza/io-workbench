@@ -6,6 +6,8 @@ struct SessionMessagesQuery {
     offset: Option<usize>,
     #[serde(default)]
     tail: bool,
+    #[serde(default, alias = "throughMessageId")]
+    through_message_id: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -181,6 +183,38 @@ async fn session_messages(
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<SessionMessagesQuery>,
 ) -> Result<Json<MessagesResponse>> {
+    if let Some(message_id) = query
+        .through_message_id
+        .as_deref()
+        .map(str::trim)
+    {
+        if message_id.is_empty() || message_id.len() > 1_000 {
+            return Err(ServerError::new(
+                StatusCode::BAD_REQUEST,
+                "throughMessageId must be a non-empty message id",
+            ));
+        }
+        let started = std::time::Instant::now();
+        let (target, mut prefix) = state
+            .sessions
+            .fork_prefix_before_message(&session_id, message_id)
+            .await?;
+        prefix.push(target);
+        let total_count = prefix.len();
+        tracing::info!(
+            session_id = %session_id,
+            through_message_id = message_id,
+            prefix_message_count = total_count.saturating_sub(1),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "loaded prompt-edit history prefix"
+        );
+        return Ok(Json(MessagesResponse {
+            session_id,
+            messages: bound_session_messages_for_response(prefix),
+            has_more: false,
+            total_count,
+        }));
+    }
     let offset = query.offset.unwrap_or(0);
     let limit = query
         .limit
@@ -412,6 +446,7 @@ async fn fork_session(
             format!("draftContent exceeds {SESSION_DRAFT_MAX_BYTES} bytes"),
         ));
     }
+    let fork_started = std::time::Instant::now();
     let response = state
         .fork_session_before_message(
             &user.0.id,
@@ -422,7 +457,18 @@ async fn fork_session(
             request.draft_content.as_deref(),
         )
         .await?;
-    publish_projects(&state).await;
+    tracing::info!(
+        session_id = %session_id,
+        request_id,
+        elapsed_ms = fork_started.elapsed().as_millis() as u64,
+        native_forked = response.native_forked,
+        "completed prompt edit fork request"
+    );
+    state.ws_hub.publish(WsServerEvent::SessionForked {
+        source_session_id: response.source_session_id.clone(),
+        session: response.session.clone(),
+        source_hidden: response.source_hidden,
+    });
     Ok(Json(response))
 }
 

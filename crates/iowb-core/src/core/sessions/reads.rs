@@ -164,6 +164,49 @@ impl SessionManager {
         self.messages(session_id)
     }
 
+    pub async fn fork_prefix_before_message(
+        &self,
+        session_id: &str,
+        before_message_id: &str,
+    ) -> Result<(ChatMessage, Vec<ChatMessage>)> {
+        if self.storage.has_active_context_rollover(session_id)? {
+            let messages = self
+                .active_context_messages_including_external(session_id)
+                .await?;
+            let index = messages
+                .iter()
+                .position(|message| message.id == before_message_id)
+                .ok_or_else(|| CoreError::InvalidInput(format!(
+                    "message {before_message_id} was not found in session {session_id}"
+                )))?;
+            return Ok((messages[index].clone(), messages[..index].to_vec()));
+        }
+        if let Some(messages) = self.external_messages_for_session(session_id).await? {
+            let index = messages
+                .iter()
+                .position(|message| message.id == before_message_id)
+                .ok_or_else(|| CoreError::InvalidInput(format!(
+                    "message {before_message_id} was not found in session {session_id}"
+                )))?;
+            return Ok((messages[index].clone(), messages[..index].to_vec()));
+        }
+        let mut messages = self
+            .storage
+            .list_messages_through_message(session_id, before_message_id)?
+            .ok_or_else(|| CoreError::InvalidInput(format!(
+                "message {before_message_id} was not found in session {session_id}"
+            )))?;
+        let target_index = messages
+            .iter()
+            .position(|message| message.id == before_message_id)
+            .ok_or_else(|| CoreError::InvalidInput(format!(
+                "message {before_message_id} was not found in session {session_id}"
+            )))?;
+        let target = messages[target_index].clone();
+        messages.truncate(target_index);
+        Ok((target, messages))
+    }
+
     async fn sync_codex_turn_to_native_rollout(
         &self,
         session_id: &str,

@@ -389,7 +389,7 @@ function renderStagedChatEdit(staged) {
 }
 
 function cancelStagedChatEdit() {
-  if (state.chatEditFromHere.submitting) {
+  if (state.chatEditFromHere.loading || state.chatEditFromHere.submitting) {
     showToast("Wait for the replacement chat to finish creating", "ok");
     return false;
   }
@@ -416,26 +416,20 @@ function cancelStagedChatEdit() {
   return true;
 }
 
-async function loadCompleteChatHistoryForEdit(sourceSessionId) {
-  if (chatHistoryWindow.sessionId !== sourceSessionId) {
-    const loaded = await loadChatHistoryForSession(sourceSessionId);
-    if (!loaded) throw new Error("Could not load this chat before editing it.");
+async function loadChatHistoryPrefixForEdit(sourceSessionId, messageId) {
+  const query = new URLSearchParams({ through_message_id: messageId });
+  const response = await api(`/api/sessions/${encodeURIComponent(sourceSessionId)}/messages?${query}`);
+  const messages = Array.isArray(response) ? response : (response?.messages || []);
+  const targetIndex = messages.findIndex((message) => persistedChatMessageId(message) === messageId);
+  if (targetIndex < 0) throw new Error("The selected persisted prompt is not available in this chat.");
+  if (String(messages[targetIndex]?.role || "").toLowerCase() !== "user") {
+    throw new Error("Edit from here requires a user prompt.");
   }
-  while (chatHistoryWindow.offset > 0) {
-    const previousOffset = chatHistoryWindow.offset;
-    const loaded = await loadChatHistoryForSession(sourceSessionId, { older: true });
-    if (!loaded || chatHistoryWindow.offset >= previousOffset) {
-      throw new Error("Could not load the earlier chat history needed for this edit.");
-    }
-  }
-  return {
-    ...chatHistoryWindow,
-    messages: chatHistoryWindow.messages.slice(),
-  };
+  return { messages, targetIndex };
 }
 
 async function editChatFromHere(messageId, button = null) {
-  if (state.chatEditFromHere.submitting) return;
+  if (state.chatEditFromHere.loading || state.chatEditFromHere.submitting) return;
   const sourceSessionId = String(state.chatSessionId || "").trim();
   if (!sourceSessionId) throw new Error("Open a persisted chat session first.");
   if (selectedRunningChatSession() || findChatSession(sourceSessionId)?.active) {
@@ -443,7 +437,10 @@ async function editChatFromHere(messageId, button = null) {
   }
   const persistedMessageId = String(messageId || "").trim();
   if (!persistedMessageId) throw new Error("Select a persisted user prompt first.");
-  await withButtonLoading(button, async () => {
+  state.chatEditFromHere.loading = true;
+  updateChatComposerState();
+  try {
+    await withButtonLoading(button, async () => {
     const existing = stagedChatEdit();
     let sourceHistory;
     let originalDraft;
@@ -458,17 +455,21 @@ async function editChatFromHere(messageId, button = null) {
       await saveChatPromptDraftNow().catch((error) => {
         console.warn("Unable to sync the current draft before editing from here", error);
       });
-      sourceHistory = await loadCompleteChatHistoryForEdit(sourceSessionId);
+      if (chatHistoryWindow.sessionId !== sourceSessionId) {
+        throw new Error("Could not restore this chat window before editing.");
+      }
+      sourceHistory = {
+        ...chatHistoryWindow,
+        messages: chatHistoryWindow.messages.slice(),
+      };
       originalDraft = qs("#chat-prompt")?.value || "";
       requestId = chatEditFromHereRequestId();
     }
-    const targetIndex = sourceHistory.messages.findIndex(
-      (message) => persistedChatMessageId(message) === persistedMessageId,
-    );
-    const target = sourceHistory.messages[targetIndex];
-    if (targetIndex < 0 || String(target?.role || "").toLowerCase() !== "user") {
-      throw new Error("The selected persisted prompt was not found in this chat.");
+    const prefix = await loadChatHistoryPrefixForEdit(sourceSessionId, persistedMessageId);
+    if (state.chatSessionId !== sourceSessionId) {
+      throw new Error("The chat changed while loading this prompt. Try again.");
     }
+    const target = prefix.messages[prefix.targetIndex];
     const staged = {
       sourceSessionId,
       beforeMessageId: persistedMessageId,
@@ -477,7 +478,7 @@ async function editChatFromHere(messageId, button = null) {
       originalDraft,
       sourceImages: existing?.sourceImages || state.chatImages.slice(),
       draftContent: String(target.content || ""),
-      prefixMessages: sourceHistory.messages.slice(0, targetIndex),
+      prefixMessages: prefix.messages.slice(0, prefix.targetIndex),
       sourceHistory,
     };
     state.chatEditFromHere.staged = staged;
@@ -485,12 +486,17 @@ async function editChatFromHere(messageId, button = null) {
     closeChatEditFromHerePicker();
     renderStagedChatEdit(staged);
     showToast("Edit the prompt, then send to replace this branch", "ok");
-  });
+    });
+  } finally {
+    state.chatEditFromHere.loading = false;
+    updateChatComposerState();
+    if (stagedChatEdit()) qs("#chat-prompt")?.focus({ preventScroll: true });
+  }
 }
 
 function handleChatEditFromHereKeydown(event) {
   if (activeView() !== "chat") return false;
-  if (state.folderBrowser.open || state.commandPalette.open || qs("#chat-session-config-modal")) {
+  if (state.folderBrowser.open || state.commandPalette.open) {
     return false;
   }
   if (state.chatEditFromHere.pickerOpen) {

@@ -29,20 +29,7 @@ impl AppState {
         messages: &[ChatMessage],
         snapshot: &CodexThreadSnapshot,
     ) -> Result<String> {
-        if let Some(boundary) = target
-            .metadata
-            .get("nativeBeforeTurnId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-        {
-            return Ok(boundary.to_string());
-        }
-        if let Some(boundary) = self
-            .storage
-            .durable_chat_run_for_user_message(source_session_id, &target.id)?
-            .and_then(|run| run.native_before_turn_id)
-            .filter(|value| !value.trim().is_empty())
-        {
+        if let Some(boundary) = self.recorded_codex_fork_boundary(source_session_id, target)? {
             return Ok(boundary);
         }
         if let Some(native_message_id) = target
@@ -110,6 +97,26 @@ impl AppState {
                         .to_string(),
                 )
             })
+    }
+
+    pub(crate) fn recorded_codex_fork_boundary(
+        &self,
+        source_session_id: &str,
+        target: &ChatMessage,
+    ) -> Result<Option<String>> {
+        if let Some(boundary) = target
+            .metadata
+            .get("nativeBeforeTurnId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+        {
+            return Ok(Some(boundary.to_string()));
+        }
+        Ok(self
+            .storage
+            .durable_chat_run_for_user_message(source_session_id, &target.id)?
+            .and_then(|run| run.native_before_turn_id)
+            .filter(|value| !value.trim().is_empty()))
     }
 
 }

@@ -92,10 +92,22 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
         hasMore: conversation.messages.length > limit, recovery: null };
       if (limit !== 1) gateKind = 'snapshot';
     } else if (url.pathname.endsWith('/messages')) {
+      const throughMessageId = url.searchParams.get('through_message_id');
       const offset = Number(url.searchParams.get('offset')) || 0;
       const limit = Number(url.searchParams.get('limit')) || 30;
-      body = { messages: conversation.messages.slice(offset, offset + limit), totalCount: conversation.messages.length, hasMore: offset > 0 };
-      gateKind = 'older';
+      if (throughMessageId) {
+        const targetIndex = conversation.messages.findIndex(message => message.id === throughMessageId);
+        body = {
+          session_id: requestSessionId,
+          messages: targetIndex < 0 ? [] : conversation.messages.slice(0, targetIndex + 1),
+          total_count: targetIndex < 0 ? 0 : targetIndex + 1,
+          has_more: false,
+        };
+        gateKind = 'edit-prefix';
+      } else {
+        body = { messages: conversation.messages.slice(offset, offset + limit), totalCount: conversation.messages.length, hasMore: offset > 0 };
+        gateKind = 'older';
+      }
     } else if (url.pathname.endsWith('/draft')) body = { content: '' };
     else if (url.pathname.endsWith('/prompts')) body = { prompts: [], hasMore: false };
     else if (url.pathname.endsWith('/sessions')) body = { sessions: [...conversations.values()].map(value => ({ ...value.session })) };
@@ -153,6 +165,10 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
     },
     snapshots() { return requests.filter(request => request.path.endsWith('/snapshot') && request.query !== '?limit=1'); },
     olderRequests() { return requests.filter(request => request.path.endsWith('/messages')); },
+    editPrefixRequests() {
+      return requests.filter(request => new URLSearchParams(request.query).has('through_message_id'));
+    },
+    waitForRequests(readRequests, count) { return waitForRequests(readRequests, count); },
     async stopPolling() {
       await page.evaluate(() => {
         clearInterval(state.chatActivityPollTimer);

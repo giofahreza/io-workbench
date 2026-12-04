@@ -190,6 +190,7 @@ const state = {
     items: [],
     index: -1,
     staged: null,
+    loading: false,
     submitting: false,
   },
   chatProcessing: null,
