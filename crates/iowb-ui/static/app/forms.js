@@ -1,3 +1,79 @@
+function steerChatPrompt() {
+  const prompt = qs("#chat-prompt")?.value.trim() || "";
+  const running = selectedRunningChatSession();
+  if (!prompt || !running || !["codex", "claude"].includes(running.provider) || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  if (Object.values(state.chatQueuedPrompts || {}).some((entry) =>
+    entry.sessionId === running.sessionId && ["sending", "uncertain"].includes(entry.status)
+  )) {
+    showToast("A previous prompt delivery is not confirmed. Wait before retrying.", "danger");
+    return;
+  }
+  const requestId = globalThis.crypto?.randomUUID?.() || `steer-${Date.now()}-${Math.random()}`;
+  state.chatQueueSubmitting = true;
+  state.chatQueuedPrompts ||= {};
+  state.chatQueuedPrompts[requestId] = {
+    requestId,
+    sessionId: running.sessionId,
+    prompt,
+    draft: prompt,
+    action: "steer",
+    status: "sending",
+  };
+  renderChatQueueStatus();
+  updateChatComposerState();
+  try {
+    state.ws.send(JSON.stringify({
+      type: "steer_session_prompt",
+      request: { requestId, sessionId: running.sessionId, prompt },
+    }));
+    rememberChatPrompt(prompt);
+  } catch (error) {
+    state.chatQueuedPrompts[requestId].status = "failed";
+    state.chatQueuedPrompts[requestId].error = error.message || String(error);
+    state.chatQueueSubmitting = false;
+    showError(error);
+    renderChatQueueStatus();
+    updateChatComposerState();
+  }
+}
+
+function closeChatSendOptionsMenu(restoreFocus = false) {
+  const menu = qs("#chat-send-options");
+  const submit = qs("#chat-submit");
+  if (!menu || menu.hidden) return;
+  menu.hidden = true;
+  submit?.setAttribute("aria-expanded", "false");
+  if (restoreFocus) submit?.focus({ preventScroll: true });
+}
+
+function openChatSendOptionsMenu() {
+  const menu = qs("#chat-send-options");
+  const submit = qs("#chat-submit");
+  const running = selectedRunningChatSession();
+  if (!menu || !submit || !running) return;
+  if (!menu.hidden && menu.dataset.sessionId === running.sessionId) {
+    closeChatSendOptionsMenu();
+    return;
+  }
+  menu.dataset.sessionId = running.sessionId;
+  menu.hidden = false;
+  submit.setAttribute("aria-expanded", "true");
+  menu.querySelector('[data-chat-send-option]:not([hidden])')?.focus({ preventScroll: true });
+}
+
+function selectChatSendOption(action) {
+  const menu = qs("#chat-send-options");
+  const running = selectedRunningChatSession();
+  if (!menu || !running || menu.dataset.sessionId !== running.sessionId) {
+    closeChatSendOptionsMenu(true);
+    return;
+  }
+  if (action === "steer" && !["codex", "claude"].includes(running.provider)) return;
+  closeChatSendOptionsMenu();
+  state.chatFollowUpOption = { action, sessionId: running.sessionId };
+  qs("#chat-form")?.requestSubmit();
+}
+
 function bindForms() {
   bindChatSlashCommands();
   window.addEventListener("beforeunload", (event) => {
@@ -82,6 +158,9 @@ function bindForms() {
     }
   });
   document.addEventListener("click", (event) => {
+    if (!event.target.closest("#chat-send-options") && !event.target.closest("#chat-submit")) {
+      closeChatSendOptionsMenu();
+    }
     if (state.fileContextMenu && !event.target.closest("#file-context-menu") && !event.target.closest("[data-file-menu]")) {
       closeFileContextMenu();
     }
@@ -451,6 +530,7 @@ function bindForms() {
       // Token removal is enough for local logout.
     }
     state.token = "";
+    clearChatInteractionState();
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     safeLocalStorageRemove(TOKEN_STORAGE_KEY);
     showAuthPanel(authPanelMode());
@@ -460,6 +540,8 @@ function bindForms() {
 
   qs("#chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const followUpOption = state.chatFollowUpOption || null;
+    state.chatFollowUpOption = null;
     const draftContent = qs("#chat-prompt").value.trim();
     if (await interceptChatSlashCommand(draftContent)) return;
     const recovery = state.chatRecoveryBySession[state.chatSessionId || ""];
@@ -470,7 +552,20 @@ function bindForms() {
     }
     if (selectedChatIsStopping()) return;
     const selectedRun = selectedRunningChatSession();
-    if (selectedRun) return;
+    if (followUpOption && (!selectedRun || selectedRun.sessionId !== followUpOption.sessionId)) {
+      showToast("This chat is no longer running. Send again to continue.", "danger");
+      return;
+    }
+    if (selectedRun && !followUpOption) {
+      openChatSendOptionsMenu();
+      return;
+    }
+    if (selectedRun && Object.values(state.chatQueuedPrompts || {}).some((entry) =>
+      entry.sessionId === selectedRun.sessionId && ["sending", "uncertain"].includes(entry.status)
+    )) {
+      showToast("The last queue request is not confirmed yet. Wait for its status before retrying.", "danger");
+      return;
+    }
     const projectPath = activeProjectPath();
     if (!projectPath) {
       showError(new Error("Select a project before sending chat."));
@@ -486,6 +581,46 @@ function bindForms() {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       connectWs();
       showError(new Error("Chat connection is not ready. Reconnecting now."));
+      return;
+    }
+    if (selectedRun) {
+      if (followUpOption.action === "steer") {
+        steerChatPrompt();
+        return;
+      }
+      const session = findChatSession(selectedRun.sessionId);
+      const requestId = globalThis.crypto?.randomUUID?.() || `queue-${Date.now()}-${Math.random()}`;
+      const queued = {
+        type: "queue_session_prompt",
+        request: {
+          requestId,
+          provider: selectedRun.provider,
+          runtime: session?.runtime || undefined,
+          projectPath: session?.projectPath || projectPath,
+          prompt,
+          sessionId: selectedRun.sessionId,
+          model: chatModelValue() || undefined,
+          effort: chatEffortValue() || undefined,
+          mode: chatModeValue() || undefined,
+          thinking: false,
+          fast: chatFastValue() || undefined,
+        },
+      };
+      state.chatQueueSubmitting = true;
+      state.chatQueuedPrompts ||= {};
+      state.chatQueuedPrompts[requestId] = { requestId, sessionId: selectedRun.sessionId, prompt, draft: draftContent, action: "queue", status: "sending" };
+      renderChatQueueStatus();
+      updateChatComposerState();
+      try {
+        state.ws.send(JSON.stringify(queued));
+        rememberChatPrompt(draftContent);
+      } catch (error) {
+        delete state.chatQueuedPrompts[requestId];
+        state.chatQueueSubmitting = false;
+        showError(error);
+        renderChatQueueStatus();
+      }
+      updateChatComposerState();
       return;
     }
     const stagedEdit = stagedChatEdit();
@@ -531,6 +666,7 @@ function bindForms() {
       }
       state.chatSessionId = destination.id;
       state.pendingChatSessionId = "";
+      renderChatQueueStatus();
       state.chatEditFromHere.staged = null;
       state.chatEditFromHere.submitting = false;
       chatHistoryWindow = {
@@ -571,6 +707,7 @@ function bindForms() {
       sessionId = `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
       state.chatSessionId = sessionId;
       state.pendingChatSessionId = sessionId;
+      renderChatQueueStatus();
     }
     ensureChatPromptHistoryScope(sessionId);
     rememberChatPrompt(qs("#chat-prompt").value.trim());
@@ -611,6 +748,7 @@ function bindForms() {
     renderChatProviderPicker();
     if (sessionId) {
       state.chatSessionId = sessionId;
+      renderChatQueueStatus();
       state.preferences.lastChatSessionId = sessionId;
       savePreferences();
       writeLocalChatPromptDraft("", sessionId);
@@ -663,6 +801,22 @@ function bindForms() {
     updateChatComposerState();
   });
   qs("#chat-stop")?.addEventListener("click", () => requestAbortSelectedChatSession());
+  qs("#chat-send-options")?.addEventListener("click", (event) => {
+    const option = event.target.closest("[data-chat-send-option]");
+    if (option) selectChatSendOption(option.dataset.chatSendOption);
+  });
+  qs("#chat-send-options")?.addEventListener("keydown", (event) => {
+    const options = [...qs("#chat-send-options").querySelectorAll('[data-chat-send-option]:not([hidden])')];
+    const index = options.indexOf(document.activeElement);
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeChatSendOptionsMenu(true);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const direction = event.key === "ArrowDown" ? 1 : -1;
+      options[(index + direction + options.length) % options.length]?.focus({ preventScroll: true });
+    }
+  });
   // Chat-controls row: persist model/mode/effort changes immediately.
   qs("#chat-model")?.addEventListener("change", () => {
     state.preferences.chatModel = chatModelValue();

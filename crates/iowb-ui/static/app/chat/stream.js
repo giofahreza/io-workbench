@@ -399,7 +399,7 @@ function chatMetadataDetailModel(meta = {}, trigger = null) {
     ["Effort", chatMetadataFirst(session, "effort") || normalized.effort],
     ["Mode", chatMetadataFirst(session, "mode") || normalized.mode],
     ["Thinking", chatMetadataBoolean(chatMetadataFirst(session, "thinking"))],
-    ["Fast priority", chatMetadataBoolean(chatMetadataFirst(session, "fast"))],
+    ["Fast", chatMetadataBoolean(chatMetadataFirst(session, "fast"))],
     ["Messages", chatMetadataFirst(session, "messageCount", "message_count")],
     ["First user", chatMetadataTime(chatMetadataFirst(session, "firstUserAt", "first_user_at"))],
     ["Received", chatMetadataTime(chatMetadataFirst(session, "receivedAt", "received_at"))],
@@ -501,7 +501,7 @@ function chatMetadataEntries(meta = {}, trigger = null) {
   add("Mode", meta.mode);
   add("Effort", meta.effort);
   if (meta.thinking !== undefined && meta.thinking !== null) add("Thinking", meta.thinking ? "on" : "off");
-  if (meta.fast !== undefined && meta.fast !== null) add("Fast priority", meta.fast ? "requested" : "not requested");
+  if (meta.fast !== undefined && meta.fast !== null) add("Fast", meta.fast ? "requested" : "not requested");
   add("Status", meta.status);
   add("Tokens", meta.tokenUsage);
   add("Token breakdown", meta.tokenUsageDetails, { code: true });
@@ -1461,6 +1461,8 @@ async function pickChatSession(sessionId, projectPath, options = {}) {
   const session = findChatSession(id);
   state.pendingChatSessionId = id;
   state.chatSessionId = id;
+  renderChatQueueStatus();
+  sendWorkspaceSubscription();
   ensureChatPromptHistoryScope(id);
   state.preferences.lastChatSessionId = id;
   savePreferences();
@@ -1508,6 +1510,7 @@ async function startNewChatForProject(projectPath) {
   setActiveProject(projectPath);
   state.chatSessionId = "";
   state.pendingChatSessionId = "";
+  renderChatQueueStatus();
   state.currentSession = null;
   state.chatSetupAttempt = null;
   state.newChatRuntime = "";

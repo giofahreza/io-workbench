@@ -64,6 +64,74 @@ function connectWs() {
       syncProjectOrder();
       renderProjects();
     }
+    if (payload.type === "session_deleted") {
+      discardChatInteractionsForSession(payload.sessionId || "");
+      removeChatSessionFromState(payload.sessionId || "");
+      state.deletingChatSessions.delete(payload.sessionId || "");
+      clearSelectedChatSession(payload.sessionId || "");
+      renderProjects();
+      renderSidebarProjects();
+      renderSidebarSessions();
+      updateChatEmptyState();
+    }
+    if (payload.type === "prompt_queue_status") {
+      state.chatQueuedPrompts ||= {};
+      const previous = state.chatQueuedPrompts[payload.requestId] || {};
+      state.chatQueuedPrompts[payload.requestId] = {
+        ...previous,
+        requestId: payload.requestId,
+        sessionId: payload.sessionId,
+        prompt: payload.prompt || previous.prompt || "",
+        action: payload.action || previous.action || "queue",
+        status: payload.status || "uncertain",
+        error: payload.error || "",
+      };
+      if (payload.action === "steer" && payload.status === "steering") {
+        state.chatQueueSubmitting = true;
+        updateChatComposerState();
+      }
+      if (payload.action === "steer" && payload.status === "steered") {
+        state.chatQueueSubmitting = false;
+        const promptInput = qs("#chat-prompt");
+        if (state.chatSessionId === payload.sessionId && promptInput?.value.trim() === previous.draft) clearChatPromptInput();
+        showToast("Prompt steered into the current response.", "ok");
+        updateChatComposerState();
+      }
+      if (payload.action === "steer" && payload.status === "uncertain") {
+        state.chatQueueSubmitting = false;
+        showToast(payload.error || "Steer delivery is unconfirmed. Don’t resend yet.", "danger");
+        updateChatComposerState();
+      }
+      if (payload.status === "queued") {
+        state.chatQueueSubmitting = false;
+        const promptInput = qs("#chat-prompt");
+        if (state.chatSessionId === payload.sessionId && promptInput?.value.trim() === previous.draft) {
+          clearChatPromptInput();
+          clearChatImages();
+        }
+        updateChatComposerState();
+      }
+      if (payload.status === "failed" && state.chatSessionId === payload.sessionId) {
+        state.chatQueueSubmitting = false;
+        const promptInput = qs("#chat-prompt");
+        if (promptInput && !promptInput.value.trim()) setChatPromptValue(previous.draft || previous.prompt || payload.prompt || "");
+        showToast(payload.error || (payload.action === "steer" ? "The agent did not accept the steer request." : "Queued prompt could not be delivered."), "danger");
+        updateChatComposerState();
+      }
+      renderChatQueueStatus();
+    }
+    if (payload.type === "interaction_required") acceptChatInteractionRequest(payload.interaction);
+    if (payload.type === "interaction_updated") updateChatInteraction(payload);
+    if (payload.type === "interaction_decision_rejected") rejectChatInteractionDecision(payload);
+    if (payload.type === "interaction_snapshot_complete") reconcileChatInteractionSnapshot(payload);
+    if (payload.type === "session_forked" && payload.session?.id) {
+      if (payload.sourceHidden === true) hideChatSessionFromLists(payload.sourceSessionId || "");
+      state.sessions = (state.sessions || []).filter((item) => item?.id !== payload.session.id).concat(payload.session);
+      mergeSessionIntoProjects(payload.session);
+      renderProjects();
+      renderSidebarProjects();
+      renderSidebarSessions();
+    }
     if (payload.type === "project_files_changed") {
       scheduleProjectFilesRefresh(payload);
     }
@@ -470,6 +538,20 @@ function connectWs() {
         return;
       }
       if (payload.sessionId && !isActiveChatSessionEvent(payload)) return;
+      const queuedAttempt = Object.values(state.chatQueuedPrompts || {}).find((entry) =>
+        entry.sessionId === payload.sessionId && entry.status === "sending"
+      );
+      if (queuedAttempt) {
+        queuedAttempt.status = "failed";
+        queuedAttempt.error = payload.details || payload.message || "Queue request failed";
+        const promptInput = qs("#chat-prompt");
+        if (promptInput && !promptInput.value.trim()) setChatPromptValue(queuedAttempt.draft || queuedAttempt.prompt || "");
+        state.chatQueueSubmitting = false;
+        updateChatComposerState();
+        renderChatQueueStatus();
+        showToast(queuedAttempt.error, "danger");
+        return;
+      }
       if (payload.historyMessage) {
         const rejected = payload.historyMessage.metadata?.phase === "rejected";
         const attempt = state.chatSetupAttempt;
@@ -490,6 +572,18 @@ function connectWs() {
     window.clearTimeout(state.wsConnectTimer);
     state.wsConnectTimer = null;
     state.ws = null;
+    Object.values(state.chatInteractionsById || {}).forEach((entry) => {
+      if (!["pending", "answering"].includes(entry.status)) return;
+      entry.status = "uncertain";
+      entry.message = "Connection lost. Reconnect to verify whether this request is still live.";
+    });
+    for (const entry of Object.values(state.chatQueuedPrompts || {})) {
+      if (entry.status === "sending") entry.status = "uncertain";
+    }
+    state.chatQueueSubmitting = false;
+    renderChatQueueStatus();
+    renderChatInteractions();
+    updateChatComposerState();
     if (state.shellAttachment) scheduleShellSnapshot(state.shellAttachment, 1000);
     if (!state.auth?.enabled || state.token) {
       const delay = Math.min(WS_RETRY_MAX_MS, WS_RETRY_BASE_MS * (2 ** state.wsRetryAttempt));
@@ -509,9 +603,15 @@ function connectWs() {
 
 function sendWorkspaceSubscription() {
   if (state.ws?.readyState !== WebSocket.OPEN) return false;
+  renderChatInteractions();
+  const interactionSessionIds = Object.values(state.chatInteractionsById || {})
+    .filter((entry) => entry && ["pending", "answering", "uncertain"].includes(entry.status))
+    .map((entry) => entry.sessionId)
+    .filter(Boolean);
   state.ws.send(JSON.stringify({
     type: "subscribe",
     topics: ["sessions", "processes", "projects"],
+    chatSessionIds: [...new Set([state.chatSessionId || state.pendingChatSessionId, ...interactionSessionIds].filter(Boolean))].slice(0, 64),
     processIds: state.currentShellProcess ? [state.currentShellProcess] : [],
   }));
   return true;

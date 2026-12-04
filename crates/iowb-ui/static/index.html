@@ -97,6 +97,7 @@
         <nav class="main-tab-switcher" aria-label="Workspace views">
           <button data-view="shell" data-symbol="nav-shell" aria-label="Shell" title="Shell">Shell</button>
           <button data-view="files" data-symbol="nav-files" aria-label="Files" title="Files">Files</button>
+          <button data-view="chat" data-symbol="nav-chat" aria-label="Chat" title="Chat">Chat</button>
           <button data-view="git" data-symbol="nav-git" aria-label="Git" title="Git">Git</button>
         </nav>
       </header>
@@ -231,6 +232,7 @@
               </div>
             </div>
             <button id="chat-jump-latest" class="chat-jump-latest icon-button" type="button" aria-label="Go to latest message" title="Go to latest message" data-symbol="arrow-down"></button>
+            <section id="chat-interactions" class="chat-interactions" aria-label="Pending agent requests" aria-live="polite"></section>
           </div>
           <form id="chat-form" class="chat-composer">
             <div id="chat-provider-readiness" class="chat-setup-card hidden" role="status"></div>
@@ -315,8 +317,13 @@
               <textarea id="chat-prompt" class="chat-input-placeholder" rows="1" placeholder="Ask the agent, or / for commands" title="Focus chat prompt (Alt+I)" aria-keyshortcuts="Alt+i" aria-controls="chat-slash-commands" aria-expanded="false"></textarea>
               <button id="prompt-config-toggle" class="icon-button" type="button" aria-label="Prompt config" title="Prompt config" data-symbol="flask-conical" aria-expanded="false" aria-controls="prompt-config-panel"></button>
               <button id="chat-stop" class="icon-button hidden" type="button" aria-label="Stop response" title="Stop response" data-symbol="stop"></button>
-              <button id="chat-submit" type="submit" class="primary-action icon-button" aria-label="Send" title="Send" data-symbol="send"></button>
+              <button id="chat-submit" type="submit" class="primary-action icon-button" aria-label="Send" title="Send" data-symbol="send" aria-haspopup="false" aria-expanded="false"></button>
+              <div id="chat-send-options" class="chat-send-options" role="menu" aria-label="Follow-up send options" hidden>
+                <button type="button" role="menuitem" data-chat-send-option="queue">Send after finish</button>
+                <button type="button" role="menuitem" data-chat-send-option="steer">Send now</button>
+              </div>
             </div>
+            <div id="chat-queue-status" class="chat-queue-status" role="status" aria-live="polite" hidden></div>
             <div class="composer-tools">
               <label class="file-input-field">
                 <span>Images</span>

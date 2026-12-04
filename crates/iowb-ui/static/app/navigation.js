@@ -7,7 +7,7 @@ function bindNavigation() {
 }
 
 // Keep keyboard workspace navigation deliberately focused on the three views
-// that make up the everyday project loop. Shell, settings, and database stay
+// that make up the everyday project loop. Shell and settings stay
 // directly available through their own navigation controls instead of making
 // this shortcut unpredictable.
 const WORKSPACE_SHORTCUT_VIEWS = Object.freeze(["files", "chat", "git"]);
@@ -178,9 +178,9 @@ function activeView() {
 }
 
 function syncNavigationState(view = activeView()) {
-  const primaryMobileViews = new Set(["chat", "files", "shell", "git", "database"]);
+  const primaryMobileViews = new Set(["chat", "files", "shell", "git"]);
   qs("#bottom-more")?.classList.toggle("active", !primaryMobileViews.has(view));
-  qs(".more-nav")?.classList.toggle("active", !["chat", "files", "shell", "git", "database"].includes(view));
+  qs(".more-nav")?.classList.toggle("active", !["chat", "files", "shell", "git"].includes(view));
 }
 
 async function switchView(view) {
@@ -228,7 +228,6 @@ async function loadView(view) {
   if (view === "files") await loadFiles();
   if (view === "git") await loadGitStatus();
   if (view === "shell") await loadProcesses();
-  if (view === "database") await loadDbConnections();
   if (view === "settings") {
     await loadSettings();
     await Promise.all([
@@ -250,7 +249,6 @@ async function refreshCurrentView() {
   const view = activeView();
   if (view === "files") await loadFiles();
   else if (view === "git") await loadGitStatus();
-  else if (view === "database") await loadDbConnections();
   else if (view === "settings") {
     await loadSettings();
     await loadMetrics();

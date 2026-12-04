@@ -33,6 +33,73 @@
   overflow: hidden;
 }
 
+.chat-interactions[hidden] { display: none; }
+.chat-interactions {
+  position: absolute;
+  z-index: 4;
+  left: clamp(8px, 2vw, 24px);
+  right: clamp(8px, 2vw, 24px);
+  bottom: 8px;
+  display: grid;
+  gap: 8px;
+  max-height: min(58%, 34rem);
+  overflow: auto;
+  padding: 2px;
+  pointer-events: none;
+}
+.chat-interactions .interaction-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--attention, #d5a448);
+  border-radius: 10px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--panel) 96%, #d5a448 4%);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 28%);
+  pointer-events: auto;
+}
+.interaction-card > header,
+.interaction-card .interaction-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.interaction-card > header { justify-content: space-between; }
+.interaction-card > header span,
+.interaction-card small { color: var(--muted); font-size: .78rem; }
+.interaction-card p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.interaction-card pre {
+  max-height: 11rem;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--panel-soft, rgb(0 0 0 / 18%));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.interaction-card code { overflow-wrap: anywhere; user-select: text; }
+.interaction-card details summary { cursor: pointer; min-height: 32px; }
+.interaction-fields { display: grid; gap: 8px; }
+.interaction-field { display: grid; gap: 4px; min-width: 0; }
+.interaction-field > span:first-child { font-size: .82rem; font-weight: 600; }
+.interaction-question-group { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.interaction-question-group > legend { padding: 0; font-size: .82rem; font-weight: 600; }
+.interaction-field input:not([type="checkbox"]),
+.interaction-field select,
+.interaction-field textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--panel);
+  font: inherit;
+}
+.interaction-choice-list { display: grid; gap: 5px; }
+.interaction-choice-list label { min-height: 32px; display: flex; align-items: center; gap: 8px; }
+.interaction-card .interaction-actions button { min-height: 38px; }
+.interaction-card .interaction-actions button[data-interaction-action="deny"],
+.interaction-card .interaction-actions button[data-interaction-action="cancel"] { border-color: var(--line); }
+.chat-transcript.has-pending-interactions { padding-bottom: 180px; }
+
 .chat-transcript {
   min-height: 0;
   max-height: none;
@@ -63,6 +130,17 @@
   padding: 7px 7px calc(7px + env(safe-area-inset-bottom));
   background: transparent;
 }
+
+.chat-queue-status:not([hidden]) {
+  display: grid;
+  gap: 4px;
+  padding: 6px 10px 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+.chat-queue-status > div { display: flex; gap: 8px; min-width: 0; }
+.chat-queue-status strong { flex: 0 0 auto; color: var(--text); }
+.chat-queue-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .composer-input-row { position: relative; }
 #chat-slash-commands {
@@ -384,6 +462,43 @@
 
 .composer-input-row.is-running {
   grid-template-columns: minmax(0, 1fr) repeat(3, 38px);
+}
+
+.chat-send-options {
+  position: absolute;
+  right: 7px;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  display: grid;
+  min-width: 190px;
+  gap: 3px;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 8px 26px rgb(0 0 0 / 24%);
+}
+
+.chat-send-options[hidden] { display: none; }
+
+.chat-send-options button {
+  min-height: 40px;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.chat-send-options button[hidden] { display: none; }
+
+.chat-send-options button:hover,
+.chat-send-options button:focus-visible {
+  background: var(--panel-soft);
+  outline: none;
 }
 
 .composer-input-row:focus-within {

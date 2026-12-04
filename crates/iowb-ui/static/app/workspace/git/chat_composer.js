@@ -166,6 +166,8 @@ function updateChatComposerState() {
   const clear = qs("#clear-chat");
   const submit = qs("#chat-submit");
   const stop = qs("#chat-stop");
+  const sendOptions = qs("#chat-send-options");
+  const steerOption = qs('[data-chat-send-option="steer"]');
   const manualCompact = qs("#compact-chat-session");
   const hasPrompt = Boolean(input?.value.trim());
   const hasProject = Boolean(activeProjectPath());
@@ -173,15 +175,23 @@ function updateChatComposerState() {
   const stopping = selectedChatIsStopping();
   const runningSession = selectedRunningChatSession();
   const busy = Boolean(runningSession || state.chatProcessing || stopping);
+  const canSteer = Boolean(["codex", "claude"].includes(runningSession?.provider) && runningSession.sessionId === state.chatSessionId);
+  const waitingForRun = busy && !runningSession;
+  const loadingEdit = state.chatEditFromHere.loading;
   const replacing = state.chatEditFromHere.submitting;
   const recovery = state.chatRecoveryBySession[state.chatSessionId || ""];
   const recoveryBlocksSend = chatRecoveryBlocksNormalSend(recovery);
   const recoveringContext = chatRecoveryIsStarting(recovery);
+  const queueUnconfirmed = Object.values(state.chatQueuedPrompts || {}).some((entry) =>
+    entry.sessionId === (state.chatSessionId || "") && ["sending", "uncertain"].includes(entry.status)
+  );
 
   if (input) {
-    input.disabled = !hasProject || replacing || recoveringContext;
+    input.disabled = !hasProject || loadingEdit || replacing || recoveringContext;
     input.placeholder = recoveringContext
       ? "Compacting this chat's context"
+      : loadingEdit
+      ? "Loading prompt to edit"
       : replacing
       ? "Creating replacement chat"
       : (hasProject ? "Ask the agent" : "Add a project to start chatting");
@@ -207,23 +217,62 @@ function updateChatComposerState() {
   updateChatFastControl();
   updateChatDisplaySettingControls();
   if (submit) {
-    submit.disabled = recoveryBlocksSend || replacing || busy || (!hasProject || !canSubmit);
-    submit.dataset.symbol = "send";
+    submit.disabled = loadingEdit || recoveryBlocksSend || replacing || stopping || waitingForRun || queueUnconfirmed || (!hasProject || !canSubmit) || Boolean(state.chatQueueSubmitting);
+    submit.dataset.symbol = busy ? "send" : "send";
     const submitLabel = recoveringContext
       ? "Compacting context"
+      : loadingEdit
+      ? "Loading prompt to edit"
       : recoveryBlocksSend
       ? "Compact & retry required"
-      : (stopping ? "Stopping" : "Send");
+      : queueUnconfirmed
+      ? "Waiting for queue confirmation"
+      : (stopping ? "Stopping" : (busy ? (runningSession ? "Choose follow-up send option" : "Wait for response to start") : "Send"));
     submit.setAttribute("aria-label", submitLabel);
     submit.title = submitLabel;
+    submit.setAttribute("aria-haspopup", runningSession ? "menu" : "false");
+    submit.setAttribute("aria-expanded", String(Boolean(sendOptions && !sendOptions.hidden)));
     submit.classList.remove("is-stop");
   }
   qs(".composer-input-row")?.classList.toggle("is-running", busy);
   if (stop) {
     stop.classList.toggle("hidden", !busy);
-    stop.disabled = stopping || !runningSession;
-    const stopLabel = stopping ? "Stopping" : "Stop response";
-    stop.setAttribute("aria-label", stopLabel);
-    stop.title = stopLabel;
+    stop.disabled = stopping || !selectedRunningChatSession();
+    stop.setAttribute("aria-label", stopping ? "Stopping" : "Stop response");
+    stop.title = stopping ? "Stopping" : "Stop response";
+  }
+  if (steerOption) {
+    steerOption.hidden = !canSteer;
+  }
+  if (!runningSession && sendOptions && !sendOptions.hidden) {
+    closeChatSendOptionsMenu();
+  }
+}
+
+function renderChatQueueStatus() {
+  const target = qs("#chat-queue-status");
+  if (!target) return;
+  const sessionId = state.chatSessionId || "";
+  const entries = Object.values(state.chatQueuedPrompts || {})
+    .filter((entry) => entry.sessionId === sessionId && !["delivered", "steered"].includes(entry.status))
+    .slice(-4);
+  target.replaceChildren();
+  target.hidden = entries.length === 0;
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    const label = document.createElement("strong");
+    const prompt = document.createElement("span");
+    label.textContent = ({
+      sending: "Adding to queue…",
+      queued: "Queued for next turn",
+      steering: "Steering current response…",
+      failed: "Could not deliver",
+      uncertain: "Delivery not confirmed — don’t resend yet",
+    })[entry.status] || "Delivery status unknown";
+    if (entry.action === "steer" && entry.status === "failed") label.textContent = "Could not steer";
+    if (entry.action === "steer" && entry.status === "uncertain") label.textContent = "Steer delivery not confirmed — don’t resend yet";
+    prompt.textContent = entry.prompt;
+    row.append(label, prompt);
+    target.appendChild(row);
   }
 }

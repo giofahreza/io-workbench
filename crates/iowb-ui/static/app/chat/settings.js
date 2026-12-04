@@ -712,6 +712,12 @@ function applyPreferences() {
   }
 }
 
+function numericInputValue(selector, fallback, min, max) {
+  const value = Number(qs(selector).value);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
 function filteredItems(items, query, fields) {
   const needle = query.trim().toLowerCase();
   if (!needle) return items;

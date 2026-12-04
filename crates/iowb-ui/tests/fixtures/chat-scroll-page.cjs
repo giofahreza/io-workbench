@@ -22,7 +22,7 @@ function syntheticMessage(index, sessionId = 'scroll-regression') {
 // Real application startup, DOM, CSS, API client, websocket handlers and timers.
 // Only external I/O is synthetic. Nothing is read from a running workbench or a
 // developer's config, and unexpected external resources are blocked.
-async function openChatScrollPage(browser, { width = 1280, autoScroll = false } = {}) {
+async function openChatScrollPage(browser, { width = 1280, autoScroll = false, provider = 'claude' } = {}) {
   const context = await browser.newContext({
     viewport: { width, height: 900 }, serviceWorkers: 'block',
   });
@@ -34,7 +34,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false } 
   const clientMessages = [];
   const gates = new Map();
   const session = {
-    id: 'scroll-regression', provider: 'claude', title: 'Synthetic scroll regression',
+    id: 'scroll-regression', provider, title: 'Synthetic scroll regression',
     projectPath: '/synthetic/project', messageCount: 60, active: false,
     updatedAt: '2026-09-30T01:00:00Z',
   };
@@ -137,7 +137,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false } 
     send(payload) {
       assert.ok(sockets.length > 0, 'application websocket is connected');
       for (const socket of sockets) socket.send(JSON.stringify({
-        provider: 'claude', sessionId: session.id,
+        provider: session.provider, sessionId: session.id,
         responseId: 'test-response', sequence: ++sequence, ...payload,
       }));
     },

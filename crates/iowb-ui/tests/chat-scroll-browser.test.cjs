@@ -224,6 +224,7 @@ test('full web chat keeps its transcript and reading position stable', {
         return output.scrollHeight - output.clientHeight - output.scrollTop;
       });
       assert.ok(await gap() <= 1, 'initial auto-follow reaches bottom');
+      assert.equal(await f.page.locator('#chat-jump-latest').isVisible(), false, 'jump button is hidden at the latest message');
       const bounds = await f.page.locator('#chat-output').boundingBox();
       await f.page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
       await f.page.mouse.wheel(0, -800);
@@ -231,6 +232,7 @@ test('full web chat keeps its transcript and reading position stable', {
         const output = document.querySelector('#chat-output');
         return output.scrollHeight - output.clientHeight - output.scrollTop > 400;
       });
+      assert.equal(await f.page.locator('#chat-jump-latest').isVisible(), true, 'jump button appears while reading older messages');
       await rememberReadingPosition(f.page);
       f.send({ type: 'output', content: '\n\nWhile reading older messages.\n\n'.repeat(8), done: false });
       await f.page.waitForFunction(() => state.chatBuffer.includes('While reading older messages.'));
@@ -239,6 +241,7 @@ test('full web chat keeps its transcript and reading position stable', {
       await f.page.locator('#chat-jump-latest').click();
       await settle(f.page);
       assert.ok(await gap() <= 1, 'explicit latest resumes following');
+      assert.equal(await f.page.locator('#chat-jump-latest').isVisible(), false, 'jump button hides after returning to latest');
       f.send({ type: 'output', content: '\n\nAfter explicitly following.\n\n'.repeat(6), done: false });
       await f.page.waitForFunction(() => state.chatBuffer.includes('After explicitly following.'));
       await settle(f.page);
@@ -254,6 +257,8 @@ test('full web chat keeps its transcript and reading position stable', {
         const output = document.querySelector('#chat-output');
         return output.scrollHeight - output.clientHeight - output.scrollTop <= 1;
       });
+      await settle(f.page);
+      assert.equal(await f.page.locator('#chat-jump-latest').isVisible(), false, 'jump button hides when scrolling back to bottom');
       f.send({ type: 'output', content: '\n\nAfter scrolling back to bottom.\n\n'.repeat(6), done: false });
       await f.page.waitForFunction(() => state.chatBuffer.includes('After scrolling back to bottom.'));
       await settle(f.page);

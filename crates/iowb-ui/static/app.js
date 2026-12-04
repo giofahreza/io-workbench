@@ -9,6 +9,7 @@ const APP_MODULES = Object.freeze([
   "/app/chat/drafts.js",
   "/app/chat/history.js",
   "/app/chat/render.js",
+  "/app/chat/interactions.js",
   "/app/chat/recovery.js",
   "/app/chat/slash-commands.js",
   "/app/chat/stream.js",

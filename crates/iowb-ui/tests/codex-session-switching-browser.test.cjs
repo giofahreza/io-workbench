@@ -27,8 +27,11 @@ test('native Codex continuation preserves settings, session identity and rejecte
           state.preferences.chatCli = 'codex';
           state.preferences.chatProvider = 'codex';
           state.preferences.chatModel = 'another-model';
+          state.preferences.chatThinking = true;
+          applyPreferences();
           return loadChatModelsIntoSelect('codex', true);
         });
+        assert.equal(await page.evaluate(() => chatThinkingValue()), false);
         assert.equal(await page.locator('#chat-model').inputValue(), '');
         assert.equal(await page.locator('#chat-route').inputValue(), 'native_cli');
         assert.equal(await page.locator('#chat-route').isDisabled(), true);
@@ -43,6 +46,7 @@ test('native Codex continuation preserves settings, session identity and rejecte
         assert.equal(command.sessionId, fixture.session.id);
         assert.equal(command.provider, 'codex');
         assert.equal(command.model, '');
+        assert.equal(command.thinking, false);
         fixture.send({
           type: 'chat_setup_required', provider: 'codex', requestId: attempt.requestId,
           code: 'codex_thread_owned', action: 'retry', message: 'Exit the private CLI or reconnect it to the native daemon.',

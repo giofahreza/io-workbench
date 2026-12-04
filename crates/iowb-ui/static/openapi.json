@@ -737,7 +737,7 @@
           "thinking": { "type": ["boolean", "null"] },
           "fast": {
             "type": ["boolean", "null"],
-            "description": "Whether Codex Fast priority processing was requested for the session."
+            "description": "Whether Fast processing was requested for the session."
           },
           "lastMessageAt": { "type": ["string", "null"], "format": "date-time" },
           "firstUserAt": { "type": ["string", "null"], "format": "date-time" },

@@ -342,6 +342,10 @@ pub fn get_asset(path: &str) -> Option<UiAsset> {
             content_type: "application/javascript; charset=utf-8",
             bytes: include_bytes!("../static/app/chat/render.js"),
         }),
+        "app/chat/interactions.js" => Some(UiAsset {
+            content_type: "application/javascript; charset=utf-8",
+            bytes: include_bytes!("../static/app/chat/interactions.js"),
+        }),
         "app/chat/recovery.js" => Some(UiAsset {
             content_type: "application/javascript; charset=utf-8",
             bytes: include_bytes!("../static/app/chat/recovery.js"),
@@ -629,6 +633,7 @@ mod tests {
             "app/chat/drafts.js",
             "app/chat/history.js",
             "app/chat/render.js",
+            "app/chat/interactions.js",
             "app/chat/recovery.js",
             "app/chat/stream.js",
             "app/chat/settings.js",

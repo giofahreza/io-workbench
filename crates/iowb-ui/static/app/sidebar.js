@@ -998,6 +998,7 @@ function clearSelectedChatSession(sessionId) {
   closeChatEditFromHerePicker();
   state.chatSessionId = "";
   state.pendingChatSessionId = "";
+  renderChatQueueStatus();
   state.chatPromptDraftSessionId = "";
   state.chatEditFromHere.staged = null;
   state.currentSession = null;

@@ -63,7 +63,10 @@ test('PR-001..007/025/026/028/029 MC-002..008 ER-006/014/015: setup/recheck/link
         await card.getByRole('button',{name:'Recheck',exact:true}).click();
         await page.waitForFunction(()=>!document.querySelector('#chat-model').disabled);
         assert.equal(await card.isVisible(),false);
-        if(p==='gemini')assert.match(await page.locator('#chat-route-status').innerText(),/authentication unverified/);
+        if(p==='gemini') {
+          assert.equal(await page.locator('#chat-route-status').count(),0);
+          assert.equal(await page.locator('#chat-route').getAttribute('aria-label'),'Chat route');
+        }
         mode='missing';installed=false;
       }
       for(readyProvider of ['codex','claude'])for(const p of Object.keys(docs)) {

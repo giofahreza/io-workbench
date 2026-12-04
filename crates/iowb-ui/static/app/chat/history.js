@@ -8,6 +8,7 @@ function resetChatOutputDom() {
   state.chatBuffer = "";
   renderChatFooter(null);
   updateChatEmptyState();
+  if (typeof renderChatInteractions === "function") renderChatInteractions();
 }
 
 // The current assistant message that's being streamed into.  We keep
@@ -477,6 +478,7 @@ function renderCachedChatSession(sessionId) {
   const streamingBuffer = String(cached.streamingBuffer || split.streamingBuffer || state.chatOutputBuffersBySession[sessionId] || "");
   state.chatSessionId = sessionId;
   state.pendingChatSessionId = "";
+  renderChatQueueStatus();
   chatHistoryWindow = {
     sessionId,
     offset: Math.max(0, Number(cached.offset) || 0),
@@ -557,12 +559,6 @@ function chatDisplaySettingsScope(sessionId = state.chatSessionId) {
 
 function chatDisplaySettingsKey(scope = chatDisplaySettingsScope()) {
   return `iowb.chatDisplaySettings:${scope}`;
-}
-
-function chatDisplaySettingsScopeLabel() {
-  const session = state.chatSessionId?.trim();
-  const title = session ? findChatSession(session)?.title : "";
-  return title || (session ? `Session ${session}` : "New chat");
 }
 
 function chatDisplaySettings() {
@@ -784,8 +780,9 @@ function updateChatJumpToLatestButton() {
   if (!button) return;
   const output = chatOutputRoot();
   const hasRows = Boolean(output && output.children.length > 0 && output.textContent.trim());
-  button.classList.toggle("hidden", activeView() !== "chat" || !hasRows);
-  button.disabled = !hasRows || state.chatJumpToLatestPending || isChatNearBottom();
+  const nearBottom = isChatNearBottom();
+  button.classList.toggle("hidden", activeView() !== "chat" || !hasRows || nearBottom);
+  button.disabled = !hasRows || state.chatJumpToLatestPending || nearBottom;
 }
 
 function jumpToLatestChatMessage() {

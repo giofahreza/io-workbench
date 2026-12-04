@@ -22,6 +22,7 @@ const CORE_ASSETS = [
   `/app/chat/drafts.js?v=${APP_VERSION}`,
   `/app/chat/history.js?v=${APP_VERSION}`,
   `/app/chat/render.js?v=${APP_VERSION}`,
+  `/app/chat/interactions.js?v=${APP_VERSION}`,
   `/app/chat/recovery.js?v=${APP_VERSION}`,
   `/app/chat/slash-commands.js?v=${APP_VERSION}`,
   `/app/chat/stream.js?v=${APP_VERSION}`,

@@ -257,6 +257,8 @@ const state = {
   wsGeneration: 0,
   wsLastDetail: "",
   currentSession: null,
+  chatInteractionsById: {},
+  chatInteractionDraftsById: {},
   pendingChatSessionId: "",
   currentShellProcess: null,
   gitActiveView: "changes",
