@@ -1,15 +1,40 @@
+let gitStatusRequestId = 0;
+let gitOutputRequestId = 0;
+let gitStatusController = null;
+let gitOutputController = null;
+
+async function gitReadApi(path, signal) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    return await api(path, { signal: controller.signal });
+  } catch (error) {
+    if (error.name === "AbortError") throw new Error("Git request timed out. Please try again.");
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
 async function loadGitWorkspace(options = {}) {
   const project = activeProjectKey();
+  const isCurrent = options.isCurrent || (() => activeProjectKey() === project);
   if (!project) return null;
   if (!options.force && state.gitWorkspace && state.gitWorkspaceProject === project) {
     renderGitRepositorySelector(state.gitWorkspace);
     return state.gitWorkspace;
   }
   try {
-    const body = await api(`/api/git/workspace?project=${encodeURIComponent(project)}`);
+    const body = await gitReadApi(`/api/git/workspace?project=${encodeURIComponent(project)}`, options.signal);
+    if (!isCurrent()) return null;
     state.gitWorkspace = body;
     state.gitWorkspaceProject = project;
   } catch (error) {
+    if (!isCurrent()) return null;
     // Older servers predate the workspace catalog. Keep their single-root
     // behavior working while still using repository IDs with new servers.
     if (error.status !== 404) throw error;
@@ -78,9 +103,32 @@ function renderGitRepositorySelector(workspace = state.gitWorkspace) {
 async function loadGitStatus(options = {}) {
   const project = activeProjectKey();
   if (!project) return;
+  gitStatusController?.abort();
+  gitStatusController = new AbortController();
+  const signal = gitStatusController.signal;
+  gitOutputController?.abort();
+  const requestId = ++gitStatusRequestId;
+  gitOutputRequestId += 1;
+  const isCurrent = () => requestId === gitStatusRequestId && activeProjectKey() === project;
+  qs("#git-view").dataset.gitEmpty = "false";
+  if (state.gitWorkspaceProject !== project) {
+    state.gitStatus = null;
+    state.gitBranches = null;
+    state.gitRemoteStatus = null;
+    state.gitSelectedFiles = new Set();
+    state.currentGitDiffFile = null;
+    state.currentGitDiffStaged = null;
+    renderGitBranchSelector(null, null);
+    renderGitSummary(null);
+  }
+  qs("#git-files").innerHTML = '<p class="empty">Loading source control.</p>';
+  const output = qs("#git-output");
+  output.className = "output-panel result-list";
+  output.innerHTML = '<p class="empty">Loading source control.</p>';
   try {
-    await loadGitWorkspace(options);
+    await loadGitWorkspace({ ...options, isCurrent, signal });
   } catch (error) {
+    if (!isCurrent()) return;
     state.gitStatus = null;
     state.gitRemoteStatus = null;
     state.gitBranches = null;
@@ -90,6 +138,16 @@ async function loadGitStatus(options = {}) {
     renderGitSummary(null);
     qs("#git-files").innerHTML = "";
     setOutput("#git-output", error.message || String(error), "error-output");
+    return;
+  }
+  if (!isCurrent()) return;
+  const repositories = state.gitWorkspace?.repositories || [];
+  if (!repositories.length) {
+    state.gitStatus = null;
+    state.gitRemoteStatus = null;
+    state.gitBranches = null;
+    state.gitSelectedFiles = new Set();
+    qs("#git-view").dataset.gitEmpty = "true";
     return;
   }
   if (!selectedGitRepositoryId() || selectedGitRepository()?.initialized === false) {
@@ -108,17 +166,27 @@ async function loadGitStatus(options = {}) {
   qs("#git-files").innerHTML = '<p class="empty">Loading source control.</p>';
   qs("#git-output").innerHTML = "";
   state.gitBranches = null;
+  state.gitRemoteStatus = null;
+  const repository = selectedGitRepositoryId();
+  const isCurrentRepository = () => isCurrent() && selectedGitRepositoryId() === repository;
   let body;
   try {
-    const [statusBody, remoteStatus, branches] = await Promise.all([
-      api(gitQuery("/api/git/status")),
-      api(gitQuery("/api/git/remote-status")).catch(() => null),
-      api(gitQuery("/api/git/branches")).catch(() => null),
-    ]);
-    body = statusBody;
-    state.gitRemoteStatus = remoteStatus;
-    state.gitBranches = branches;
+    const remote = gitReadApi(gitQuery("/api/git/remote-status"), signal).catch(() => null);
+    const branches = gitReadApi(gitQuery("/api/git/branches"), signal).catch(() => null);
+    remote.then((result) => {
+      if (!isCurrentRepository()) return;
+      state.gitRemoteStatus = result;
+      renderGitSummary(state.gitStatus);
+    });
+    branches.then((result) => {
+      if (!isCurrentRepository()) return;
+      state.gitBranches = result;
+      renderGitBranchSelector(state.gitStatus, result);
+    });
+    body = await gitReadApi(gitQuery("/api/git/status"), signal);
+    if (!isCurrentRepository()) return;
   } catch (error) {
+    if (!isCurrentRepository()) return;
     state.gitStatus = null;
     state.gitRemoteStatus = null;
     state.gitBranches = null;
@@ -263,6 +331,8 @@ function renderGitSummary(status = state.gitStatus) {
 }
 
 function setGitActiveView(view, options = {}) {
+  gitOutputController?.abort();
+  gitOutputRequestId += 1;
   const nextView = ["changes", "history", "branches", "stash", "tags"].includes(view) ? view : "changes";
   state.gitActiveView = nextView;
   const panel = qs("#git-view");
@@ -278,6 +348,9 @@ function setGitActiveView(view, options = {}) {
     return;
   }
   if (options.load === false) return;
+  const output = qs("#git-output");
+  output.className = "output-panel result-list";
+  output.innerHTML = '<p class="empty">Loading Git data…</p>';
   if (nextView === "history") {
     gitRead("/api/git/commits?limit=25", renderGitCommits).catch(showError);
   } else if (nextView === "branches") {

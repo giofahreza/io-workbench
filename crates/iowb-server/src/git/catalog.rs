@@ -160,14 +160,19 @@ async fn discover_git_workspace(
         repository_paths.push(root.clone());
     }
 
-    let candidates = walkdir::WalkDir::new(&workspace_path)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !is_discovery_excluded(entry.path()))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_dir() && has_git_marker(entry.path()))
-        .map(|entry| entry.path().to_path_buf())
-        .collect::<Vec<_>>();
+    let discovery_path = workspace_path.clone();
+    let candidates = tokio::task::spawn_blocking(move || {
+        walkdir::WalkDir::new(&discovery_path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| !is_discovery_excluded(entry.path()))
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_dir() && has_git_marker(entry.path()))
+            .map(|entry| entry.path().to_path_buf())
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| crate::ServerError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     for candidate_path in candidates {
         let candidate = match tokio::fs::canonicalize(candidate_path).await {
             Ok(path) => normalize_path(path.as_path()),

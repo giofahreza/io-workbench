@@ -165,17 +165,30 @@ fn parse_numstat_count(value: &[u8]) -> usize {
 }
 
 async fn untracked_line_count(repository_path: &Path, relative_path: &str) -> Result<usize> {
+    use tokio::io::AsyncReadExt;
+
     let path = safe_repo_child(repository_path, relative_path)?;
     let metadata = fs::metadata(&path).await.map_err(io_server_error)?;
     if metadata.is_dir() {
         return Ok(0);
     }
-    let content = fs::read(path).await.map_err(io_server_error)?;
-    if content.is_empty() {
-        return Ok(0);
+    let mut file = fs::File::open(path).await.map_err(io_server_error)?;
+    let mut buffer = [0_u8; 8192];
+    let mut lines = 0;
+    let mut last_byte = None;
+    loop {
+        let length = file.read(&mut buffer).await.map_err(io_server_error)?;
+        if length == 0 {
+            break;
+        }
+        let bytes = &buffer[..length];
+        if bytes.contains(&0) {
+            return Ok(0);
+        }
+        lines += bytes.iter().filter(|byte| **byte == b'\n').count();
+        last_byte = bytes.last().copied();
     }
-    Ok(content.iter().filter(|byte| **byte == b'\n').count()
-        + usize::from(!content.ends_with(b"\n")))
+    Ok(lines + usize::from(last_byte.is_some_and(|byte| byte != b'\n')))
 }
 
 async fn conflicts(

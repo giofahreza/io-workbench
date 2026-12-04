@@ -198,7 +198,25 @@ async function gitOperation(path) {
 async function gitRead(path, renderer = renderJson) {
   const project = activeProjectKey();
   if (!project) return;
-  const body = await api(gitQuery(path));
+  const repository = selectedGitRepositoryId();
+  const view = state.gitActiveView;
+  gitOutputController?.abort();
+  gitOutputController = new AbortController();
+  const signal = gitOutputController.signal;
+  const requestId = ++gitOutputRequestId;
+  const isCurrent = () => requestId === gitOutputRequestId && project === activeProjectKey() && repository === selectedGitRepositoryId() && view === state.gitActiveView;
+  let body;
+  try {
+    body = await gitReadApi(gitQuery(path), signal);
+  } catch (error) {
+    if (!isCurrent()) return;
+    const target = qs("#git-output");
+    target.className = "output-panel result-list";
+    const message = `${error.message || String(error)} Select this tab to retry.`;
+    target.innerHTML = `<p class="empty">${escapeHtml(message)}</p>`;
+    throw new Error(message);
+  }
+  if (!isCurrent()) return;
   renderer("#git-output", body);
 }
 
@@ -212,10 +230,29 @@ async function gitDiffSelected() {
 async function gitDiffForFile(file, staged) {
   const project = activeProjectKey();
   if (!project || !file) return;
+  const repository = selectedGitRepositoryId();
+  const view = state.gitActiveView;
+  gitOutputController?.abort();
+  gitOutputController = new AbortController();
+  const signal = gitOutputController.signal;
+  const requestId = ++gitOutputRequestId;
+  const isCurrent = () => requestId === gitOutputRequestId && project === activeProjectKey() && repository === selectedGitRepositoryId() && view === state.gitActiveView;
   state.currentGitDiffFile = file;
   state.currentGitDiffStaged = staged === undefined ? null : staged;
   renderGitFiles();
-  const body = await api(gitQuery("/api/git/diff", { file, staged }));
+  const target = qs("#git-output");
+  target.className = "output-panel result-list";
+  target.innerHTML = '<p class="empty">Loading diff…</p>';
+  let body;
+  try {
+    body = await gitReadApi(gitQuery("/api/git/diff", { file, staged }), signal);
+  } catch (error) {
+    if (!isCurrent()) return;
+    const message = `${error.message || String(error)} Select the file to retry.`;
+    target.innerHTML = `<p class="empty">${escapeHtml(message)}</p>`;
+    throw new Error(message);
+  }
+  if (!isCurrent()) return;
   renderGitDiff(file, body);
 }
 

@@ -351,6 +351,8 @@ function bindForms() {
   qs("#load-session-token-usage")?.addEventListener("click", () => loadSessionTokenUsage().catch(showError));
   qs("#rename-session-action")?.addEventListener("click", () => renameSelectedSession().catch(showError));
   qs("#git-init").addEventListener("click", () => initializeGitRepository().catch(showError));
+  qs("#git-empty-init").addEventListener("click", () => initializeGitRepository().catch(showError));
+  qs("#git-empty-refresh").addEventListener("click", () => loadGitStatus({ force: true }).catch(showError));
   qs("#git-initial-commit").addEventListener("click", () => createGitInitialCommit().catch(showError));
   qs("#git-generate-message").addEventListener("click", () => openGitCommitModal({ generateOnOpen: true }));
   qs("#git-commit").addEventListener("click", () => openGitCommitModal());

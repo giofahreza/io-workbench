@@ -373,6 +373,14 @@
       </section>
 
       <section id="git-view" class="panel view workbench-panel git-panel">
+        <div class="git-no-repository">
+          <h2>No Git repositories found</h2>
+          <p>This project does not contain a Git repository.</p>
+          <div class="git-no-repository-actions">
+            <button id="git-empty-init" type="button">Initialize repository</button>
+            <button id="git-empty-refresh" type="button">Check again</button>
+          </div>
+        </div>
         <div class="git-workspace-picker">
           <div id="git-workspace-message" class="meta git-workspace-message">
             <span class="git-workspace-message-text">Git operations are scoped to one selected worktree.</span>

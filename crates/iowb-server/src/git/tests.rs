@@ -1,5 +1,18 @@
     use super::*;
 
+    #[tokio::test]
+    async fn untracked_line_counts_stream_text_and_ignore_binary() {
+        let workspace = std::env::temp_dir().join(format!("iowb-git-lines-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("text"), format!("{}\nlast", "x".repeat(9000))).unwrap();
+        std::fs::write(workspace.join("binary"), b"one\n\0two\n").unwrap();
+        std::fs::write(workspace.join("empty"), b"").unwrap();
+        assert_eq!(untracked_line_count(&workspace, "text").await.unwrap(), 2);
+        assert_eq!(untracked_line_count(&workspace, "binary").await.unwrap(), 0);
+        assert_eq!(untracked_line_count(&workspace, "empty").await.unwrap(), 0);
+        std::fs::remove_dir_all(workspace).unwrap();
+    }
+
     #[test]
     fn cleans_commit_message_from_markdown() {
         let raw = "Here is a message:\n```text\nfix(auth): handle login\n\nKeep token checks strict.\n```";

@@ -237,6 +237,40 @@ body.xterm-active .shell-terminal {
   overflow: hidden;
 }
 
+.git-no-repository {
+  display: none;
+}
+
+.git-panel[data-git-empty="true"] > :not(.git-no-repository) {
+  display: none !important;
+}
+
+.git-panel[data-git-empty="true"] > .git-no-repository {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  flex: 1 1 auto;
+  padding: 24px;
+  text-align: center;
+}
+
+.git-no-repository h2,
+.git-no-repository p {
+  margin: 0;
+}
+
+.git-no-repository p {
+  color: var(--muted);
+}
+
+.git-no-repository-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
 /* Git has several view-specific control rows. Let them flow in document
    order instead of putting them after a three-row grid whose third track can
    collapse to zero when the hidden controls change. */
@@ -583,7 +617,13 @@ body.xterm-active .shell-terminal {
   overflow: hidden;
 }
 
+.git-panel #git-output.result-list {
+  align-content: start;
+}
+
 .git-file-list {
+  align-content: start;
+  gap: 0;
   min-height: 0;
   overflow: auto;
   border-right: 1px solid var(--line);
@@ -710,6 +750,7 @@ body.xterm-active .shell-terminal {
 }
 
 .git-file-main {
+  justify-content: flex-start;
   display: flex;
   min-width: 0;
   gap: 8px;
