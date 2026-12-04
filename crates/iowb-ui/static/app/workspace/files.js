@@ -491,13 +491,25 @@ function closeFolderBrowser() {
 async function addProjectPath(path) {
   const trimmed = String(path || "").trim();
   if (!trimmed) return null;
+  const existingProject = state.projects.find((project) => sameFilesystemPath(project.path, trimmed));
+  const wasHidden = Boolean(existingProject && sidebarProjectMeta(existingProject.path).hidden);
   const project = await api("/api/projects/create", {
     method: "POST",
     body: JSON.stringify({ path: trimmed }),
   });
+  if (wasHidden) {
+    const meta = { ...sidebarProjectMeta(existingProject.path) };
+    delete meta.hidden;
+    if (Object.keys(meta).length) {
+      state.projectMeta[existingProject.path] = meta;
+    } else {
+      delete state.projectMeta[existingProject.path];
+    }
+    saveProjectMeta();
+  }
   await loadProjects();
-  setActiveProject(project?.path || trimmed);
-  showToast("Project added", "ok");
+  setActiveProject(project?.path || existingProject?.path || trimmed);
+  showToast(wasHidden ? "Project restored to sidebar" : "Project added", "ok");
   return project;
 }
 
