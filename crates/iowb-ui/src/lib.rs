@@ -942,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn chat_fast_controls_share_the_session_aware_setter() {
+    fn chat_fast_toggle_uses_the_session_aware_setter() {
         let html = asset_text("index.html");
         let source = app_source();
 
@@ -950,12 +950,10 @@ mod tests {
         assert!(source.contains(r#"data-chat-fast-setting"#));
         assert!(source.contains("function setChatFastRequested(requested)"));
         assert!(source.contains("saveSessionOverrides(sid, { fast: next });"));
-        assert_eq!(
-            source
-                .matches("setChatFastRequested(event.currentTarget.checked);")
-                .count(),
-            2
-        );
+        assert!(source.contains(
+            r##"qs("#chat-fast-toggle")?.addEventListener("change", (event) => {"##
+        ));
+        assert!(source.contains("setChatFastRequested(event.currentTarget.checked);"));
         assert!(source.contains(r#"fast: chatFastValue(),"#));
     }
 

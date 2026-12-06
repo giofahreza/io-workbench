@@ -382,6 +382,8 @@ body:not(.files-editor-open) .file-editor-pane {
 }
 
 .file-tree-list {
+  align-content: start;
+  grid-auto-rows: max-content;
   min-height: 0;
   max-height: none;
   overflow: auto;

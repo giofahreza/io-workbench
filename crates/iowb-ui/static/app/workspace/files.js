@@ -788,7 +788,9 @@ function fileEntryHtml(entry, depth) {
   const checked = state.fileSelectedPaths.has(entry.path) ? " checked" : "";
   const iconKind = isDirectory ? (expanded ? "folder-open" : "folder") : fileIconKind(entry.name);
   const size = isDirectory ? "" : escapeHtml(formatBytes(entry.size || 0));
+  const sizeDescription = isDirectory ? "Size not applicable for folders" : `Size: ${size}`;
   const modified = escapeHtml(formatRelativeTime(entry.modified));
+  const modifiedDescription = `Modified: ${modified}`;
   const permissions = escapeHtml(filePermissions(entry));
   const rowMode = escapeHtml(state.fileViewMode);
   const disclosure = `<span class="file-disclosure${expanded ? " open" : ""}${loading ? " loading" : ""}${isDirectory ? "" : " file"}" aria-hidden="true"></span>`;
@@ -806,9 +808,9 @@ function fileEntryHtml(entry, depth) {
         <button type="button" class="icon-button" data-file-menu="${path}" aria-label="File actions" title="File actions" data-symbol="dots-vertical"></button>
       </span>
     </div>
-    <span class="file-tree-size">${size}</span>
-    <span class="file-tree-modified">${modified}</span>
-    <span class="file-tree-permissions">${permissions}</span>
+    <span class="file-tree-size" aria-label="${sizeDescription}" title="${sizeDescription}">${size}</span>
+    <span class="file-tree-modified" aria-label="${modifiedDescription}" title="${modifiedDescription}">${modified}</span>
+    <span class="file-tree-permissions" aria-label="Permissions: ${permissions}" title="Permissions: ${permissions}">${permissions}</span>
   </article>`;
 }
 

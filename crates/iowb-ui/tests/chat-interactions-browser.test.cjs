@@ -78,6 +78,9 @@ test('typed question drafts survive rejection and all pending cards remain visib
     await card.getByLabel('What should the fixture do?').fill('keep this answer');
     await card.getByRole('button', { name: 'Submit answer' }).click();
     await page.waitForFunction(() => state.chatInteractionsById['question-1']?.status === 'answering');
+    assert.equal(await page.locator('#chat-interactions .interaction-card').count(), 0);
+    assert.equal(await page.locator('#chat-interactions').isHidden(), true);
+    assert.equal(await page.locator('#chat-output').evaluate(element => element.classList.contains('has-pending-interactions')), false);
     const resolve = clientMessages.find(message => message.type === 'resolve_interaction');
     assert.deepEqual(resolve.request.answers, { goal: 'keep this answer' });
 
@@ -106,7 +109,7 @@ test('typed question drafts survive rejection and all pending cards remain visib
   }
 });
 
-test('Claude multi-select questions submit selected options and explicit Other text', {
+test('Claude multi-select questions submit selected options and close after answer confirmation', {
   skip: !process.env.PLAYWRIGHT_MODULE,
 }, async () => {
   const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
@@ -114,7 +117,7 @@ test('Claude multi-select questions submit selected options and explicit Other t
     headless: true,
     ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}),
   });
-  const fixture = await openChatScrollPage(browser, { provider: 'claude' });
+  const fixture = await openChatScrollPage(browser, { width: 390, provider: 'claude' });
   const { page, session, clientMessages } = fixture;
   try {
     await fixture.stopPolling();
@@ -143,6 +146,14 @@ test('Claude multi-select questions submit selected options and explicit Other t
     assert.deepEqual(resolve.request.answers, {
       claude_question_0: { options: ['Unit'], other: 'Fixture-specific', otherSelected: true },
     });
+    fixture.send({
+      type: 'interaction_updated', interactionId: 'claude-question-multi', sessionId: session.id,
+      status: 'answered', action: 'answer', revision: 2,
+    });
+    await page.waitForFunction(() => state.chatInteractionsById['claude-question-multi']?.status === 'answered');
+    assert.equal(await page.locator('#chat-interactions .interaction-card').count(), 0);
+    assert.equal(await page.locator('#chat-interactions').isHidden(), true);
+    assert.equal(await page.locator('#chat-output').evaluate(element => element.classList.contains('has-pending-interactions')), false);
     assert.deepEqual(fixture.errors, []);
   } finally {
     await fixture.close();

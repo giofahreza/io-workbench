@@ -657,6 +657,10 @@ th {
     padding: 8px 12px 6px 14px;
   }
 
+  .files-columns {
+    display: none;
+  }
+
   .file-tree-list {
     order: 2;
     width: 100%;
@@ -713,8 +717,84 @@ th {
   .file-tree-modified,
   .file-tree-permissions {
     align-self: start;
-    white-space: normal;
-    overflow-wrap: anywhere;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+
+  .file-tree-row-detailed {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas:
+      "name name name"
+      "size modified permissions";
+    align-items: center;
+    gap: 1px 8px;
+    min-height: 0;
+    padding: 3px 40px 5px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  }
+
+  .file-tree-row-detailed .file-tree-name {
+    grid-area: name;
+    align-self: center;
+    padding-top: 0;
+    padding-left: calc(min(var(--file-depth, 0), 3) * 12px + 4px);
+  }
+
+  .file-tree-row-detailed .file-tree-size {
+    grid-area: size;
+  }
+
+  .file-tree-row-detailed .file-tree-modified {
+    grid-area: modified;
+  }
+
+  .file-tree-row-detailed .file-tree-permissions {
+    grid-area: permissions;
+  }
+
+  .file-tree-row-detailed .file-tree-size,
+  .file-tree-row-detailed .file-tree-modified,
+  .file-tree-row-detailed .file-tree-permissions {
+    display: grid;
+    align-self: start;
+    gap: 1px;
+    font-size: 11px;
+    line-height: 1.25;
+  }
+
+  .file-tree-row-detailed .file-tree-size::before,
+  .file-tree-row-detailed .file-tree-modified::before,
+  .file-tree-row-detailed .file-tree-permissions::before {
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: .035em;
+    text-transform: uppercase;
+  }
+
+  .file-tree-row-detailed .file-tree-size:not(:empty)::before {
+    content: "Size";
+  }
+
+  .file-tree-row-detailed .file-tree-modified:not(:empty)::before {
+    content: "Modified";
+  }
+
+  .file-tree-row-detailed .file-tree-permissions:not(:empty)::before {
+    content: "Permissions";
+  }
+
+  .file-tree-row-detailed .file-entry-open {
+    min-height: 40px;
+  }
+
+  .file-tree-row-detailed .file-tree-actions {
+    top: 21px;
+    transform: translateY(-50%);
   }
 
   .file-editor-pane {

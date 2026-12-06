@@ -252,12 +252,12 @@ function renderChatInteractions() {
   if (!panel) return;
   const sessionId = state.chatSessionId || state.pendingChatSessionId;
   const entries = interactionEntries()
-    .filter((entry) => entry.sessionId === sessionId)
+    .filter((entry) => entry.sessionId === sessionId && !["answering", "answered"].includes(entry.status))
     .sort((left, right) => new Date(left.request?.createdAt || 0) - new Date(right.request?.createdAt || 0))
     ;
   panel.innerHTML = entries.map(renderInteractionCard).join("");
   panel.hidden = entries.length === 0;
-  output?.classList.toggle("has-pending-interactions", entries.some((entry) => ["pending", "answering"].includes(entry.status)));
+  output?.classList.toggle("has-pending-interactions", entries.some((entry) => entry.status === "pending"));
 }
 
 function collectInteractionAnswers(card, request) {

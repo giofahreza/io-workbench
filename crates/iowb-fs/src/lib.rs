@@ -91,12 +91,15 @@ impl WorkspacePathValidator {
             ));
         }
 
-        let real_or_future = resolve_existing_or_parent(&absolute).await?;
-        if !is_path_within(&normalized_root, &normalize_path(&real_or_future)) {
-            return Err(FsError::InvalidPath(format!(
+        let outside_root = || {
+            FsError::InvalidPath(format!(
                 "workspace path must be within the allowed workspace root: {}",
                 self.workspace_root.display()
-            )));
+            ))
+        };
+        let real_or_future = resolve_existing_or_parent(&absolute).await?;
+        if !is_path_within(&normalized_root, &normalize_path(&real_or_future)) {
+            return Err(outside_root());
         }
 
         if let Ok(metadata) = fs::symlink_metadata(&absolute).await {
@@ -662,7 +665,14 @@ fn is_forbidden_path(path: &Path, workspace_root: &Path) -> bool {
 
     forbidden.iter().any(|raw| {
         let forbidden_path = Path::new(raw);
-        if path != forbidden_path && !path.starts_with(forbidden_path) {
+        // Every absolute path starts with "/", so it only counts as an exact match;
+        // otherwise any folder outside the workspace root is reported as system-critical.
+        let matches = if forbidden_path == Path::new("/") {
+            path == forbidden_path
+        } else {
+            path == forbidden_path || path.starts_with(forbidden_path)
+        };
+        if !matches {
             return false;
         }
 
@@ -703,6 +713,18 @@ mod tests {
         assert!(is_forbidden_path(
             Path::new("/etc"),
             Path::new("/home/user")
+        ));
+    }
+
+    #[test]
+    fn ac_001_filesystem_root_is_only_forbidden_as_an_exact_path() {
+        assert!(is_forbidden_path(
+            Path::new("/"),
+            Path::new("/home/user/work")
+        ));
+        assert!(!is_forbidden_path(
+            Path::new("/home/user/other"),
+            Path::new("/home/user/work")
         ));
     }
 

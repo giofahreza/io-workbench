@@ -930,7 +930,6 @@ async fn live_turn_rejects_chatgpt_token_refresh_without_hanging() {
 #[tokio::test]
 async fn live_turn_abort_sends_turn_interrupt() {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::time::sleep;
 
     let root = std::env::temp_dir().join(format!("iowb-app-server-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).expect("temp dir");
@@ -957,7 +956,7 @@ async fn live_turn_abort_sends_turn_interrupt() {
 
     let client = CodexAppServerClient::new(script.as_os_str(), Duration::from_secs(2));
     let (abort_tx, abort_rx) = oneshot::channel();
-    let (event_tx, _event_rx) = mpsc::channel(16);
+    let (event_tx, mut event_rx) = mpsc::channel(16);
     let task_root = root.clone();
     let task = tokio::spawn(async move {
         client
@@ -969,7 +968,20 @@ async fn live_turn_abort_sends_turn_interrupt() {
             )
             .await
     });
-    sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match event_rx.recv().await {
+                Some(CodexAppServerLiveTurnEvent::TurnAssociated { turn_id }) => {
+                    assert_eq!(turn_id, "turn-live");
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("live turn ended before starting"),
+            }
+        }
+    })
+    .await
+    .expect("turn start");
     abort_tx.send(()).expect("send abort");
     let outcome = task.await.expect("join").expect("live turn");
     assert_eq!(
