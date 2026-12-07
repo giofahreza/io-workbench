@@ -950,9 +950,10 @@ mod tests {
         assert!(source.contains(r#"data-chat-fast-setting"#));
         assert!(source.contains("function setChatFastRequested(requested)"));
         assert!(source.contains("saveSessionOverrides(sid, { fast: next });"));
-        assert!(source.contains(
-            r##"qs("#chat-fast-toggle")?.addEventListener("change", (event) => {"##
-        ));
+        assert!(
+            source
+                .contains(r##"qs("#chat-fast-toggle")?.addEventListener("change", (event) => {"##)
+        );
         assert!(source.contains("setChatFastRequested(event.currentTarget.checked);"));
         assert!(source.contains(r#"fast: chatFastValue(),"#));
     }

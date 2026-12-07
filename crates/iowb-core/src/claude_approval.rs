@@ -396,8 +396,8 @@ where
 
 pub async fn serve_mcp_stdio() -> Result<()> {
     cleanup_private_config_file_from_env().map_err(CoreError::InvalidInput)?;
-    let permission_tool_enabled = env::var(PERMISSION_TOOL_ENABLED_ENV)
-        .is_ok_and(|value| value.eq_ignore_ascii_case("true"));
+    let permission_tool_enabled =
+        env::var(PERMISSION_TOOL_ENABLED_ENV).is_ok_and(|value| value.eq_ignore_ascii_case("true"));
     let port = env::var(APPROVAL_PORT_ENV)
         .ok()
         .and_then(|value| value.parse::<u16>().ok())
@@ -605,7 +605,8 @@ async fn request_mcp_tool(
     let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(address))
         .await
         .map_err(|_| CoreError::Conflict("Claude MCP tool broker connection timed out".into()))??;
-    let mut request = serde_json::to_vec(&json!({"token":token,"tool":tool.as_str(),"input":input}))?;
+    let mut request =
+        serde_json::to_vec(&json!({"token":token,"tool":tool.as_str(),"input":input}))?;
     request.push(b'\n');
     if request.len() > MAX_MESSAGE_BYTES {
         return Err(CoreError::InvalidInput(
@@ -620,7 +621,7 @@ async fn request_mcp_tool(
         read_bounded_line(&mut reader, 4096),
     )
     .await
-        .map_err(|_| CoreError::Conflict("Claude MCP tool request timed out".into()))??
+    .map_err(|_| CoreError::Conflict("Claude MCP tool request timed out".into()))??
     .ok_or_else(|| CoreError::Conflict("Claude permission broker disconnected".into()))?;
     let response: Value = serde_json::from_slice(&response)?;
     if response.get("isError").and_then(Value::as_bool).is_none()
@@ -656,7 +657,9 @@ mod tests {
     #[tokio::test]
     async fn permission_requests_are_correlated_to_one_authenticated_mcp_connection() {
         let mut broker = ClaudeApprovalBroker::start().await.expect("broker binds");
-        broker.permission_tool_enabled.store(true, Ordering::Relaxed);
+        broker
+            .permission_tool_enabled
+            .store(true, Ordering::Relaxed);
         let mut client = TcpStream::connect(broker.address).await.expect("connect");
         let input = json!({
             "tool_name":"Bash",
@@ -734,7 +737,10 @@ mod tests {
         }))
         .expect("serialize question");
         wire_request.push(b'\n');
-        client.write_all(&wire_request).await.expect("send question");
+        client
+            .write_all(&wire_request)
+            .await
+            .expect("send question");
         let prompt = timeout(Duration::from_secs(2), broker.recv())
             .await
             .expect("question arrives")
@@ -767,7 +773,11 @@ mod tests {
             .write_all(b"{\"delivered\":true}\n")
             .await
             .expect("acknowledge delivery");
-        client.get_mut().flush().await.expect("flush acknowledgement");
+        client
+            .get_mut()
+            .flush()
+            .await
+            .expect("flush acknowledgement");
         ack_rx
             .await
             .expect("acknowledgement")
@@ -788,7 +798,10 @@ mod tests {
         }))
         .expect("serialize question");
         wire_request.push(b'\n');
-        client.write_all(&wire_request).await.expect("send question");
+        client
+            .write_all(&wire_request)
+            .await
+            .expect("send question");
         let prompt = timeout(Duration::from_secs(2), broker.recv())
             .await
             .expect("question arrives")
@@ -801,13 +814,22 @@ mod tests {
             .expect("question failure response");
         let response: Value = serde_json::from_slice(&response).expect("valid JSON");
         assert_eq!(response["isError"], true);
-        assert!(response["result"]["message"].as_str().unwrap().contains("No answer"));
+        assert!(
+            response["result"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("No answer")
+        );
         client
             .get_mut()
             .write_all(b"{\"delivered\":true}\n")
             .await
             .expect("acknowledge error delivery");
-        client.get_mut().flush().await.expect("flush acknowledgement");
+        client
+            .get_mut()
+            .flush()
+            .await
+            .expect("flush acknowledgement");
     }
 
     #[test]
@@ -821,7 +843,11 @@ mod tests {
         );
         let permissions_enabled = available_tools(true);
         assert_eq!(permissions_enabled.len(), 2);
-        assert!(permissions_enabled.iter().any(|tool| tool["name"] == "permission_prompt"));
+        assert!(
+            permissions_enabled
+                .iter()
+                .any(|tool| tool["name"] == "permission_prompt")
+        );
     }
 
     #[test]
@@ -839,7 +865,9 @@ mod tests {
     #[tokio::test]
     async fn missing_mcp_delivery_ack_is_reported_as_uncertain() {
         let mut broker = ClaudeApprovalBroker::start().await.expect("broker binds");
-        broker.permission_tool_enabled.store(true, Ordering::Relaxed);
+        broker
+            .permission_tool_enabled
+            .store(true, Ordering::Relaxed);
         let mut client = TcpStream::connect(broker.address).await.expect("connect");
         let mut wire_request = serde_json::to_vec(&json!({
             "token":broker.token,
@@ -893,7 +921,9 @@ mod tests {
     #[tokio::test]
     async fn provider_disconnect_is_reported_before_any_decision() {
         let mut broker = ClaudeApprovalBroker::start().await.expect("broker binds");
-        broker.permission_tool_enabled.store(true, Ordering::Relaxed);
+        broker
+            .permission_tool_enabled
+            .store(true, Ordering::Relaxed);
         let mut client = TcpStream::connect(broker.address).await.expect("connect");
         let mut wire_request = serde_json::to_vec(&json!({
             "token":broker.token,
@@ -917,7 +947,9 @@ mod tests {
     #[tokio::test]
     async fn cancelled_pending_prompt_returns_a_deliverable_denial() {
         let mut broker = ClaudeApprovalBroker::start().await.expect("broker binds");
-        broker.permission_tool_enabled.store(true, Ordering::Relaxed);
+        broker
+            .permission_tool_enabled
+            .store(true, Ordering::Relaxed);
         let mut client = TcpStream::connect(broker.address).await.expect("connect");
         let mut wire_request = serde_json::to_vec(&json!({
             "token":broker.token,
@@ -964,8 +996,14 @@ mod tests {
                 "--permission-prompt-tool",
                 "mcp__workbench__permission_prompt"
             ]));
-        assert!(args.windows(2).any(|pair| pair == ["--disallowedTools", "AskUserQuestion"]));
-        assert!(args.windows(2).any(|pair| pair == ["--append-system-prompt", CLAUDE_QUESTION_SYSTEM_PROMPT]));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--disallowedTools", "AskUserQuestion"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--append-system-prompt", CLAUDE_QUESTION_SYSTEM_PROMPT])
+        );
         let config_index = args
             .iter()
             .position(|arg| arg == "--mcp-config")
@@ -985,7 +1023,9 @@ mod tests {
         );
         assert_eq!(
             config
-                .pointer(&format!("/mcpServers/workbench/env/{PERMISSION_TOOL_ENABLED_ENV}"))
+                .pointer(&format!(
+                    "/mcpServers/workbench/env/{PERMISSION_TOOL_ENABLED_ENV}"
+                ))
                 .and_then(Value::as_str),
             Some("true")
         );

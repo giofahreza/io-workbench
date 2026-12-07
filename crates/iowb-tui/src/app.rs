@@ -698,11 +698,18 @@ impl App {
         let interaction_id = request.interaction_id.clone();
         let session_id = request.session_id.clone();
         let revision = request.revision;
-        if let Some(existing) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+        if let Some(existing) = self
+            .interactions
+            .iter_mut()
+            .find(|entry| entry.interaction_id == interaction_id)
+        {
             if let Some(previous) = &existing.request
                 && {
                     let mut previous_value = serde_json::to_value(previous).ok();
-                    if let Some(object) = previous_value.as_mut().and_then(serde_json::Value::as_object_mut) {
+                    if let Some(object) = previous_value
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
                         object.insert("revision".into(), serde_json::json!(revision));
                     }
                     previous_value != serde_json::to_value(&request).ok()
@@ -717,7 +724,10 @@ impl App {
                 return;
             }
             if revision >= existing.revision {
-                let was_uncertain = matches!(existing.status, InteractionStatus::Uncertain | InteractionStatus::Answering);
+                let was_uncertain = matches!(
+                    existing.status,
+                    InteractionStatus::Uncertain | InteractionStatus::Answering
+                );
                 existing.request = Some(request);
                 existing.session_id = session_id;
                 existing.revision = revision.max(existing.revision);
@@ -739,12 +749,19 @@ impl App {
             });
         }
         while self.interactions.len() > 64 {
-            let Some(index) = self.interactions.iter().position(|entry| !matches!(entry.status, InteractionStatus::Pending | InteractionStatus::Answering)) else {
+            let Some(index) = self.interactions.iter().position(|entry| {
+                !matches!(
+                    entry.status,
+                    InteractionStatus::Pending | InteractionStatus::Answering
+                )
+            }) else {
                 break;
             };
             self.interactions.remove(index);
         }
-        self.selected_interaction = self.selected_interaction.min(self.current_interaction_count().saturating_sub(1));
+        self.selected_interaction = self
+            .selected_interaction
+            .min(self.current_interaction_count().saturating_sub(1));
     }
 
     pub fn current_interaction_indices(&self) -> Vec<usize> {
@@ -754,7 +771,9 @@ impl App {
         self.interactions
             .iter()
             .enumerate()
-            .filter_map(|(index, interaction)| (interaction.session_id == session_id).then_some(index))
+            .filter_map(|(index, interaction)| {
+                (interaction.session_id == session_id).then_some(index)
+            })
             .collect()
     }
 
@@ -764,15 +783,21 @@ impl App {
 
     pub fn selected_interaction(&self) -> Option<&TuiInteraction> {
         let indices = self.current_interaction_indices();
-        self.interactions.get(*indices.get(self.selected_interaction)?)
+        self.interactions
+            .get(*indices.get(self.selected_interaction)?)
     }
 
     pub fn selected_interaction_allow_is_displayable(&self) -> bool {
-        let Some(interaction) = self.selected_interaction() else { return false };
-        let Some(request) = interaction.request.as_ref() else { return false };
+        let Some(interaction) = self.selected_interaction() else {
+            return false;
+        };
+        let Some(request) = interaction.request.as_ref() else {
+            return false;
+        };
         if request.review_incomplete
             || !self.expanded_interaction
-            || self.interaction_detail_request_id.as_deref() != Some(interaction.interaction_id.as_str())
+            || self.interaction_detail_request_id.as_deref()
+                != Some(interaction.interaction_id.as_str())
             || !request.actions.contains(&InteractionAction::Allow)
         {
             return false;
@@ -790,8 +815,8 @@ impl App {
         if count == 0 {
             self.selected_interaction = 0;
         } else {
-            self.selected_interaction = (self.selected_interaction as isize + delta)
-                .rem_euclid(count as isize) as usize;
+            self.selected_interaction =
+                (self.selected_interaction as isize + delta).rem_euclid(count as isize) as usize;
         }
         self.reset_interaction_detail_review();
     }
@@ -824,12 +849,10 @@ impl App {
 
     fn step_interaction_detail_page(&mut self, delta: isize) {
         if !self.expanded_interaction
-            || self
-                .selected_interaction()
-                .is_none_or(|interaction| {
-                    self.interaction_detail_request_id.as_deref()
-                        != Some(interaction.interaction_id.as_str())
-                })
+            || self.selected_interaction().is_none_or(|interaction| {
+                self.interaction_detail_request_id.as_deref()
+                    != Some(interaction.interaction_id.as_str())
+            })
         {
             return;
         }
@@ -844,13 +867,16 @@ impl App {
             width => width.saturating_sub(2).max(1),
         };
         let page_count = crate::ui::interaction_detail_page_count(request, width);
-        let current_page = self.interaction_detail_page.min(page_count.saturating_sub(1));
+        let current_page = self
+            .interaction_detail_page
+            .min(page_count.saturating_sub(1));
         let next_page = (current_page as isize + delta)
             .clamp(0, page_count.saturating_sub(1) as isize) as usize;
         self.interaction_detail_page = next_page;
         if delta > 0 {
-            self.interaction_detail_reviewed_pages =
-                self.interaction_detail_reviewed_pages.max(next_page.saturating_add(1));
+            self.interaction_detail_reviewed_pages = self
+                .interaction_detail_reviewed_pages
+                .max(next_page.saturating_add(1));
         }
     }
 
@@ -898,7 +924,11 @@ impl App {
             self.notify("Not connected; no decision was sent.");
             return false;
         }
-        if let Some(interaction) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+        if let Some(interaction) = self
+            .interactions
+            .iter_mut()
+            .find(|entry| entry.interaction_id == interaction_id)
+        {
             interaction.status = InteractionStatus::Answering;
             interaction.action = Some(action);
             interaction.message = Some("Decision sent; waiting for provider confirmation.".into());
@@ -915,7 +945,9 @@ impl App {
             self.notify("Waiting for the request details before answering.");
             return;
         };
-        if interaction.status != InteractionStatus::Pending || !request.actions.contains(&InteractionAction::Answer) {
+        if interaction.status != InteractionStatus::Pending
+            || !request.actions.contains(&InteractionAction::Answer)
+        {
             self.notify("This interaction does not accept a structured answer.");
             return;
         }
@@ -925,7 +957,9 @@ impl App {
             self.interaction_answer_draft_id = Some(interaction_id.clone());
         }
         self.answering_interaction_id = Some(interaction_id);
-        self.notify("Enter one JSON object with the answer fields; Enter submits, Esc keeps the draft.");
+        self.notify(
+            "Enter one JSON object with the answer fields; Enter submits, Esc keeps the draft.",
+        );
     }
 
     fn submit_interaction_answer(&mut self) {
@@ -950,7 +984,10 @@ impl App {
         };
         if self.resolve_selected_interaction(InteractionAction::Answer, parsed) {
             self.answering_interaction_id = None;
-        } else if self.selected_interaction().is_none_or(|entry| entry.interaction_id != interaction_id) {
+        } else if self
+            .selected_interaction()
+            .is_none_or(|entry| entry.interaction_id != interaction_id)
+        {
             self.answering_interaction_id = None;
         }
     }
@@ -966,7 +1003,10 @@ impl App {
             KeyCode::Enter if !alt && !shift => self.submit_interaction_answer(),
             KeyCode::Enter => self.interaction_answer_input.insert("\n"),
             _ => {
-                let prompt_width = self.chat.input_width.replace(self.interaction_answer_width.get());
+                let prompt_width = self
+                    .chat
+                    .input_width
+                    .replace(self.interaction_answer_width.get());
                 std::mem::swap(&mut self.chat.input, &mut self.interaction_answer_input);
                 self.edit_input(key);
                 std::mem::swap(&mut self.chat.input, &mut self.interaction_answer_input);
@@ -983,9 +1023,15 @@ impl App {
             return false;
         }
         match key.code {
-            KeyCode::Char('y') => { self.resolve_selected_interaction(InteractionAction::Allow, Default::default()); }
-            KeyCode::Char('n') => { self.resolve_selected_interaction(InteractionAction::Deny, Default::default()); }
-            KeyCode::Char('x') => { self.resolve_selected_interaction(InteractionAction::Cancel, Default::default()); }
+            KeyCode::Char('y') => {
+                self.resolve_selected_interaction(InteractionAction::Allow, Default::default());
+            }
+            KeyCode::Char('n') => {
+                self.resolve_selected_interaction(InteractionAction::Deny, Default::default());
+            }
+            KeyCode::Char('x') => {
+                self.resolve_selected_interaction(InteractionAction::Cancel, Default::default());
+            }
             KeyCode::Char('r') => self.open_interaction_answer(),
             KeyCode::Char('i') => self.open_or_close_interaction_details(),
             KeyCode::Char('u') => self.step_interaction_detail_page(-1),
@@ -1011,9 +1057,15 @@ impl App {
         } else {
             self.ws_dropped = true;
             for interaction in &mut self.interactions {
-                if matches!(interaction.status, InteractionStatus::Pending | InteractionStatus::Answering) {
+                if matches!(
+                    interaction.status,
+                    InteractionStatus::Pending | InteractionStatus::Answering
+                ) {
                     interaction.status = InteractionStatus::Uncertain;
-                    interaction.message = Some("Connection lost. Reconnect to verify whether this request is still live.".into());
+                    interaction.message = Some(
+                        "Connection lost. Reconnect to verify whether this request is still live."
+                            .into(),
+                    );
                 }
             }
             if let Some((request_id, prompt)) = self.chat.pending_queue_prompt.take() {
@@ -1062,7 +1114,11 @@ impl App {
                 message,
                 ..
             } if current.as_deref() == Some(session_id.as_str()) => {
-                if let Some(existing) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+                if let Some(existing) = self
+                    .interactions
+                    .iter_mut()
+                    .find(|entry| entry.interaction_id == interaction_id)
+                {
                     if revision > existing.revision {
                         existing.status = status;
                         existing.action = action;
@@ -1080,8 +1136,19 @@ impl App {
                         message,
                     });
                 }
-                self.selected_interaction = self.selected_interaction.min(self.current_interaction_count().saturating_sub(1));
-                if matches!(status, InteractionStatus::Approved | InteractionStatus::Denied | InteractionStatus::Answered | InteractionStatus::Cancelled | InteractionStatus::Expired | InteractionStatus::Uncertain | InteractionStatus::Unsupported) {
+                self.selected_interaction = self
+                    .selected_interaction
+                    .min(self.current_interaction_count().saturating_sub(1));
+                if matches!(
+                    status,
+                    InteractionStatus::Approved
+                        | InteractionStatus::Denied
+                        | InteractionStatus::Answered
+                        | InteractionStatus::Cancelled
+                        | InteractionStatus::Expired
+                        | InteractionStatus::Uncertain
+                        | InteractionStatus::Unsupported
+                ) {
                     self.answering_interaction_id = None;
                 }
             }
@@ -1091,35 +1158,63 @@ impl App {
                 message,
                 ..
             } if current.as_deref() == Some(session_id.as_str()) => {
-                if let Some(existing) = self.interactions.iter_mut().find(|entry| entry.interaction_id == interaction_id) {
+                if let Some(existing) = self
+                    .interactions
+                    .iter_mut()
+                    .find(|entry| entry.interaction_id == interaction_id)
+                {
                     let stale = message.to_lowercase().contains("no longer pending")
                         || message.to_lowercase().contains("does not belong");
-                    existing.status = if stale { InteractionStatus::Uncertain } else { InteractionStatus::Pending };
+                    existing.status = if stale {
+                        InteractionStatus::Uncertain
+                    } else {
+                        InteractionStatus::Pending
+                    };
                     existing.message = Some(message.clone());
-                    if !stale && existing.request.as_ref().is_some_and(|request| request.actions.contains(&InteractionAction::Answer)) {
+                    if !stale
+                        && existing.request.as_ref().is_some_and(|request| {
+                            request.actions.contains(&InteractionAction::Answer)
+                        })
+                    {
                         self.answering_interaction_id = Some(interaction_id.clone());
                     }
                 }
                 if self.answering_interaction_id.as_deref() == Some(interaction_id.as_str())
-                    && (message.to_lowercase().contains("no longer pending") || message.to_lowercase().contains("does not belong"))
+                    && (message.to_lowercase().contains("no longer pending")
+                        || message.to_lowercase().contains("does not belong"))
                 {
                     self.answering_interaction_id = None;
                 }
                 self.notify(format!("Interaction was not accepted: {message}"));
             }
-            WsServerEvent::InteractionSnapshotComplete { session_ids, pending_interaction_ids, .. }
-                if current.as_ref().is_some_and(|id| session_ids.contains(id)) =>
-            {
-                let pending = pending_interaction_ids.into_iter().collect::<std::collections::HashSet<_>>();
-                for interaction in self.interactions.iter_mut().filter(|entry| current.as_deref() == Some(entry.session_id.as_str())) {
+            WsServerEvent::InteractionSnapshotComplete {
+                session_ids,
+                pending_interaction_ids,
+                ..
+            } if current.as_ref().is_some_and(|id| session_ids.contains(id)) => {
+                let pending = pending_interaction_ids
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>();
+                for interaction in self
+                    .interactions
+                    .iter_mut()
+                    .filter(|entry| current.as_deref() == Some(entry.session_id.as_str()))
+                {
                     if !pending.contains(&interaction.interaction_id)
-                        && matches!(interaction.status, InteractionStatus::Pending | InteractionStatus::Answering)
+                        && matches!(
+                            interaction.status,
+                            InteractionStatus::Pending | InteractionStatus::Answering
+                        )
                     {
                         interaction.status = InteractionStatus::Uncertain;
                         interaction.message = Some("The live provider no longer owns this request. It cannot be approved from stale state.".into());
                     }
                 }
-                if self.answering_interaction_id.as_ref().is_some_and(|id| !pending.contains(id)) {
+                if self
+                    .answering_interaction_id
+                    .as_ref()
+                    .is_some_and(|id| !pending.contains(id))
+                {
                     self.answering_interaction_id = None;
                     self.interaction_answer_input.clear();
                     self.interaction_answer_draft_id = None;
@@ -1248,7 +1343,8 @@ impl App {
             WsServerEvent::SessionDeleted { session_id }
                 if current.as_deref() == Some(session_id.as_str()) =>
             {
-                self.interactions.retain(|entry| entry.session_id != session_id);
+                self.interactions
+                    .retain(|entry| entry.session_id != session_id);
                 self.chat = Chat::default();
                 self.notify("This chat session was deleted.");
             }
@@ -1536,8 +1632,15 @@ impl App {
         self.command_ui = CommandUi::default();
         self.switcher = None;
         if let Some(previous_id) = self.chat.current_id.clone().filter(|id| id != &session_id) {
-            for interaction in self.interactions.iter_mut().filter(|entry| entry.session_id == previous_id) {
-                if matches!(interaction.status, InteractionStatus::Pending | InteractionStatus::Answering) {
+            for interaction in self
+                .interactions
+                .iter_mut()
+                .filter(|entry| entry.session_id == previous_id)
+            {
+                if matches!(
+                    interaction.status,
+                    InteractionStatus::Pending | InteractionStatus::Answering
+                ) {
                     interaction.status = InteractionStatus::Uncertain;
                     interaction.message = Some("This chat is not selected. Reopen it to verify the live request before responding.".into());
                 }
@@ -1732,7 +1835,9 @@ impl App {
                     switcher.clamp();
                 }
                 None if self.rewind.is_some() => {}
-                None if self.answering_interaction_id.is_some() => self.interaction_answer_input.insert(&text),
+                None if self.answering_interaction_id.is_some() => {
+                    self.interaction_answer_input.insert(&text)
+                }
                 None => self.chat.input.insert(&text),
             },
             Screen::Login => {}
@@ -2216,9 +2321,7 @@ include!("app_commands.rs");
 
 #[cfg(test)]
 mod tests {
-    use iowb_protocol::{
-        InteractionChoice, InteractionKind, InteractionQuestion, Provider,
-    };
+    use iowb_protocol::{InteractionChoice, InteractionKind, InteractionQuestion, Provider};
     use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -2358,7 +2461,10 @@ mod tests {
             interaction: request.clone(),
             owner_user_id: None,
         }));
-        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Pending);
+        assert_eq!(
+            app.selected_interaction().unwrap().status,
+            InteractionStatus::Pending
+        );
 
         app.update(key_with(KeyCode::Char('i'), KeyModifiers::ALT));
         app.update(key_with(KeyCode::Char('y'), KeyModifiers::ALT));
@@ -2369,7 +2475,10 @@ mod tests {
                     && request.session_id == "s1"
                     && request.action == InteractionAction::Allow
         ));
-        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Answering);
+        assert_eq!(
+            app.selected_interaction().unwrap().status,
+            InteractionStatus::Answering
+        );
         app.update(key_with(KeyCode::Char('n'), KeyModifiers::ALT));
         assert!(commands.try_recv().is_err());
 
@@ -2386,7 +2495,10 @@ mod tests {
             interaction: request,
             owner_user_id: None,
         }));
-        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Approved);
+        assert_eq!(
+            app.selected_interaction().unwrap().status,
+            InteractionStatus::Approved
+        );
         app.update(key_with(KeyCode::Char('y'), KeyModifiers::ALT));
         assert!(commands.try_recv().is_err());
     }
@@ -2415,7 +2527,13 @@ mod tests {
         let interaction = app.selected_interaction().unwrap();
         assert_eq!(interaction.status, InteractionStatus::Unsupported);
         assert!(interaction.request.as_ref().unwrap().actions.is_empty());
-        assert!(interaction.message.as_deref().unwrap().contains("different content"));
+        assert!(
+            interaction
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("different content")
+        );
     }
 
     #[test]
@@ -2436,7 +2554,10 @@ mod tests {
         assert!(!app.selected_interaction_allow_is_displayable());
         app.update(key_with(KeyCode::Char('y'), KeyModifiers::ALT));
 
-        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Pending);
+        assert_eq!(
+            app.selected_interaction().unwrap().status,
+            InteractionStatus::Pending
+        );
         assert!(commands.try_recv().is_err());
     }
 
@@ -2479,7 +2600,10 @@ mod tests {
                 if request.action == InteractionAction::Answer
                     && request.answers.get("goal").and_then(serde_json::Value::as_str) == Some("safe")
         ));
-        assert_eq!(app.selected_interaction().unwrap().status, InteractionStatus::Answering);
+        assert_eq!(
+            app.selected_interaction().unwrap().status,
+            InteractionStatus::Answering
+        );
     }
 
     fn header(name: &str, value: &str) -> Header {

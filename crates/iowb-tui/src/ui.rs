@@ -1,5 +1,8 @@
 use chrono::{DateTime, Utc};
-use iowb_protocol::{ChatMessage, InteractionAction, InteractionFieldKind, InteractionRequest, InteractionStatus, MessageRole};
+use iowb_protocol::{
+    ChatMessage, InteractionAction, InteractionFieldKind, InteractionRequest, InteractionStatus,
+    MessageRole,
+};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -416,7 +419,10 @@ fn interaction_status_label(status: InteractionStatus) -> &'static str {
 }
 
 pub(crate) fn interaction_detail_page_count(request: &InteractionRequest, width: usize) -> usize {
-    interaction_detail_lines(request, width).len().div_ceil(INTERACTION_DETAIL_LINES_PER_PAGE).max(1)
+    interaction_detail_lines(request, width)
+        .len()
+        .div_ceil(INTERACTION_DETAIL_LINES_PER_PAGE)
+        .max(1)
 }
 
 fn interaction_detail_lines(request: &InteractionRequest, width: usize) -> Vec<Line<'static>> {
@@ -430,9 +436,12 @@ fn interaction_detail_lines(request: &InteractionRequest, width: usize) -> Vec<L
     ] {
         let Some(value) = value else { continue };
         lines.extend(
-            wrap(&format!("{label}: {}", safe_interaction_text(value)), width.max(1))
-                .into_iter()
-                .map(Line::from),
+            wrap(
+                &format!("{label}: {}", safe_interaction_text(value)),
+                width.max(1),
+            )
+            .into_iter()
+            .map(Line::from),
         );
     }
     for question in &request.questions {
@@ -450,9 +459,18 @@ fn interaction_detail_lines(request: &InteractionRequest, width: usize) -> Vec<L
             .map(Line::from),
         );
         if !question.options.is_empty() {
-            let options = question.options.iter().map(|choice| {
-                format!("{} ({})", safe_interaction_text(&choice.label), safe_interaction_text(&choice.value))
-            }).collect::<Vec<_>>().join(", ");
+            let options = question
+                .options
+                .iter()
+                .map(|choice| {
+                    format!(
+                        "{} ({})",
+                        safe_interaction_text(&choice.label),
+                        safe_interaction_text(&choice.value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             lines.extend(
                 wrap(&format!("Choices: {options}"), width.max(1))
                     .into_iter()
@@ -486,7 +504,11 @@ fn interaction_detail_lines(request: &InteractionRequest, width: usize) -> Vec<L
                     safe_interaction_text(&field.label),
                     safe_interaction_text(&field.id),
                     kind,
-                    if field.required { " · required" } else { " · optional" },
+                    if field.required {
+                        " · required"
+                    } else {
+                        " · optional"
+                    },
                 ),
                 width.max(1),
             )
@@ -494,9 +516,18 @@ fn interaction_detail_lines(request: &InteractionRequest, width: usize) -> Vec<L
             .map(Line::from),
         );
         if !field.choices.is_empty() {
-            let options = field.choices.iter().map(|choice| {
-                format!("{} ({})", safe_interaction_text(&choice.label), safe_interaction_text(&choice.value))
-            }).collect::<Vec<_>>().join(", ");
+            let options = field
+                .choices
+                .iter()
+                .map(|choice| {
+                    format!(
+                        "{} ({})",
+                        safe_interaction_text(&choice.label),
+                        safe_interaction_text(&choice.value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             lines.extend(
                 wrap(&format!("Choices: {options}"), width.max(1))
                     .into_iter()
@@ -522,9 +553,10 @@ fn interaction_display_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     if let Some(request) = &interaction.request {
         lines.push(Line::from(truncate(&safe_interaction_text(&request.title), width)).bold());
         if request.review_incomplete {
-            lines.push(Line::from(
-                "Request details are incomplete; allowing or answering is disabled.",
-            ).red());
+            lines.push(
+                Line::from("Request details are incomplete; allowing or answering is disabled.")
+                    .red(),
+            );
         }
         if app.expanded_interaction {
             let details = interaction_detail_lines(request, width);
@@ -532,7 +564,8 @@ fn interaction_display_lines(app: &App, width: usize) -> Vec<Line<'static>> {
             let page = if app.interaction_detail_request_id.as_deref()
                 == Some(interaction.interaction_id.as_str())
             {
-                app.interaction_detail_page.min(page_count.saturating_sub(1))
+                app.interaction_detail_page
+                    .min(page_count.saturating_sub(1))
             } else {
                 0
             };
@@ -544,11 +577,14 @@ fn interaction_display_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     .take(INTERACTION_DETAIL_LINES_PER_PAGE),
             );
             if page_count > 1 {
-                lines.push(Line::from(format!(
-                    "Details page {}/{} · Alt+U/D scroll",
-                    page + 1,
-                    page_count,
-                )).dim());
+                lines.push(
+                    Line::from(format!(
+                        "Details page {}/{} · Alt+U/D scroll",
+                        page + 1,
+                        page_count,
+                    ))
+                    .dim(),
+                );
             }
         }
     } else {
@@ -571,9 +607,15 @@ fn interaction_display_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                     "Allow in web/mobile after inspecting full details"
                 });
             }
-            if request.actions.contains(&InteractionAction::Deny) { controls.push("Alt+N deny"); }
-            if request.actions.contains(&InteractionAction::Cancel) { controls.push("Alt+X cancel"); }
-            if can_answer { controls.push("Alt+R answer JSON"); }
+            if request.actions.contains(&InteractionAction::Deny) {
+                controls.push("Alt+N deny");
+            }
+            if request.actions.contains(&InteractionAction::Cancel) {
+                controls.push("Alt+X cancel");
+            }
+            if can_answer {
+                controls.push("Alt+R answer JSON");
+            }
         }
     }
     controls.push("Alt+J/K switch");
@@ -916,7 +958,11 @@ fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let chat = &app.chat;
     let answer_mode = app.answering_interaction_id.is_some();
-    let input = if answer_mode { &app.interaction_answer_input } else { &chat.input };
+    let input = if answer_mode {
+        &app.interaction_answer_input
+    } else {
+        &chat.input
+    };
     let title = if answer_mode {
         " structured answer · JSON object · Enter submit · Esc keep draft "
     } else if chat.running {
@@ -941,7 +987,14 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let visible = (inner.height as usize).max(1);
     let first = (layout.cursor_row + 1).saturating_sub(visible);
     let body: Vec<Line> = if input.is_empty() {
-        vec![Line::from(if answer_mode { "{\"field\": \"answer\"}" } else { "Write a message…" }).dim()]
+        vec![
+            Line::from(if answer_mode {
+                "{\"field\": \"answer\"}"
+            } else {
+                "Write a message…"
+            })
+            .dim(),
+        ]
     } else {
         layout
             .rows
@@ -2043,7 +2096,15 @@ mod tests {
             owner_user_id: None,
         }));
         app.update(key_with(KeyCode::Char('i'), KeyModifiers::ALT));
-        assert!(app.selected_interaction().unwrap().request.as_ref().unwrap().questions[0].allow_other);
+        assert!(
+            app.selected_interaction()
+                .unwrap()
+                .request
+                .as_ref()
+                .unwrap()
+                .questions[0]
+                .allow_other
+        );
 
         let screen = render(&app, 100, 40);
         assert!(screen.contains("Which fixtures should run?"), "{screen}");
