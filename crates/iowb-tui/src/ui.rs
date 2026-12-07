@@ -303,8 +303,12 @@ fn draw_chat(frame: &mut Frame, app: &App) {
         .saturating_add(queue_lines)
         .saturating_add(input_lines + 2)
         .saturating_add(1);
-    let interaction_height = (area.height.saturating_sub(reserved + 3) as usize)
-        .min(interaction_lines.len().saturating_add(2)) as u16;
+    let interaction_height = if interaction_lines.is_empty() {
+        0
+    } else {
+        (area.height.saturating_sub(reserved + 3) as usize)
+            .min(interaction_lines.len().saturating_add(2)) as u16
+    };
     let [header, body, interactions, queue, input, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(3),
