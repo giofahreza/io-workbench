@@ -580,25 +580,34 @@ events and the relevant client tests. It does not imply a live model request or
 every client/version combination. `PARTIAL` records a specific missing end-to-end
 check; `UNSUPPORTED` and `N/A` are intentional capability boundaries, not passes.
 
+Latest check on 2026-12-05: `codex login status` reported ChatGPT login, but a
+no-tools request through the default native route failed with HTTP 401
+(`workspace routing discovery unauthorized`). The explicit `iowb_gateway`
+route with `cod:gpt-5.6-luna` returned `READY`; this was a CLI-only smoke test,
+not an approval interaction or a Workbench-managed session. Port 18137 still
+uses the fake Codex provider, so its successful replies are fixture evidence.
+No authentication files were changed. Android emulator-5558 is online, but its
+launcher has an active ANR dialog; no UI acceptance case was run against it.
+
 | Case | Result | Evidence and remaining limit |
 | --- | --- | --- |
-| 1. Codex deny | PARTIAL | Fake app-server response mapping plus Web/TUI denial controls pass; no live Codex command marker run. Live Codex attempts were blocked by gateway 401/token-refresh reuse; auth was not modified. |
-| 2. Codex allow once | PARTIAL | Single-use response and stale-decision checks pass; no live command executed exactly once. The same Codex authentication blocker applies. |
-| 3. File-change approval | PARTIAL | Preview validation and inspect-before-allow UI pass; no fake provider applied a real fixture diff. Live Codex authentication remains unavailable. |
-| 4. Scoped permission | PARTIAL | Response echoes only the requested turn-scoped profile; no live Codex permission tool run. Live Codex authentication remains unavailable. |
+| 1. Codex deny | PARTIAL | Fake app-server response mapping plus Web/TUI denial controls pass; no live Codex command marker run through Workbench. A separate direct CLI default-model request returned HTTP 401; the successful gateway smoke did not request tools. |
+| 2. Codex allow once | PARTIAL | Single-use response and stale-decision checks pass; no live command executed exactly once through Workbench. The gateway `READY` smoke is not approval evidence. |
+| 3. File-change approval | PARTIAL | Preview validation and inspect-before-allow UI pass; no live provider applied a real fixture diff through Workbench. A separate direct CLI default-model request returned HTTP 401. |
+| 4. Scoped permission | PARTIAL | Response echoes only the requested turn-scoped profile; no live Codex permission request through Workbench. A separate direct CLI default-model request returned HTTP 401. |
 | 5. Codex structured question | PASS | Exact provider answer shape, validation, draft retention, and Web/Android/TUI controls exercised with fixtures. |
 | 6. MCP elicitation | PARTIAL | Form schema and response validation pass; no separate live MCP server/client acceptance session. |
 | 7. Event-loop responsiveness | PASS | Fake app-server approval remains pending while live notifications continue; original request ID is preserved. |
 | 8. Claude permission prompt | PASS, LIMITED | Live Claude Code `2.1.335` deny/allow and same native session continuation passed in a disposable project; not repeated on installed `2.1.336`. |
 | 9. Claude user question | PASS, LIVE CLI / MCP SUBSTITUTE | Claude Code `2.1.336` called `mcp__workbench__ask_user_question`, received `Blue`, and completed the same CLI session. This is not native `AskUserQuestion` interception. |
-| 10. Shared CLI and Workbench | PARTIAL | Managed Codex app-server response path and atomic broker decision pass; live Codex authentication is unavailable, so no separate visible CLI-plus-Workbench arbitration run. |
+| 10. Shared CLI and Workbench | PARTIAL | Managed Codex app-server response path and atomic broker decision pass; no live CLI-plus-Workbench arbitration run. A separate direct CLI default-model request returned HTTP 401; direct gateway smoke does not exercise Workbench ownership. |
 | 11. Multiple Workbench clients | PARTIAL | Two authenticated live WebSocket clients both received one request and raced allow/deny; one decision won, the other was rejected, and the fixture provider received exactly one response. Actual simultaneous Web and Android app clients remain untested. |
 | 12. Reconnect while pending | PASS, FIXTURE | Pending snapshots restore only live, owner-scoped requests; mobile controller restores from authoritative server events. |
 | 13. Expired or lost request | PASS, LOST-PROVIDER / EXPIRY N/A | Provider loss becomes non-actionable and is never retried in tests. No supported adapter supplies a meaningful interaction deadline, so expiry is intentionally not configured. |
 | 14. Cross-session isolation | PASS | Broker owner/session checks and WebSocket user/session filtering reject foreign reads and decisions. |
 | 15. Protocol tampering | PASS | Unsupported actions, wrong owner/session, malformed schema, stale IDs, and invalid answers fail closed in tests. |
 | 16. Mode/runtime regression | PASS, FIXTURE | Bypass, plan/read-only, Claude bridge eligibility, and gateway routing checks pass without model calls. |
-| 17. Client usability | PARTIAL | Web long-command review/denial at 360 px and TUI long-detail pagination pass; Android accessible short-card controls pass, but long-payload review has not been checked on a live Android screen. |
+| 17. Client usability | PARTIAL | Web long-command review/denial at 360 px and TUI long-detail pagination pass; Android accessible short-card controls pass, but long-payload review has not been checked on a live Android screen. The isolated emulator currently shows a launcher ANR. |
 | 18. Multiple requests in one turn | PASS | Reverse-order requests resolve only their original provider IDs. |
 | 19. Duplicate provider notification | PASS | Identical notifications deduplicate; changed-content ID reuse fails closed and cannot replace the original. |
 | 20. Late answer after new request | PASS | Terminal provider IDs cannot reopen; stale client events cannot restore actionable state. |
@@ -606,7 +615,7 @@ check; `UNSUPPORTED` and `N/A` are intentional capability boundaries, not passes
 | 22. Provider disconnect while pending | PASS | Codex/Claude disconnect paths become non-actionable and are not recreated or retried. |
 | 23. Provider response write failure | PASS, SIMULATED | Closed-before-send and failed/ambiguous post-send acknowledgements become uncertain; automatic retry is suppressed. |
 | 24. Workbench restart | PASS, LIVE WORKBENCH + FIXTURE | Restarted the disposable server while a fake Codex app-server request was pending. The client disconnected, the session recovered inactive, and a fresh subscription returned an empty pending-interaction snapshot; no stale answer was replayed. |
-| 25. Mobile process death | PARTIAL | JVM persistence test proves pending details/drafts are not restored as actionable; no Android kill/reopen with a live server request. A separate read-only AVD booted and opened the debug app, but ADB went offline before the live test; the active `emulator-5556` was left untouched. |
+| 25. Mobile process death | PARTIAL | JVM persistence test proves pending details/drafts are not restored as actionable; no Android kill/reopen with a live server request. Emulator-5558 responds to ADB but currently has a launcher ANR dialog, so no process-death test was attempted; emulator-5554 was left untouched. |
 | 26. Switch sessions while pending | PARTIAL | Live authenticated WebSocket switching excludes the pending request from the other session and restores it when the original session is reselected. Actual UI navigation plus unrelated prompt submission remains untested. |
 | 27. Logout/access revocation | PASS | Live WebSocket logout/revocation test closes access; revoked tokens cannot resolve approval actions. |
 | 28. Private CLI limitation | UNSUPPORTED BY DESIGN | Workbench does not manage a private terminal process and offers no remote approval control for it. |
@@ -628,8 +637,10 @@ check; `UNSUPPORTED` and `N/A` are intentional capability boundaries, not passes
   simultaneous Web and Android app clients, Android kill/reopen with a live
   request, UI-level session switching with an unrelated prompt, long-payload
   review on Android, and a provider-version compatibility matrix remain open.
-  Live Codex CLI tests must wait until the gateway 401 / reused refresh-token
-  issue is resolved; no auth files were changed or retried.
+  The Codex CLI reports a logged-in ChatGPT account, but its default native
+  request route returned HTTP 401; the separate `iowb_gateway` model smoke
+  succeeded but cannot substitute for a Workbench approval run. No auth files
+  were changed.
 - Case 21 is not applicable until a supported provider exposes a meaningful
   interaction deadline. Do not invent a local expiry and present it as provider
   cancellation.
@@ -637,9 +648,10 @@ check; `UNSUPPORTED` and `N/A` are intentional capability boundaries, not passes
   substitute, not native Claude `AskUserQuestion` interception. Cases 28–29
   remain explicit capability limitations. Case 30 also remains incomplete until
   a provider version matrix is exercised.
-- The active Android app process was deliberately left untouched. The
-  read-only test AVD lost ADB after launch, so Android process-death and live
-  mobile UI cases still need a stable isolated device.
+- The active Android app process was deliberately left untouched. Emulator-5558
+  remains ADB-reachable but shows a launcher ANR under host memory pressure, so
+  Android process-death and live mobile UI cases still need a stable isolated
+  device.
 - The full Android instrumentation suite and the full core suite still have
   unrelated failures listed above. The full Kotlin shared suite also has 21
   unrelated chat/recovery/state failures; targeted approval tests pass. The
