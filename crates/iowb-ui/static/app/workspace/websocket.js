@@ -59,6 +59,9 @@ function connectWs() {
       return;
     }
     if (payload.type === "pong") ws._iowbLastPong = Date.now();
+    if (["prompt_queue_status", "session_status", "chat_setup_required", "error"].includes(payload.type)) {
+      settleChatSlashBatchPrompt(payload);
+    }
     if (payload.type === "projects_updated") {
       state.projects = payload.projects || [];
       syncProjectOrder();
@@ -569,6 +572,7 @@ function connectWs() {
   ws.addEventListener("close", () => {
     window.clearInterval(ws._iowbHeartbeatTimer);
     if (state.ws !== ws || ws._iowbGeneration !== state.wsGeneration) return;
+    failChatSlashBatchTransport(new Error("The chat connection closed before the command prompt was confirmed."));
     window.clearTimeout(state.wsConnectTimer);
     state.wsConnectTimer = null;
     state.ws = null;

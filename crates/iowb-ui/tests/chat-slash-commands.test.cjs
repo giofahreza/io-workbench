@@ -5,11 +5,11 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 function fixture() {
-  const context = vm.createContext({ console, URLSearchParams, Event });
+  const context = vm.createContext({ console, URLSearchParams, Event, setTimeout, clearTimeout });
   vm.runInContext(readFileSync(join(__dirname, '../static/app/chat/slash-commands.js'), 'utf8'), context);
   vm.runInContext(`
     const state = { chatSessionId: 'session-1', chatImages: [], preferences: { chatThinking: false } };
-    const input = { value: '', focus() {}, setAttribute() {}, dispatchEvent() {} };
+    const input = { value: '', selectionStart: 0, selectionEnd: 0, focus() {}, setAttribute() {}, dispatchEvent() {}, setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; } };
     const menu = { hidden: true, replaceChildren() {}, append() {} };
     const document = { createElement: () => ({ setAttribute() {}, addEventListener() {} }) };
     const promptAnswers = [], confirmationAnswers = [];
@@ -18,7 +18,9 @@ function fixture() {
       prompt: (message, value) => { actions.push('prompt:' + message); return promptAnswers.shift() ?? null; },
       confirm: (message) => { actions.push('confirm:' + message); return confirmationAnswers.shift() ?? false; },
     };
-    const setChatPromptValue = (value) => { input.value = value; };
+    const setChatPromptValue = (value) => { input.value = value; input.setSelectionRange(value.length, value.length); };
+    const batchPrompts = [];
+    const dispatchChatSlashBatchPrompt = (prompt, draft, commandContext) => new Promise((resolve) => batchPrompts.push({ prompt, draft, commandContext, resolve: () => resolve({ sessionId: state.chatSessionId }) }));
     const requests = [], errors = [], actions = [];
     let project = '/project', model = 'sonnet', provider = 'claude';
     let knownSession = null;
@@ -51,6 +53,104 @@ test('slash recognition excludes paths, inline text, escaped names and oversized
   for (const value of ['/', '/tmp/project', '/file.md', 'explain /help', '\\/help', '/' + 'a'.repeat(161)]) {
     assert.equal(run(`chatSlashName(${JSON.stringify(value)})`), null, value);
   }
+});
+
+test('AC-006 parses newline-separated commands, ignores blank lines, and rejects mixed drafts', () => {
+  const run = fixture();
+  const parsed = (draft) => JSON.parse(run(`JSON.stringify(parseChatSlashDraft(${JSON.stringify(draft)}))`));
+  assert.deepEqual(parsed('/status\n/goal pause /later\n\n/help'), {
+    kind: 'commands', batch: true, commands: ['/status', '/goal pause /later', '/help'],
+  });
+  assert.deepEqual(parsed('\n/status\n\n'), { kind: 'commands', batch: false, commands: ['/status'] });
+  assert.equal(parsed('ordinary prompt\n/goal pause').kind, 'ordinary');
+  assert.equal(parsed('//literal\n/status').kind, 'ordinary');
+  assert.equal(parsed('/status\nordinary text').kind, 'invalid');
+  assert.equal(parsed('/status\n//literal').kind, 'invalid');
+});
+
+test('AC-007 suggestions and selection use the current line and preserve the rest of the draft', () => {
+  const run = fixture();
+  run(`
+    chatSlashState.scope = JSON.stringify(chatSlashContext());
+    chatSlashState.catalog = { commands: [
+      { name: 'status', available: true },
+      { name: 'start', available: true },
+      { name: 'stop', available: true },
+    ] };
+    input.value = ${JSON.stringify('/status\n/st')};
+    input.selectionStart = input.selectionEnd = input.value.length;
+  `);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(chatSlashMatches().map((command) => command.name))')), ['status', 'start', 'stop']);
+  run(`selectChatSlashCommand({ name: 'start', available: true })`);
+  assert.equal(run('input.value'), '/status\n/start ');
+  assert.equal(run('input.selectionStart'), '/status\n/start '.length);
+});
+
+test('AC-008 command batches prepare and dispatch in line order', async () => {
+  const run = fixture();
+  run(`input.value = ${JSON.stringify('/status\n/mcp')}`);
+  const pending = run('interceptChatSlashCommand(input.value)');
+  assert.equal(run('requests[0].options.body.includes("/status")'), true);
+  run(`requests[0].resolve({ action: 'status' })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(run('requests.length'), 2);
+  assert.equal(run('requests[1].options.body.includes("/mcp")'), true);
+  run(`requests[1].resolve({ action: 'mcp', message: 'fixture' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '');
+});
+
+test('AC-008 waits for native prompt acceptance before preparing the next line', async () => {
+  const run = fixture();
+  run(`input.value = ${JSON.stringify('/plugin:one arg / path\n/status')}`);
+  const pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'prompt' })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(run('requests[0].options.body.includes("/plugin:one arg / path")'), true);
+  assert.equal(run('batchPrompts.length'), 1);
+  assert.equal(run('requests.length'), 1);
+  run(`batchPrompts[0].resolve()`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(run('requests.length'), 2);
+  assert.equal(run('requests[1].options.body.includes("/status")'), true);
+  run(`requests[1].resolve({ action: 'status' })`);
+  assert.equal(await pending, true);
+});
+
+test('AC-008 prompt batches advance only after matching server acceptance', async () => {
+  const run = fixture();
+  const accepted = run(`new Promise((resolve) => {
+    state.chatSlashBatchTransport = {
+      kind: 'queue', requestId: 'queue-1', sessionId: 'session-1', timer: null,
+      resolve: () => { actions.push('accepted'); resolve(true); },
+      reject: (error) => { actions.push('rejected:' + error.message); resolve(false); },
+    };
+  })`);
+  assert.equal(run(`settleChatSlashBatchPrompt({ type: 'prompt_queue_status', action: 'queue', requestId: 'other', sessionId: 'session-1', status: 'queued' })`), false);
+  assert.equal(run(`settleChatSlashBatchPrompt({ type: 'prompt_queue_status', action: 'queue', requestId: 'queue-1', sessionId: 'session-1', status: 'queued' })`), true);
+  assert.equal(await accepted, true);
+  assert.equal(run(`actions.includes('accepted')`), true);
+});
+
+test('AC-008 failed and cancelled batch commands retain the current and remaining lines', async () => {
+  const run = fixture();
+  run(`input.value = ${JSON.stringify('/status\n/mcp\n/goal')}`);
+  let pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'status' })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[1].reject(new Error('fixture failure'))`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '/mcp\n/goal');
+
+  run(`input.value = ${JSON.stringify('/status\n/goal')}; provider = 'codex'`);
+  pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[2].resolve({ action: 'status' })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[3].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[4].resolve({ inputRequired: true, message: 'Enter an objective.' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '/goal');
 });
 
 test('persisted local-prefixed sessions retain their native command context', () => {
@@ -157,6 +257,7 @@ test('keyboard selection handles arrows, Tab, Enter and Escape, and yields when 
       { name: 'history', description: 'History', available: true, source: 'workbench', verified: true },
     ] };
     input.value = '/h';
+    input.selectionStart = input.selectionEnd = input.value.length;
     menu.hidden = false;
     const key = (name) => {
       const event = { key: name, isComposing: false, shiftKey: false, prevented: false, preventDefault() { this.prevented = true; } };
@@ -169,15 +270,15 @@ test('keyboard selection handles arrows, Tab, Enter and Escape, and yields when 
   assert.equal(run('chatSlashState.selected'), 0);
   assert.equal(run(`key('Tab')`), '{"handled":true,"prevented":true}');
   assert.equal(run('input.value'), '/help ');
-  run(`input.value = '/h'; chatSlashState.selected = 1; menu.hidden = false`);
+  run(`input.value = '/h'; input.selectionStart = input.selectionEnd = input.value.length; chatSlashState.selected = 1; menu.hidden = false`);
   assert.equal(run(`key('Enter')`), '{"handled":true,"prevented":true}');
   assert.equal(run('input.value'), '/history ');
-  run(`input.value = '/h'; menu.hidden = false`);
+  run(`input.value = '/h'; input.selectionStart = input.selectionEnd = input.value.length; menu.hidden = false`);
   assert.equal(run(`key('Escape')`), '{"handled":true,"prevented":true}');
-  assert.equal(run('chatSlashState.hiddenFor'), '/h');
+  assert.equal(run('chatSlashState.hiddenFor'), run('chatSlashInputMatch().key'));
   assert.equal(run('menu.hidden'), true);
   assert.equal(run(`key('Enter')`), '{"handled":false,"prevented":false}');
-  run(`input.value = '/zzz'; chatSlashState.hiddenFor = null; menu.hidden = false`);
+  run(`input.value = '/zzz'; input.selectionStart = input.selectionEnd = input.value.length; chatSlashState.hiddenFor = null; menu.hidden = false`);
   assert.equal(run(`key('Enter')`), '{"handled":false,"prevented":false}');
 });
 

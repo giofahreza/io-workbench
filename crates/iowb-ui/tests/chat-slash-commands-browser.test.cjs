@@ -28,6 +28,18 @@ test('slash commands accept keyboard and touch input above the composer without 
         assert.equal(await menu.locator('[role=option]').count(),2);
         const bounds=await menu.boundingBox();
         assert.ok(bounds.x>=0 && bounds.x+bounds.width<=width+1);
+        const multiline='/status\n/st\n/goal pause /path';
+        const secondLineCaret='/status\n/st'.length;
+        await input.fill(multiline);
+        await input.evaluate((element,caret)=>{
+          element.setSelectionRange(caret,caret);
+          element.dispatchEvent(new Event('input',{bubbles:true}));
+        },secondLineCaret);
+        await menu.waitFor({state:'visible'});
+        assert.deepEqual(await menu.locator('[role=option]').allTextContents().then(labels=>labels.map(label=>label.trim().split(/\s+/)[0])),['/status']);
+        if(width===1280)await input.press('Tab');
+        else await menu.locator('[role=option]').first().tap();
+        assert.equal(await input.inputValue(),'/status\n/status \n/goal pause /path');
         await input.fill('/he');
         if(width===1280)await input.press('Tab');
         else await menu.locator('[role=option]').first().tap();

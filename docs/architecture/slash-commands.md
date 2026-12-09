@@ -7,6 +7,20 @@ beginning of the composer. Commands are available before the first model turn.
 Filter by name, select with a click/tap or Up/Down and Tab/Enter, then send.
 Escape closes suggestions without clearing the draft.
 
+Several commands can be entered in one draft, one command per non-empty line.
+Newlines are the only separators: arguments may contain spaces and `/`, while
+`//` remains literal text. Blank lines are ignored and removed from the command
+list. If the first non-empty line starts with a slash command, every other
+non-empty line must also be a slash command; mixed command and ordinary-text
+drafts are rejected intact. Multiline drafts that start with ordinary text are
+sent as ordinary prompts. Suggestions match the slash prefix on the current
+line and selecting one preserves the rest of the draft.
+
+Batch commands are prepared and dispatched in line order. Prompt commands wait
+for the server to accept the start or queue request before the next line runs.
+If an action fails, its input is cancelled, or a required confirmation is
+declined, the current and remaining unsent lines stay in the composer.
+
 | Command | Behavior |
 | --- | --- |
 | `/help` | Show the current command catalog. |

@@ -521,47 +521,58 @@ function bindForms() {
 
   qs("#chat-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const activeBatchTransport = state.chatSlashBatchTransport || null;
+    const batchTransport = activeBatchTransport?.formSubmitPending ? activeBatchTransport : null;
+    if (activeBatchTransport && !batchTransport) return;
+    if (batchTransport) batchTransport.formSubmitPending = false;
     const followUpOption = state.chatFollowUpOption || null;
     state.chatFollowUpOption = null;
-    const draftContent = qs("#chat-prompt").value.trim();
-    if (await interceptChatSlashCommand(draftContent)) return;
+    const draftContent = batchTransport?.prompt || qs("#chat-prompt").value.trim();
+    if (!batchTransport && await interceptChatSlashCommand(draftContent)) return;
     const recovery = state.chatRecoveryBySession[state.chatSessionId || ""];
     if (chatRecoveryBlocksNormalSend(recovery)) {
       renderChatRecoveryCard(state.chatSessionId);
       showToast("Compact & retry this chat before sending another message.", "danger");
+      failChatSlashBatchTransport(new Error("Compact & retry this chat before sending another message."));
       return;
     }
-    if (selectedChatIsStopping()) return;
+    if (selectedChatIsStopping()) { failChatSlashBatchTransport(new Error("Wait for the current chat to stop before sending a command.")); return; }
     const selectedRun = selectedRunningChatSession();
     if (followUpOption && (!selectedRun || selectedRun.sessionId !== followUpOption.sessionId)) {
       showToast("This chat is no longer running. Send again to continue.", "danger");
+      failChatSlashBatchTransport(new Error("This chat is no longer running. Send again to continue."));
       return;
     }
     if (selectedRun && !followUpOption) {
       openChatSendOptionsMenu();
+      failChatSlashBatchTransport(new Error("Choose how to send the prompt before running the remaining commands."));
       return;
     }
     if (selectedRun && Object.values(state.chatQueuedPrompts || {}).some((entry) =>
       entry.sessionId === selectedRun.sessionId && ["sending", "uncertain"].includes(entry.status)
     )) {
       showToast("The last queue request is not confirmed yet. Wait for its status before retrying.", "danger");
+      failChatSlashBatchTransport(new Error("The last queue request is not confirmed yet. Wait for its status before retrying."));
       return;
     }
     const projectPath = activeProjectPath();
     if (!projectPath) {
       showError(new Error("Select a project before sending chat."));
+      failChatSlashBatchTransport(new Error("Select a project before sending chat."));
       return;
     }
     const cli = chatCliValue();
     if (!cli) {
       showError(new Error("Pick a CLI (Codex, Claude, or Gemini) before sending a prompt."));
+      failChatSlashBatchTransport(new Error("Pick a CLI before sending a command prompt."));
       return;
     }
     const prompt = chatPromptWithImages(draftContent);
-    if (!prompt) return;
+    if (!prompt) { failChatSlashBatchTransport(new Error("Enter a command prompt.")); return; }
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       connectWs();
       showError(new Error("Chat connection is not ready. Reconnecting now."));
+      failChatSlashBatchTransport(new Error("Chat connection is not ready. Reconnecting now."));
       return;
     }
     if (selectedRun) {
@@ -590,6 +601,7 @@ function bindForms() {
       state.chatQueueSubmitting = true;
       state.chatQueuedPrompts ||= {};
       state.chatQueuedPrompts[requestId] = { requestId, sessionId: selectedRun.sessionId, prompt, draft: draftContent, action: "queue", status: "sending" };
+      if (batchTransport) Object.assign(batchTransport, { requestId, sessionId: selectedRun.sessionId, kind: "queue" });
       renderChatQueueStatus();
       updateChatComposerState();
       try {
@@ -599,6 +611,7 @@ function bindForms() {
         delete state.chatQueuedPrompts[requestId];
         state.chatQueueSubmitting = false;
         showError(error);
+        failChatSlashBatchTransport(error);
         renderChatQueueStatus();
       }
       updateChatComposerState();
@@ -691,7 +704,7 @@ function bindForms() {
       renderChatQueueStatus();
     }
     ensureChatPromptHistoryScope(sessionId);
-    rememberChatPrompt(qs("#chat-prompt").value.trim());
+    rememberChatPrompt(draftContent);
     if (sessionId) {
       saveSessionOverrides(sessionId, { cli, model, effort, mode, thinking, fast, sentAt: startedAt });
       rememberSidebarSessionStatus({ sessionId, provider: cli, status: "starting" });
@@ -711,10 +724,11 @@ function bindForms() {
     };
     if (sessionId) message.sessionId = sessionId;
     state.chatSetupAttempt = { sessionId, requestId: message.requestId, draft: draftContent, projectPath, handled: false };
+    if (batchTransport) Object.assign(batchTransport, { requestId: message.requestId, sessionId, kind: "start" });
     // Finish clearing the old draft before sending: a late DELETE must not
     // erase the retry draft saved by a quick server rejection.
-    if (sessionId) await clearRemoteChatPromptDraft(sessionId);
     try {
+      if (sessionId) await clearRemoteChatPromptDraft(sessionId);
       state.ws.send(JSON.stringify(message));
     } catch (error) {
       if (replacement?.session?.id) {
@@ -724,6 +738,7 @@ function bindForms() {
         rememberSidebarSessionStatus({ sessionId: replacement.session.id, provider: cli, status: "completed" });
       }
       showError(error);
+      failChatSlashBatchTransport(error);
       return;
     }
     renderChatProviderPicker();
@@ -732,11 +747,11 @@ function bindForms() {
       renderChatQueueStatus();
       state.preferences.lastChatSessionId = sessionId;
       savePreferences();
-      writeLocalChatPromptDraft("", sessionId);
+      if (!batchTransport) writeLocalChatPromptDraft("", sessionId);
 
     }
     state.pendingChatSessionId = "";
-    clearChatPromptInput();
+    if (!batchTransport) clearChatPromptInput();
     clearChatImages();
     updateChatComposerState();
 
