@@ -84,3 +84,29 @@ async fn chat_command_api_discovers_and_validates_without_creating_sessions() {
     server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn chat_goal_api_requires_a_codex_native_goal_command() {
+    let (root, state) = test_app_state().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/api/chat/commands/goal"))
+        .json(&serde_json::json!({
+            "provider": "claude",
+            "projectPath": root.display().to_string(),
+            "prompt": "/goal build a feature",
+            "commandId": "claude:goal"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(state.storage.list_sessions().unwrap().is_empty());
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}

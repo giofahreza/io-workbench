@@ -17,6 +17,102 @@ impl CodexAppServerClient {
         .await
     }
 
+    pub(crate) async fn start_thread_for_goal(
+        &self,
+        params: Value,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+    ) -> Result<String> {
+        let result = self
+            .request("thread/start", params, launch_options)
+            .await?;
+        result
+            .pointer("/thread/id")
+            .or_else(|| result.get("threadId"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "Codex app-server started a goal thread without returning its id".into(),
+                )
+            })
+    }
+
+    pub(crate) async fn get_thread_goal(
+        &self,
+        thread_id: &str,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+    ) -> Result<Option<Value>> {
+        let result = self
+            .request_with_experimental_api(
+                "thread/goal/get",
+                json!({"threadId": thread_id}),
+                launch_options,
+                true,
+            )
+            .await?;
+        Ok(result
+            .get("goal")
+            .filter(|goal| !goal.is_null())
+            .cloned())
+    }
+
+    pub(crate) async fn set_thread_goal(
+        &self,
+        thread_id: &str,
+        objective: Option<&str>,
+        status: Option<&str>,
+        token_budget: Option<i64>,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+    ) -> Result<Value> {
+        let mut params = json!({"threadId": thread_id});
+        if let Some(objective) = objective {
+            params["objective"] = json!(objective);
+        }
+        if let Some(status) = status {
+            params["status"] = json!(status);
+        }
+        if let Some(token_budget) = token_budget {
+            params["tokenBudget"] = json!(token_budget);
+        }
+        let result = self
+            .request_with_experimental_api(
+                "thread/goal/set",
+                params,
+                launch_options,
+                true,
+            )
+            .await?;
+        result.get("goal").cloned().ok_or_else(|| {
+            CoreError::InvalidInput(
+                "Codex app-server updated a goal without returning its state".into(),
+            )
+        })
+    }
+
+    pub(crate) async fn clear_thread_goal(
+        &self,
+        thread_id: &str,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+    ) -> Result<bool> {
+        let result = self
+            .request_with_experimental_api(
+                "thread/goal/clear",
+                json!({"threadId": thread_id}),
+                launch_options,
+                true,
+            )
+            .await?;
+        result
+            .get("cleared")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "Codex app-server cleared a goal without confirming the result".into(),
+                )
+            })
+    }
+
     pub(crate) fn new(command: impl Into<OsString>, request_timeout: Duration) -> Self {
         Self {
             command: command.into(),
@@ -518,6 +614,17 @@ impl CodexAppServerClient {
         params: Value,
         launch_options: Option<&CodexAppServerLaunchOptions>,
     ) -> Result<Value> {
+        self.request_with_experimental_api(method, params, launch_options, false)
+            .await
+    }
+
+    async fn request_with_experimental_api(
+        &self,
+        method: &str,
+        params: Value,
+        launch_options: Option<&CodexAppServerLaunchOptions>,
+        experimental_api: bool,
+    ) -> Result<Value> {
         let method = method.to_string();
         let launch_options = launch_options.cloned().unwrap_or_default();
         let (mut connection, mut stdin, mut lines) =
@@ -537,6 +644,7 @@ impl CodexAppServerClient {
                             "version": env!("CARGO_PKG_VERSION"),
                         },
                         "capabilities": {
+                            "experimentalApi": experimental_api,
                             "optOutNotificationMethods": ["thread/started"],
                         },
                     },

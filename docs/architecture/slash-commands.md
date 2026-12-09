@@ -15,6 +15,7 @@ Escape closes suggestions without clearing the draft.
 | `/new`, `/clear` | Start an empty chat in the same project; retain the original session and its messages. |
 | `/compact` | Request native context compaction in an idle chat with history; retain visible messages. |
 | `/mcp` | Show MCP server status: Claude's servers as reported by its last turn, Codex's from the app-server. |
+| `/goal [objective]`, `/goal edit`, `/goal pause`, `/goal resume`, `/goal clear` | Manage a Codex thread's native goal without sending a model turn. Claude's `/goal` remains a native CLI command. |
 | `/skill-name arguments` | Invoke a discovered provider skill or Claude custom command. |
 | `/plugin:command arguments` | Invoke a discovered, enabled Claude plugin command. |
 | `/mcp__server__prompt arguments` | Invoke an MCP prompt; always forwarded to the Claude CLI. |
@@ -53,8 +54,9 @@ synthetic first prompt, expand command bodies, or execute shell hooks.
   unavailable, show bounded filesystem discovery as provisional. The live
   app-server receives a typed skill input whose path comes from native
   discovery, never from the client. The CLI fallback receives `$skill-name`.
-- App actions are reserved and handled by clients. `/compact` is also reserved
-  and cannot be shadowed by a same-named extension.
+- App actions are reserved and handled by clients. `/compact` and Codex
+  `/goal` cannot be shadowed by same-named extensions. Claude `/goal` remains
+  a provider prompt and is forwarded unchanged to the Claude CLI.
 
 Cache scope includes user, effective provider, runtime, project, session,
 model, and CLI configuration environment. Catalogs expire after 15 seconds;
@@ -76,6 +78,11 @@ GET /api/chat/commands?provider=claude&projectPath=/workspace/project
 POST /api/chat/commands/prepare
 {"provider":"claude","projectPath":"/workspace/project",
  "sessionId":"...","prompt":"/fixture-check file.txt","commandId":"..."}
+
+POST /api/chat/commands/goal
+{"provider":"codex","projectPath":"/workspace/project",
+ "sessionId":"...","prompt":"/goal review this project",
+ "commandId":"codex:goal","effort":"high","mode":"accept-edits"}
 ```
 
 The catalog contains descriptors, a revision, discovery warnings and
@@ -86,9 +93,18 @@ optional; when present, preparation verifies it against server discovery.
 
 Preparation returns `{action, prompt, command, message?}` and does not execute
 a turn. Supported actions are `prompt`, `help`, `model`, `new`, `status`,
-`compact`, and `mcp`; for `mcp` the server fills `message` with the status text.
-Clients handle the other app actions locally. Native prompts use the existing
-`start_session` WebSocket command; Codex compaction uses the existing
+`compact`, `mcp`, and the Codex-only `goal` action. Goal input and replacement
+confirmation are collected by the client and sent to the dedicated goal
+endpoint. The server validates command identity, provider, project, session,
+runtime, and objective length before using the Codex app-server's
+`thread/start`, `thread/goal/get`, `thread/goal/set`, and
+`thread/goal/clear` methods. A new goal creates and saves an inactive Workbench
+session linked to the native thread; it does not create a chat turn. Editing
+and replacement confirmation carry the goal's `updatedAt` value so stale
+dialogs cannot overwrite a newer goal. Clients keep the composer draft when a
+dialog is cancelled or the request fails. For `mcp` the server fills `message`
+with status text. Clients handle the other app actions locally. Native prompts
+use the existing `start_session` WebSocket command; Codex compaction uses the existing
 `POST /api/sessions/{sessionId}/compact` endpoint and its request-id/recovery
 flow. Normal turn execution revalidates slash input before creating durable
 session/run/message side effects, so older or modified clients cannot bypass
@@ -107,11 +123,14 @@ flowchart TD
     G -->|Unknown, unavailable, stale| H[Keep draft and report error]
     G -->|App action| I[Client help, model, status or fresh chat]
     G -->|Codex compact| J[Existing native compaction endpoint]
-    G -->|Native prompt| K[Existing start_session flow]
-    K --> L[Revalidate before durable writes]
-    L --> M[Claude slash prompt or Codex typed skill/expanded prompt]
-    M --> N[Existing streaming and history persistence]
-    J --> N
+    G -->|Codex goal| K[Native thread goal endpoint]
+    K --> L[Read or update native goal without a turn]
+    L --> M[Return goal state and preserve draft on cancel or error]
+    G -->|Native prompt| N[Existing start_session flow]
+    N --> O[Revalidate before durable writes]
+    O --> P[Claude slash prompt or Codex typed skill/expanded prompt]
+    P --> Q[Existing streaming and history persistence]
+    J --> Q
 ```
 
 ## Verification
@@ -163,3 +182,32 @@ exercised manually.
 
 The repository-wide line-limit check still reports pre-existing oversized
 files outside the new command modules; these are not refactored in this change.
+
+### Validation on 2026-12-09 — Codex goals
+
+The focused checks for this change passed:
+
+- `cargo test -p iowb-core -p iowb-server -p iowb-protocol -p iowb-tui`
+- `cargo test -p iowb-core codex_goal_lifecycle_uses_native_app_server_and_preserves_thread_settings -- --nocapture`
+- `cargo test -p iowb-core claude_goal_command_reaches_the_native_cli_unchanged -- --nocapture`
+- `node --test crates/iowb-ui/tests/chat-slash-commands.test.cjs` (15 tests)
+- `gradle :shared:jvmTest --tests 'io.workbench.mobile.shared.ChatCommandsTest'`
+- `gradle :webHarness:compileKotlinJs`
+- `gradle :androidApp:assembleDebug -Piowb.release.versionCode=100062 -Piowb.release.versionName=0.1.96-goal-support`
+
+The Codex lifecycle fixture runs an isolated fake app-server through goal
+creation, view, edit, pause, resume, replacement, stale-version rejection and
+clear; it makes no model request. The Claude regression test runs a fake CLI
+and verifies `/goal review this project` arrives unchanged. The static web
+slash-command tests exercise goal input, replacement cancellation, session
+adoption, failure handling and draft retention. The Android emulator installed
+and launched the new build, but the native goal composer was not driven through
+an isolated server session.
+
+The broader `gradle :shared:jvmTest` run completed 597 tests and failed 21 in
+`MobileControllerChatTest`, `MobileControllerRecoveryTest`, and
+`MobileControllerStateTest`. The focused `ChatCommandsTest` passed. The ARM64
+debug APK was built as version code `100062`; its signing certificate SHA-256
+matches the required debug key. The uploaded ARM64 APK is 11,463,441 bytes,
+and its MD5 matches the Gofile upload response. Android delivery: [download the
+ARM64 APK](https://gofile.io/d/Ff1i1HwX).

@@ -323,6 +323,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chat/models", get(chat_provider_models))
         .route("/api/chat/commands", get(chat_commands_catalog))
         .route("/api/chat/commands/prepare", post(prepare_chat_command))
+        .route("/api/chat/commands/goal", post(execute_chat_goal_command))
         .route(
             "/api/settings/api-keys",
             get(list_api_keys).post(create_api_key),

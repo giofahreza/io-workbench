@@ -58,3 +58,20 @@ async fn prepare_chat_command(
         state.prepare_chat_command(&request, &user.0.id).await?,
     ))
 }
+
+async fn execute_chat_goal_command(
+    State(state): State<AppState>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Json(mut request): Json<iowb_protocol::ChatGoalCommandRequest>,
+) -> Result<Json<iowb_protocol::ChatGoalCommandResponse>> {
+    if request.prompt.len() > 256 * 1024 {
+        return Err(ServerError::new(
+            StatusCode::BAD_REQUEST,
+            "goal command input is too large",
+        ));
+    }
+    resolve_command_context(&state, &user.0.id, &mut request.context).await?;
+    Ok(Json(
+        state.chat_goal_command(&request, &user.0.id).await?,
+    ))
+}

@@ -173,6 +173,17 @@ impl AppState {
             } else {
                 false
             };
+            if native && provider == Provider::Codex {
+                let mut goal = descriptor(
+                    "goal",
+                    "Set, view, edit, pause, resume, or clear the current task goal",
+                    ChatCommandKind::NativeOperation,
+                    "codex",
+                    ChatCommandAction::Goal,
+                );
+                goal.argument_hint = "[<objective>|edit|pause|resume|clear]".into();
+                commands.insert("goal".into(), goal);
+            }
             if native && matches!(provider, Provider::Codex | Provider::Claude) {
                 commands.insert(
                     "compact".into(),
@@ -224,7 +235,10 @@ impl AppState {
             {
                 command.available = false;
                 command.reason = Some("Open a chat with history before compacting.".into());
-            } else if busy && command.kind != ChatCommandKind::AppAction {
+            } else if busy
+                && command.kind != ChatCommandKind::AppAction
+                && command.action != ChatCommandAction::Goal
+            {
                 command.available = false;
                 command.reason = Some("Wait for the active response to finish.".into());
             }
@@ -246,6 +260,19 @@ impl AppState {
             .map_err(|error| CoreError::InvalidInput(error.to_string()))?;
         let extensions_revision = extension_revision(&extensions);
         commands.extend(extensions);
+        // Claude Code's native /goal is supported in both interactive and
+        // headless sessions. Keep it provisional until system/init confirms
+        // the command for this particular runtime and workspace trust state.
+        let mut goal = descriptor(
+            "goal",
+            "Set, view, or clear Claude Code's persistent task goal",
+            ChatCommandKind::NativeOperation,
+            "claude",
+            ChatCommandAction::Prompt,
+        );
+        goal.argument_hint = "[condition|clear]".into();
+        goal.verified = false;
+        commands.insert("goal".into(), goal);
         let metadata = context
             .session_id
             .as_deref()
@@ -498,7 +525,10 @@ impl AppState {
                     .unwrap_or_else(|| "command unavailable".into()),
             ));
         }
-        if command.action != ChatCommandAction::Prompt && !arguments.trim().is_empty() {
+        if command.action != ChatCommandAction::Prompt
+            && command.action != ChatCommandAction::Goal
+            && !arguments.trim().is_empty()
+        {
             return Err(CoreError::InvalidInput(format!(
                 "/{} does not accept arguments",
                 command.name

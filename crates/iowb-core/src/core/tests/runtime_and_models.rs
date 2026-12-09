@@ -927,11 +927,106 @@ async fn claude_streaming_cli_delivers_and_acknowledges_active_steer() {
 #[test]
 fn claude_and_gemini_keep_native_slash_commands_unchanged() {
     for provider in [Provider::Claude, Provider::Gemini] {
-        assert_eq!(
-            resolve_cli_slash_prompt(provider, "/compact preserve decisions").unwrap(),
-            "/compact preserve decisions"
-        );
+        for prompt in ["/compact preserve decisions", "/goal review this project"] {
+            assert_eq!(resolve_cli_slash_prompt(provider, prompt).unwrap(), prompt);
+        }
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn claude_goal_command_reaches_the_native_cli_unchanged() {
+    let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
+    use std::os::unix::fs::PermissionsExt;
+
+    let (state, root, project) = temporary_app_state("claude-goal-command").await;
+    let script = root.join("fake-claude.sh");
+    let input_log = root.join("claude-input.ndjson");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'Claude Code v2.1.335'; exit 0; fi\n\
+             IFS= read -r initial || exit 2\n\
+             printf '%s\\n' \"$initial\" > \"{}\"\n\
+             initial_uuid=$(printf '%s\\n' \"$initial\" | sed -E 's/.*\\\"uuid\\\":\\\"([^\\\"]+)\\\".*/\\1/')\n\
+             printf '{{\"type\":\"user\",\"uuid\":\"%s\",\"isReplay\":true,\"message\":{{\"role\":\"user\",\"content\":[]}}}}\\n' \"$initial_uuid\"\n\
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"Fake CLI completed\",\"queued_turn_count\":0}}\\n'\n",
+            input_log.display(),
+        ),
+    )
+    .expect("fake Claude script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake Claude executable");
+
+    let keys = [
+        "IO_WORKBENCH_CLAUDE_COMMAND",
+        "IO_WORKBENCH_CLAUDE_ARGS_JSON",
+        "IO_WORKBENCH_AGENT_ARGS_JSON",
+    ];
+    let previous = keys.map(|key| (key, std::env::var_os(key)));
+    unsafe {
+        std::env::set_var("IO_WORKBENCH_CLAUDE_COMMAND", &script);
+        std::env::remove_var("IO_WORKBENCH_CLAUDE_ARGS_JSON");
+        std::env::remove_var("IO_WORKBENCH_AGENT_ARGS_JSON");
+    }
+
+    let prompt = "/goal review this project";
+    let session = state
+        .start_agent_session(
+            Provider::Claude,
+            project.display().to_string(),
+            prompt,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ChatRuntime::NativeCli,
+            None,
+            Some("user-1".to_string()),
+        )
+        .await
+        .expect("Claude session starts");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !state.sessions.get(&session.id).await.unwrap().active {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fake Claude turn finishes");
+
+    let input: Value = std::fs::read_to_string(&input_log)
+        .expect("fake CLI captured its input")
+        .lines()
+        .next()
+        .and_then(|line| serde_json::from_str(line).ok())
+        .expect("Claude receives a streaming input message");
+    assert_eq!(input["message"]["content"], prompt);
+    let messages = state
+        .sessions
+        .messages(&session.id)
+        .expect("session messages");
+    assert!(
+        messages
+            .iter()
+            .any(|message| { message.role == MessageRole::User && message.content == prompt })
+    );
+
+    unsafe {
+        for (key, value) in previous {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

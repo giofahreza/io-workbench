@@ -691,3 +691,223 @@ async fn chat_commands_codex_mcp_reports_runtime_status() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_goal_lifecycle_uses_native_app_server_and_preserves_thread_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut state, root, project) = temporary_app_state("commands-codex-goal").await;
+    let script = root.join("fake-codex-goal.js");
+    let log = root.join("goal-requests.jsonl");
+    let goal_file = root.join("goal.json");
+    let script_contents = r###"#!/usr/bin/env node
+const fs = require('fs');
+const readline = require('readline');
+const log = '@LOG@';
+const goalFile = '@GOAL@';
+if (process.argv.includes('daemon')) {
+  process.stderr.write("unrecognized subcommand 'daemon'\n");
+  process.exit(1);
+}
+const input = readline.createInterface({ input: process.stdin });
+const send = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + '\n');
+input.on('line', (line) => {
+  const request = JSON.parse(line);
+  fs.appendFileSync(log, JSON.stringify(request) + '\n');
+  if (request.method === 'initialize') return send(request.id, { userAgent: 'goal-fixture' });
+  if (request.method === 'initialized') return;
+  if (request.method === 'skills/list') return send(request.id, { data: [{ skills: [], errors: [] }] });
+  if (request.method === 'thread/start') return send(request.id, { thread: { id: 'goal-thread' } });
+  if (request.method === 'thread/goal/get') {
+    let goal = null;
+    try { goal = JSON.parse(fs.readFileSync(goalFile, 'utf8')); } catch {}
+    return send(request.id, { goal });
+  }
+  if (request.method === 'thread/goal/set') {
+    let previous = null;
+    try { previous = JSON.parse(fs.readFileSync(goalFile, 'utf8')); } catch {}
+    const goal = {
+      threadId: request.params.threadId,
+      objective: request.params.objective ?? previous?.objective ?? '',
+      status: request.params.status ?? previous?.status ?? 'active',
+      tokenBudget: null,
+      tokensUsed: previous?.tokensUsed ?? 0,
+      timeUsedSeconds: previous?.timeUsedSeconds ?? 0,
+      createdAt: previous?.createdAt ?? 1000,
+      updatedAt: (previous?.updatedAt ?? 1000) + 1,
+    };
+    fs.writeFileSync(goalFile, JSON.stringify(goal));
+    return send(request.id, { goal });
+  }
+  if (request.method === 'thread/goal/clear') {
+    let cleared = false;
+    try { fs.unlinkSync(goalFile); cleared = true; } catch {}
+    return send(request.id, { cleared });
+  }
+  throw new Error('Unexpected app-server method: ' + request.method);
+});
+input.on('close', () => process.exit(0));
+"###
+        .replace("@LOG@", &log.display().to_string())
+        .replace("@GOAL@", &goal_file.display().to_string());
+    std::fs::write(&script, script_contents).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    state.codex_app_server = CodexAppServerClient::new(script.as_os_str(), Duration::from_secs(2));
+
+    let mut context = command_context(&project, None);
+    context.provider = Provider::Codex;
+    context.runtime = ChatRuntime::NativeCli;
+    context.model = Some("gpt-5.3-codex".into());
+    let request = |context: &iowb_protocol::ChatCommandContext, prompt: &str| {
+        iowb_protocol::ChatGoalCommandRequest {
+            context: context.clone(),
+            prompt: prompt.into(),
+            command_id: Some("codex:goal".into()),
+            effort: Some("high".into()),
+            mode: Some("accept-edits".into()),
+            thinking: Some(false),
+            fast: Some(true),
+            edited_objective: None,
+            expected_goal_updated_at: None,
+            confirm_replace: false,
+        }
+    };
+
+    let created = state
+        .chat_goal_command(&request(&context, "/goal review the project"), "user-1")
+        .await
+        .unwrap();
+    let session_id = created.session_id.clone().expect("created workbench session");
+    assert!(created.message.as_deref().unwrap().contains("review the project"));
+    let session = state.sessions.get(&session_id).await.unwrap();
+    assert_eq!(session.native_session_id.as_deref(), Some("goal-thread"));
+    assert_eq!(session.runtime, Some(ChatRuntime::NativeCli));
+    assert_eq!(session.mode.as_deref(), Some("accept-edits"));
+    assert_eq!(session.effort.as_deref(), Some("high"));
+    assert_eq!(session.fast, Some(true));
+    assert!(!session.active);
+
+    let start_request = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|request| request["method"] == "thread/start")
+        .expect("thread/start request");
+    assert_eq!(start_request["params"]["model"], "gpt-5.3-codex");
+    assert_eq!(start_request["params"]["sandbox"], "workspace-write");
+    assert_eq!(start_request["params"]["serviceTier"], "fast");
+    assert_eq!(start_request["params"]["config"]["model_reasoning_effort"], "high");
+    assert_eq!(
+        start_request["params"]["config"]["sandbox_workspace_write"]["network_access"],
+        false
+    );
+
+    let mut session_context = context.clone();
+    session_context.session_id = Some(session_id.clone());
+    let viewed = state
+        .chat_goal_command(&request(&session_context, "/goal"), "user-1")
+        .await
+        .unwrap();
+    assert!(viewed.message.as_deref().unwrap().contains("review the project"));
+    let edit_prompt = state
+        .chat_goal_command(&request(&session_context, "/goal edit"), "user-1")
+        .await
+        .unwrap();
+    assert!(edit_prompt.input_required);
+    let old_version = edit_prompt.expected_goal_updated_at.unwrap();
+    let mut changed_goal: Value = serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
+    changed_goal["updatedAt"] = json!(old_version + 10);
+    std::fs::write(&goal_file, serde_json::to_vec(&changed_goal).unwrap()).unwrap();
+    let mut stale_edit = request(&session_context, "/goal edit");
+    stale_edit.edited_objective = Some("edited objective".into());
+    stale_edit.expected_goal_updated_at = Some(old_version);
+    assert!(matches!(
+        state.chat_goal_command(&stale_edit, "user-1").await,
+        Err(CoreError::Conflict(_))
+    ));
+    let fresh_edit_prompt = state
+        .chat_goal_command(&request(&session_context, "/goal edit"), "user-1")
+        .await
+        .unwrap();
+    let mut successful_edit = request(&session_context, "/goal edit");
+    successful_edit.edited_objective = Some("edited objective".into());
+    successful_edit.expected_goal_updated_at = fresh_edit_prompt.expected_goal_updated_at;
+    let edited = state
+        .chat_goal_command(&successful_edit, "user-1")
+        .await
+        .unwrap();
+    assert!(edited.message.as_deref().unwrap().contains("edited objective"));
+
+    let paused = state
+        .chat_goal_command(&request(&session_context, "/goal pause"), "user-1")
+        .await
+        .unwrap();
+    assert!(paused.message.as_deref().unwrap().contains("Goal paused"));
+    let resumed = state
+        .chat_goal_command(&request(&session_context, "/goal resume"), "user-1")
+        .await
+        .unwrap();
+    assert!(resumed.message.as_deref().unwrap().contains("Goal active"));
+
+    let replacement_prompt = state
+        .chat_goal_command(&request(&session_context, "/goal new objective"), "user-1")
+        .await
+        .unwrap();
+    assert!(replacement_prompt.confirmation_required);
+    let mut replacement_request = request(&session_context, "/goal new objective");
+    replacement_request.confirm_replace = true;
+    replacement_request.expected_goal_updated_at = replacement_prompt.expected_goal_updated_at;
+    let replaced = state
+        .chat_goal_command(&replacement_request, "user-1")
+        .await
+        .unwrap();
+    assert!(replaced.message.as_deref().unwrap().contains("new objective"));
+
+    let stale_replacement = state
+        .chat_goal_command(&request(&session_context, "/goal stale replacement"), "user-1")
+        .await
+        .unwrap();
+    assert!(stale_replacement.confirmation_required);
+    let mut changed_goal: Value = serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
+    changed_goal["updatedAt"] = json!(stale_replacement.expected_goal_updated_at.unwrap() + 1);
+    std::fs::write(&goal_file, serde_json::to_vec(&changed_goal).unwrap()).unwrap();
+    let mut stale_confirmation = request(&session_context, "/goal stale replacement");
+    stale_confirmation.confirm_replace = true;
+    stale_confirmation.expected_goal_updated_at = stale_replacement.expected_goal_updated_at;
+    assert!(matches!(
+        state.chat_goal_command(&stale_confirmation, "user-1").await,
+        Err(CoreError::Conflict(_))
+    ));
+
+    let cleared = state
+        .chat_goal_command(&request(&session_context, "/goal clear"), "user-1")
+        .await
+        .unwrap();
+    assert_eq!(cleared.message.as_deref(), Some("Goal cleared."));
+    let empty = state
+        .chat_goal_command(&request(&session_context, "/goal"), "user-1")
+        .await
+        .unwrap();
+    assert!(empty.input_required);
+
+    let oversized = request(&session_context, &format!("/goal {}", "💡".repeat(4_001)));
+    assert!(matches!(
+        state.chat_goal_command(&oversized, "user-1").await,
+        Err(CoreError::InvalidInput(message)) if message.contains("4,000")
+    ));
+
+    let requests = std::fs::read_to_string(&log).unwrap();
+    assert!(requests.lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .is_ok_and(|request| request["method"] == "thread/goal/set" &&
+                request["params"]["objective"] == "review the project")
+    }));
+    assert!(requests.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|request| {
+            request["method"] == "initialize"
+                && request["params"]["capabilities"]["experimentalApi"] == true
+        })
+    }));
+    std::fs::remove_dir_all(root).unwrap();
+}

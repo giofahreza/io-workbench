@@ -81,6 +81,61 @@ function handleChatSlashKeydown(event) {
   return true;
 }
 
+async function submitChatGoalCommand(prompt, commandId, context, payload = {}) {
+  return api("/api/chat/commands/goal", {
+    method: "POST",
+    body: JSON.stringify({
+      ...context,
+      prompt,
+      commandId,
+      effort: chatEffortValue(),
+      mode: chatModeValue(),
+      thinking: Boolean(state.preferences.chatThinking),
+      fast: chatFastValue(),
+      ...payload,
+    }),
+  });
+}
+
+async function runChatGoalCommand(prompt, commandId, context, unchanged) {
+  let operationPrompt = prompt;
+  let result = await submitChatGoalCommand(operationPrompt, commandId, context);
+  if (!unchanged()) return;
+
+  if (result.inputRequired) {
+    const objective = window.prompt(result.message || "Enter a goal objective.", result.inputValue || "");
+    if (objective == null) return;
+    const cleaned = objective.trim();
+    const editing = prompt.trim() !== "/goal";
+    operationPrompt = editing ? prompt : `/goal ${cleaned}`;
+    result = await submitChatGoalCommand(operationPrompt, commandId, context, editing
+      ? {
+          editedObjective: cleaned,
+          expectedGoalUpdatedAt: result.expectedGoalUpdatedAt,
+        }
+      : {});
+    if (!unchanged()) return;
+  }
+
+  if (result.confirmationRequired) {
+    if (!window.confirm(result.message || "Replace the current unfinished goal?")) return;
+    result = await submitChatGoalCommand(operationPrompt, commandId, context, {
+      confirmReplace: true,
+      expectedGoalUpdatedAt: result.expectedGoalUpdatedAt,
+    });
+    if (!unchanged()) return;
+  }
+  if (result.inputRequired || result.confirmationRequired) {
+    throw new Error("The goal operation needs another input step. Run /goal again.");
+  }
+
+  if (result.sessionId && result.sessionId !== context.sessionId) {
+    await pickChatSession(result.sessionId, activeProjectPath());
+  }
+  window.alert(result.message || "Goal updated.");
+  return true;
+}
+
 function bindChatSlashCommands() {
   const input = qs("#chat-prompt");
   input?.addEventListener("input", () => {
@@ -115,6 +170,12 @@ async function interceptChatSlashCommand(prompt) {
       picker?.click();
     } else if (prepared.action === "new") await startNewChatForProject(activeProjectPath());
     else if (prepared.action === "compact") await compactChatSessionContext(state.chatSessionId);
+    else if (prepared.action === "goal") {
+      const completed = await runChatGoalCommand(prompt, prepared.command?.id, chatSlashContext(), unchanged);
+      if (completed && qs("#chat-prompt")?.value.trim() === prompt) clearChatPromptInput();
+      renderChatSlashSuggestions();
+      return true;
+    }
     else if (prepared.action === "help") {
       const catalog = await loadChatSlashCatalog(true);
       if (!unchanged()) return true;

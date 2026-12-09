@@ -1,6 +1,8 @@
 // Core runtime state, sessions, provider execution, and recovery are split
 // by responsibility below while remaining one private module namespace.
 mod chat_commands;
+#[path = "core/chat_goals.rs"]
+mod chat_goals;
 pub mod claude_approval;
 pub mod claude_bridge;
 mod codex_app_server;

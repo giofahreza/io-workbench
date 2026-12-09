@@ -231,6 +231,9 @@ impl App {
                     });
                 });
             }
+            ChatCommandAction::Goal => {
+                self.notify("Codex goal controls are available in the web and Android clients.");
+            }
         }
     }
 

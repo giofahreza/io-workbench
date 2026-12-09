@@ -8,11 +8,16 @@ function fixture() {
   const context = vm.createContext({ console, URLSearchParams, Event });
   vm.runInContext(readFileSync(join(__dirname, '../static/app/chat/slash-commands.js'), 'utf8'), context);
   vm.runInContext(`
-    const state = { chatSessionId: 'session-1', chatImages: [] };
+    const state = { chatSessionId: 'session-1', chatImages: [], preferences: { chatThinking: false } };
     const input = { value: '', focus() {}, setAttribute() {}, dispatchEvent() {} };
     const menu = { hidden: true, replaceChildren() {}, append() {} };
     const document = { createElement: () => ({ setAttribute() {}, addEventListener() {} }) };
-    const window = { alert: (message) => actions.push('alert:' + message) };
+    const promptAnswers = [], confirmationAnswers = [];
+    const window = {
+      alert: (message) => actions.push('alert:' + message),
+      prompt: (message, value) => { actions.push('prompt:' + message); return promptAnswers.shift() ?? null; },
+      confirm: (message) => { actions.push('confirm:' + message); return confirmationAnswers.shift() ?? false; },
+    };
     const setChatPromptValue = (value) => { input.value = value; };
     const requests = [], errors = [], actions = [];
     let project = '/project', model = 'sonnet', provider = 'claude';
@@ -22,6 +27,9 @@ function fixture() {
       : selector === '#chat-slash-commands' ? menu : null;
     const chatCliValue = () => provider;
     const chatModelValue = () => model;
+    const chatEffortValue = () => 'high';
+    const chatModeValue = () => 'accept-edits';
+    const chatFastValue = () => true;
     const activeProjectPath = () => project;
     const stagedChatEdit = () => null;
     const api = (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }));
@@ -32,6 +40,7 @@ function fixture() {
     const togglePromptConfigPanel = (open) => actions.push('models:' + open);
     const startNewChatForProject = async () => { actions.push('new'); state.chatSessionId = 'local-new'; };
     const compactChatSessionContext = async () => actions.push('compact');
+    const pickChatSession = async (id) => { actions.push('pick:' + id); state.chatSessionId = id; };
   `, context);
   return (source) => vm.runInContext(source, context);
 }
@@ -195,6 +204,60 @@ test('mcp shows the server message and clears the draft', async () => {
   assert.equal(await pending, true);
   assert.equal(run(`actions.includes('alert:github — connected')`), true);
   assert.equal(run('input.value'), '');
+});
+
+test('Codex goal input dispatches to the native endpoint and adopts the created session', async () => {
+  const run = fixture();
+  run(`input.value = '/goal'; provider = 'codex'; promptAnswers.push('review this project')`);
+  const pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(run('requests.length'), 2);
+  assert.equal(run('requests[1].url'), '/api/chat/commands/goal');
+  run(`requests[1].resolve({ inputRequired: true, inputValue: '', message: 'Enter an objective.' })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(run('requests.length'), 3);
+  assert.equal(run('requests[2].url'), '/api/chat/commands/goal');
+  assert.equal(run(`JSON.parse(requests[2].options.body).prompt`), '/goal review this project');
+  assert.equal(run(`JSON.parse(requests[2].options.body).mode`), 'accept-edits');
+  run(`requests[2].resolve({ message: 'Goal active', sessionId: 'session-2' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('state.chatSessionId'), 'session-2');
+  assert.equal(run('input.value'), '');
+  assert.equal(run(`actions.includes('alert:Goal active')`), true);
+  assert.equal(run(`requests.some((request) => request.url === '/api/chat/commands/prepare' && request.options.body.includes('start_session'))`), false);
+});
+
+test('goal input and replacement cancellation preserve the composer draft', async () => {
+  const run = fixture();
+  run(`input.value = '/goal'; provider = 'codex'`);
+  let pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[1].resolve({ inputRequired: true, message: 'Enter an objective.' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '/goal');
+
+  run(`input.value = '/goal replacement'; confirmationAnswers.push(false)`);
+  pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[2].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[3].resolve({ confirmationRequired: true, message: 'Replace?', expectedGoalUpdatedAt: 123 })`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '/goal replacement');
+  assert.equal(run('requests.length'), 4);
+});
+
+test('failed goal operations preserve the command draft and report the error', async () => {
+  const run = fixture();
+  run(`input.value = '/goal objective'; provider = 'codex'`);
+  const pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[1].reject(new Error('Codex app-server failed'))`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '/goal objective');
+  assert.equal(run('errors[0]'), 'Codex app-server failed');
 });
 
 test('new and clear switch to a local draft without deleting server history', async () => {
