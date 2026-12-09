@@ -22,6 +22,9 @@ include!("core/runtime_and_auth_utils.rs");
 
 #[cfg(test)]
 mod tests {
+    // Agent command settings are process-wide; tests that replace them must not overlap.
+    static ENVIRONMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     include!("core/tests/fixtures_and_sessions.rs");
     include!("core/tests/normalizers.rs");
     include!("core/tests/canonical_final_output.rs");

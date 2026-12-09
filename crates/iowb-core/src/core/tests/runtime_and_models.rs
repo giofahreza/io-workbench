@@ -803,6 +803,7 @@ fn claude_stream_input_uses_human_origin_and_now_priority_for_steering() {
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn claude_streaming_cli_delivers_and_acknowledges_active_steer() {
+    let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
     use std::os::unix::fs::PermissionsExt;
 
     let (state, root, project) = temporary_app_state("claude-steering-runtime").await;

@@ -942,6 +942,7 @@
 
     #[test]
     fn auth_required_env_defaults_secure_but_allows_explicit_opt_out() {
+        let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
         const KEY: &str = "IOWB_TEST_AUTH_REQUIRED_DEFAULT";
         unsafe {
             std::env::remove_var(KEY);
@@ -960,6 +961,7 @@
 
     #[tokio::test(flavor = "current_thread")]
     async fn configured_agent_runtime_persists_assistant_output() {
+        let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
         let root = std::env::temp_dir().join(format!("iowb-agent-test-{}", Uuid::new_v4()));
         let project = root.join("project");
         let config_dir = root.join("config");
@@ -1089,6 +1091,7 @@
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn durable_recovery_resumes_native_session_without_duplicate_user_message() {
+        let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
         let root = std::env::temp_dir().join(format!("iowb-recovery-test-{}", Uuid::new_v4()));
         let project = root.join("project");
         let config_dir = root.join("config");
