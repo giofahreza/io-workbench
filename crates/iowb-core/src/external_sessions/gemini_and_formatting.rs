@@ -242,7 +242,7 @@ fn omit_inline_data_urls(value: &str) -> String {
     let mut output: Option<String> = None;
     while let Some(relative_start) = value[cursor..].find("data:") {
         let start = cursor + relative_start;
-        let header_end_limit = (start + 160).min(value.len());
+        let header_end_limit = floor_char_boundary(value, (start + 160).min(value.len()));
         let header = &value[start..header_end_limit];
         let Some(marker_offset) = header.find(";base64,") else {
             cursor = start + "data:".len();

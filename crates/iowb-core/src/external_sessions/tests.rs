@@ -369,6 +369,24 @@
     }
 
     #[test]
+    fn omits_inline_data_when_lookahead_ends_inside_a_unicode_character() {
+        let valid_inline_data = format!(
+            "data:image/png;base64,{}•tail",
+            "A".repeat(136),
+        );
+        assert_eq!(
+            omit_inline_data_urls(&valid_inline_data),
+            "[inline image/png omitted: 136 encoded bytes]•tail",
+        );
+
+        let invalid_candidate = format!("data:{}•tail", "x".repeat(153));
+        assert_eq!(
+            omit_inline_data_urls(&invalid_candidate),
+            invalid_candidate,
+        );
+    }
+
+    #[test]
     fn omits_inline_tool_data_and_bounds_external_tool_output() {
         let root = std::env::temp_dir().join(format!("iowb-external-{}", Uuid::new_v4()));
         let project = root.join("project");
