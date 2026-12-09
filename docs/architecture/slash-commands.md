@@ -15,7 +15,7 @@ Escape closes suggestions without clearing the draft.
 | `/new`, `/clear` | Start an empty chat in the same project; retain the original session and its messages. |
 | `/compact` | Request native context compaction in an idle chat with history; retain visible messages. |
 | `/mcp` | Show MCP server status: Claude's servers as reported by its last turn, Codex's from the app-server. |
-| `/goal [objective]`, `/goal edit`, `/goal pause`, `/goal resume`, `/goal clear` | Manage a Codex thread's native goal without sending a model turn. Claude's `/goal` remains a native CLI command. |
+| `/goal [objective]`, `/goal edit`, `/goal pause`, `/goal resume`, `/goal clear` | Manage a Codex thread's native goal through the app-server API. Workbench does not send an ordinary prompt or call `turn/start`; activating a goal may start Codex-owned execution. Claude's `/goal` remains a native CLI command. |
 | `/skill-name arguments` | Invoke a discovered provider skill or Claude custom command. |
 | `/plugin:command arguments` | Invoke a discovered, enabled Claude plugin command. |
 | `/mcp__server__prompt arguments` | Invoke an MCP prompt; always forwarded to the Claude CLI. |
@@ -99,11 +99,14 @@ endpoint. The server validates command identity, provider, project, session,
 runtime, and objective length before using the Codex app-server's
 `thread/start`, `thread/goal/get`, `thread/goal/set`, and
 `thread/goal/clear` methods. A new goal creates and saves an inactive Workbench
-session linked to the native thread; it does not create a chat turn. Editing
-and replacement confirmation carry the goal's `updatedAt` value so stale
-dialogs cannot overwrite a newer goal. Clients keep the composer draft when a
-dialog is cancelled or the request fails. For `mcp` the server fills `message`
-with status text. Clients handle the other app actions locally. Native prompts
+session linked to the native thread. Workbench does not create a chat turn or
+call `turn/start` for goal management. Codex CLI 0.158.0 can begin native goal
+execution when an active goal is set, so that execution may continue after the
+management request returns. Editing and replacement confirmation carry the
+goal's `updatedAt` value so stale dialogs cannot overwrite a newer goal.
+Clients keep the composer draft when a dialog is cancelled or the request
+fails. For `mcp` the server fills `message` with status text. Clients handle
+the other app actions locally. Native prompts
 use the existing `start_session` WebSocket command; Codex compaction uses the existing
 `POST /api/sessions/{sessionId}/compact` endpoint and its request-id/recovery
 flow. Normal turn execution revalidates slash input before creating durable
@@ -124,8 +127,8 @@ flowchart TD
     G -->|App action| I[Client help, model, status or fresh chat]
     G -->|Codex compact| J[Existing native compaction endpoint]
     G -->|Codex goal| K[Native thread goal endpoint]
-    K --> L[Read or update native goal without a turn]
-    L --> M[Return goal state and preserve draft on cancel or error]
+    K --> L[Read or update goal through the app-server API]
+    L --> M[Return goal state; active goals may run in Codex]
     G -->|Native prompt| N[Existing start_session flow]
     N --> O[Revalidate before durable writes]
     O --> P[Claude slash prompt or Codex typed skill/expanded prompt]
@@ -200,14 +203,19 @@ creation, view, edit, pause, resume, replacement, stale-version rejection and
 clear; it makes no model request. The Claude regression test runs a fake CLI
 and verifies `/goal review this project` arrives unchanged. The static web
 slash-command tests exercise goal input, replacement cancellation, session
-adoption, failure handling and draft retention. The Android emulator installed
-and launched the new build, but the native goal composer was not driven through
-an isolated server session.
+adoption, failure handling and draft retention. On an API 35 Android emulator,
+the installed app connected to the isolated server and completed set, view,
+edit, pause, resume, replacement cancellation/confirmation and clear through
+the native composer. Replacement cancellation retained the draft. The fake
+app-server recorded only native goal API calls for those operations; Workbench
+sent no ordinary prompt or `turn/start`. Codex CLI 0.158.0 may emit
+`turn/started` when `thread/goal/set` activates a goal.
 
-The broader `gradle :shared:jvmTest` run completed 597 tests and failed 21 in
+The current `gradle :shared:jvmTest` run completed 597 tests and failed 21 in
 `MobileControllerChatTest`, `MobileControllerRecoveryTest`, and
-`MobileControllerStateTest`. The focused `ChatCommandsTest` passed. The ARM64
-debug APK was built as version code `100062`; its signing certificate SHA-256
+`MobileControllerStateTest`. The pre-feature baseline `8fa8477` completed 596
+tests with the same 21 failures; the added goal API test passes in isolation.
+The ARM64 debug APK was built as version code `100062`; its signing certificate SHA-256
 matches the required debug key. The uploaded ARM64 APK is 11,463,441 bytes,
 and its MD5 matches the Gofile upload response. Android delivery: [download the
 ARM64 APK](https://gofile.io/d/Ff1i1HwX).
