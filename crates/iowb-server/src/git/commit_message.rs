@@ -68,10 +68,8 @@ impl DirectAiConfig {
                 "direct" | "anthropic" => std::env::var("ANTHROPIC_API_KEY")
                     .or_else(|_| std::env::var("ANTHROPIC_AUTH_TOKEN"))
                     .ok(),
-                "minimax" => std::env::var("MINIMAX_API_KEY")
-                    .or_else(|_| std::env::var("ANTHROPIC_API_KEY"))
-                    .ok(),
-                _ => std::env::var("CODEX_GATEWAY_KEY").ok(),
+                "minimax" => std::env::var("ANTHROPIC_API_KEY").ok(),
+                _ => std::env::var("IOGW_GATEWAY_KEY").ok(),
             })
             .filter(|value| !value.trim().is_empty())
     }

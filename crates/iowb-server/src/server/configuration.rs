@@ -38,9 +38,9 @@ fn default_claude_agent_settings() -> Value {
         "skipPermissions": false,
         "providerMode": "anthropic",
         "aiProxyBaseUrl": "",
-        "aiProxyApiKeyEnv": "",
+        "aiProxyApiKeyEnv": "IOGW_GATEWAY_KEY",
         "minimaxBaseUrl": "https://api.minimax.io/anthropic",
-        "minimaxApiKeyEnv": "MINIMAX_API_KEY",
+        "minimaxApiKeyEnv": "ANTHROPIC_API_KEY",
         "minimaxModel": "MiniMax-M3"
     })
 }

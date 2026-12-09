@@ -873,7 +873,7 @@ const pageDefinitions = [
       section("Limits and integrations", list([
         "<strong>Runtime limits</strong>: configure maximum sessions, scan depth, file read size, tool timeout, and database transfer row limits using the documented <code>IO_WORKBENCH_*</code> variables.",
         "<strong>Command-backed integrations</strong>: MCP, command, plugin, Taskmaster, push, and transcription variables point at host commands. Keep paths and arguments explicit.",
-        "<strong>Direct AI keys</strong>: provider-specific credentials such as <code>ANTHROPIC_API_KEY</code> or <code>CODEX_GATEWAY_KEY</code> belong in the server environment, not mobile/browser source.",
+        "<strong>Direct AI keys</strong>: provider-specific credentials such as <code>ANTHROPIC_API_KEY</code> or <code>IOGW_GATEWAY_KEY</code> belong in the server environment, not mobile/browser source.",
       ])),
       section("Related setup", paragraph("Use " + docLink("remote-access", "Remote access") + " for listener/proxy decisions and " + docLink("troubleshooting", "Troubleshooting") + " when a changed setting does not behave as expected.")),
     ].join("\n"),

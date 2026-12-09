@@ -290,9 +290,7 @@ fn direct_ai_endpoint_config(config: &Value) -> Option<(String, String)> {
                     "direct" | "anthropic" => env::var("ANTHROPIC_API_KEY")
                         .or_else(|_| env::var("ANTHROPIC_AUTH_TOKEN"))
                         .ok(),
-                    "minimax" => env::var("MINIMAX_API_KEY")
-                        .or_else(|_| env::var("ANTHROPIC_API_KEY"))
-                        .ok(),
+                    "minimax" => env::var("ANTHROPIC_API_KEY").ok(),
                     _ => None,
                 })
         })
