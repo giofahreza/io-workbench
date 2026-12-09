@@ -245,10 +245,9 @@ async function applyTerminalSizePreference(syncServer = false) {
 
 // Chat override controls (Model / Mode / Effort) live directly above the
 // prompt input. The CLI and Thinking toggles were removed from the
-// composer — they're driven by the stored preferences (and the sidebar
-// provider buttons). Per-session overrides are persisted to
-// iowb.webPreferences.chatSessionOverrides so the chat "remembers" what
-// the user picked across refreshes.
+// composer — they're driven by stored preferences (and the sidebar provider
+// buttons). Model and effort overrides are per-session; the active mode stays
+// in the user's prompt configuration across chat switches.
 const CHAT_PROVIDERS_LOCAL = ["codex", "claude", "gemini"];
 
 function isPlainRecord(value) {
@@ -621,6 +620,10 @@ function loadSessionOverridesIntoState(sessionId, session = null) {
     ...globalControls,
     ...localControls,
     ...sessionControls,
+    // The active prompt mode is a prompt configuration choice. A restored
+    // session's recorded mode describes that session; it must not replace the
+    // user's current mode selection when switching chats or refreshing one.
+    mode: globalControls.mode || "default",
   };
   state.preferences.chatCli = next.cli;
   state.preferences.chatProvider = next.cli;

@@ -67,3 +67,46 @@ test('explicit display preferences update live sections without replacing or fet
     });
   }
 });
+
+test('opening a chat keeps the manually selected prompt mode until the user changes it', {
+  skip: !process.env.PLAYWRIGHT_MODULE,
+}, async () => {
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
+  const browser = await chromium.launch({
+    headless: true,
+    ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}),
+  });
+  try {
+    const f = await openChatScrollPage(browser);
+    try {
+      await f.stopPolling();
+      await f.page.locator("#prompt-config-toggle").click();
+      await f.page.locator("#chat-mode").selectOption("bypass");
+      assert.equal(await f.page.evaluate(() => state.preferences.chatMode), "bypass");
+
+      const restored = await f.page.evaluate(() => {
+        const sessionId = state.chatSessionId;
+        state.preferences.chatSessionOverrides ||= {};
+        state.preferences.chatSessionOverrides[sessionId] = { mode: "plan" };
+        loadSessionOverridesIntoState(sessionId, {
+          id: sessionId,
+          provider: "codex",
+          mode: "plan",
+        });
+        return {
+          preference: state.preferences.chatMode,
+          control: document.querySelector("#chat-mode").value,
+        };
+      });
+      assert.deepEqual(restored, { preference: "bypass", control: "bypass" });
+
+      await f.page.locator("#chat-mode").selectOption("plan");
+      assert.equal(await f.page.evaluate(() => state.preferences.chatMode), "plan");
+      assert.deepEqual(f.errors, []);
+    } finally {
+      await f.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
