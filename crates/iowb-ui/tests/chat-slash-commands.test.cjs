@@ -84,6 +84,9 @@ test('AC-007 suggestions and selection use the current line and preserve the res
   run(`selectChatSlashCommand({ name: 'start', available: true })`);
   assert.equal(run('input.value'), '/status\n/start ');
   assert.equal(run('input.selectionStart'), '/status\n/start '.length);
+  for (const text of ['/goal /st', '/tmp/project', 'explain /status']) {
+    assert.equal(run(`chatSlashLineMatch(${JSON.stringify(text)})`), null, text);
+  }
 });
 
 test('AC-008 command batches prepare and dispatch in line order', async () => {
@@ -132,6 +135,12 @@ test('AC-008 prompt batches advance only after matching server acceptance', asyn
   assert.equal(run(`actions.includes('accepted')`), true);
 });
 
+test('AC-008 ignores session statuses until the batch start command has been sent', () => {
+  const run = fixture();
+  run(`state.chatSlashBatchTransport = { kind: null, requestId: 'start-1', sessionId: 'session-1' }`);
+  assert.equal(run(`settleChatSlashBatchPrompt({ type: 'session_status', sessionId: 'session-1', status: 'running' })`), false);
+});
+
 test('AC-008 failed and cancelled batch commands retain the current and remaining lines', async () => {
   const run = fixture();
   run(`input.value = ${JSON.stringify('/status\n/mcp\n/goal')}`);
@@ -151,6 +160,19 @@ test('AC-008 failed and cancelled batch commands retain the current and remainin
   run(`requests[4].resolve({ inputRequired: true, message: 'Enter an objective.' })`);
   assert.equal(await pending, true);
   assert.equal(run('input.value'), '/goal');
+});
+
+test('AC-008 declined goal confirmation retains the current and remaining batch lines', async () => {
+  const run = fixture();
+  run(`input.value = ${JSON.stringify('/goal replacement\n/status')}; provider = 'codex'; confirmationAnswers.push(false)`);
+  const pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(run('requests.length'), 2);
+  run(`requests[1].resolve({ confirmationRequired: true, message: 'Replace?', expectedGoalUpdatedAt: 123 })`);
+  assert.equal(await pending, true);
+  assert.equal(run('input.value'), '/goal replacement\n/status');
+  assert.equal(run('requests.length'), 2);
 });
 
 test('persisted local-prefixed sessions retain their native command context', () => {

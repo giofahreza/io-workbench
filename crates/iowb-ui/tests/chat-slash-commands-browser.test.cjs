@@ -54,3 +54,58 @@ test('slash commands accept keyboard and touch input above the composer without 
     }
   }finally{await browser.close();}
 });
+
+test('AC-008 slash command batches wait for a fake server start acknowledgment before preparing the next line', { skip: !process.env.PLAYWRIGHT_MODULE }, async () => {
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
+  const browser = await chromium.launch({ headless: true,
+    ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}) });
+  try {
+    const fixture = await openChatScrollPage(browser, { width: 1280 });
+    const { page } = fixture;
+    try {
+      const prompt = '/plugin:one arg / path';
+      const commands = [
+        { id: 'claude:plugin:one', name: 'plugin:one', description: 'Fixture prompt', source: 'claude', action: 'prompt', available: true, verified: true },
+        { id: 'app:status', name: 'status', description: 'Show status', source: 'workbench', action: 'status', available: true, verified: true },
+      ];
+      const prepares = [];
+      await page.route('**/api/chat/commands?**', route => route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({ commands, revision: 'batch-fixture' }),
+      }));
+      await page.route('**/api/chat/commands/prepare', route => {
+        const command = route.request().postDataJSON().prompt.trim();
+        prepares.push(command);
+        return route.fulfill({
+          contentType: 'application/json',
+          body: JSON.stringify({ action: command === prompt ? 'prompt' : 'status', prompt: command, command: null }),
+        });
+      });
+
+      const draft = `${prompt}\n/status`;
+      await page.locator('#chat-prompt').fill(draft);
+      await page.locator('#chat-submit').click();
+      await fixture.waitForRequests(() => prepares, 1);
+      const deadline = Date.now() + 10000;
+      while (!fixture.clientMessages.some(message => message.type === 'start_session')) {
+        if (Date.now() > deadline) throw new Error('The fake server did not receive the first prompt.');
+        await page.waitForTimeout(25);
+      }
+      const start = fixture.clientMessages.find(message => message.type === 'start_session');
+      assert.deepEqual(prepares, [prompt], 'the later line is not prepared before server acceptance');
+      assert.equal(start.prompt, prompt, 'Claude receives the first slash prompt unchanged');
+      assert.equal(start.provider, 'claude');
+      assert.equal(await page.locator('#chat-prompt').inputValue(), draft);
+      fixture.send({ type: 'session_status', sessionId: fixture.session.id, requestId: start.requestId, status: 'running' });
+      await fixture.waitForRequests(() => prepares, 2);
+      assert.deepEqual(prepares, [prompt, '/status']);
+      await page.waitForFunction(() => document.querySelector('#chat-prompt').value === '');
+      assert.equal(fixture.clientMessages.filter(message => message.type === 'start_session').length, 1);
+      assert.deepEqual(fixture.errors, []);
+    } finally {
+      await fixture.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});

@@ -199,7 +199,10 @@ function dispatchChatSlashBatchPrompt(prompt, draft, context) {
     const running = selectedRunningChatSession();
     state.chatFollowUpOption = running ? { action: "queue", sessionId: running.sessionId } : null;
     transport.timer = setTimeout(() => failChatSlashBatchTransport(new Error("The chat server did not confirm the command prompt.")), 45_000);
-    try { form.requestSubmit(); } catch (error) { failChatSlashBatchTransport(error); }
+    try {
+      form.requestSubmit();
+      if (transport.formSubmitPending) failChatSlashBatchTransport(new Error("The chat form did not accept the command prompt."));
+    } catch (error) { failChatSlashBatchTransport(error); }
   });
 }
 

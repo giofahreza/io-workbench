@@ -601,11 +601,11 @@ function bindForms() {
       state.chatQueueSubmitting = true;
       state.chatQueuedPrompts ||= {};
       state.chatQueuedPrompts[requestId] = { requestId, sessionId: selectedRun.sessionId, prompt, draft: draftContent, action: "queue", status: "sending" };
-      if (batchTransport) Object.assign(batchTransport, { requestId, sessionId: selectedRun.sessionId, kind: "queue" });
       renderChatQueueStatus();
       updateChatComposerState();
       try {
         state.ws.send(JSON.stringify(queued));
+        if (batchTransport) Object.assign(batchTransport, { requestId, sessionId: selectedRun.sessionId, kind: "queue" });
         rememberChatPrompt(draftContent);
       } catch (error) {
         delete state.chatQueuedPrompts[requestId];
@@ -724,12 +724,37 @@ function bindForms() {
     };
     if (sessionId) message.sessionId = sessionId;
     state.chatSetupAttempt = { sessionId, requestId: message.requestId, draft: draftContent, projectPath, handled: false };
-    if (batchTransport) Object.assign(batchTransport, { requestId: message.requestId, sessionId, kind: "start" });
     // Finish clearing the old draft before sending: a late DELETE must not
     // erase the retry draft saved by a quick server rejection.
     try {
       if (sessionId) await clearRemoteChatPromptDraft(sessionId);
+      if (batchTransport) {
+        const batchContext = chatSlashContext();
+        const currentSession = findChatSession(sessionId);
+        const stale = state.chatSlashBatchTransport !== batchTransport ||
+          state.chatSessionId !== sessionId ||
+          qs("#chat-prompt").value.trim() !== batchTransport.draft ||
+          batchContext.provider !== batchTransport.context.provider ||
+          batchContext.projectPath !== batchTransport.context.projectPath ||
+          batchContext.model !== batchTransport.context.model ||
+          Boolean(currentSession?.active);
+        if (stale) {
+          if (state.chatSetupAttempt?.requestId === message.requestId) state.chatSetupAttempt = null;
+          if (state.pendingChatSessionId === sessionId) state.pendingChatSessionId = "";
+          rememberSidebarSessionStatus({
+            sessionId,
+            provider: cli,
+            status: currentSession?.active ? "running" : currentSession?.status || "completed",
+          }, { render: false });
+          if (state.chatSlashBatchTransport === batchTransport) {
+            failChatSlashBatchTransport(new Error("The chat context or command draft changed before it was sent."));
+          }
+          renderChatQueueStatus();
+          return;
+        }
+      }
       state.ws.send(JSON.stringify(message));
+      if (batchTransport) Object.assign(batchTransport, { requestId: message.requestId, sessionId, kind: "start" });
     } catch (error) {
       if (replacement?.session?.id) {
         setChatPromptValue(draftContent);
