@@ -555,3 +555,31 @@ fn push_codex_config_override(args: &mut Vec<String>, key: &str, value: &str) {
         );
     }
 }
+
+#[cfg(test)]
+mod sandbox_policy_tests {
+    use super::codex_app_server_sandbox_policy;
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn codex_modes_map_to_the_requested_sandbox_policy() {
+        let project = Path::new("/workspace/project");
+        assert_eq!(
+            codex_app_server_sandbox_policy(Some("bypass"), project),
+            Some(json!({ "type": "dangerFullAccess" })),
+        );
+        assert_eq!(
+            codex_app_server_sandbox_policy(Some("plan"), project),
+            Some(json!({ "type": "readOnly", "networkAccess": false })),
+        );
+        assert_eq!(
+            codex_app_server_sandbox_policy(Some("accept-edits"), project),
+            Some(json!({
+                "type": "workspaceWrite",
+                "writableRoots": ["/workspace/project"],
+                "networkAccess": false,
+            })),
+        );
+    }
+}

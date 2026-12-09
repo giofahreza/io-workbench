@@ -388,6 +388,7 @@ async fn runs_live_turn_start_sequence() {
     let (event_tx, mut event_rx) = mpsc::channel(16);
     let mut params = live_turn_params(&root, None);
     params.effort = Some("medium".to_string());
+    params.sandbox_policy = Some(json!({ "type": "dangerFullAccess" }));
     let outcome = client
         .run_live_turn_with_options(params, None, abort_rx, event_tx)
         .await
@@ -423,6 +424,16 @@ async fn runs_live_turn_start_sequence() {
         "medium"
     );
     assert!(thread_start["params"].get("effort").is_none());
+    let turn_start: Value = requests
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| value["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(turn_start["params"]["approvalPolicy"], "never");
+    assert_eq!(
+        turn_start["params"]["sandboxPolicy"],
+        json!({ "type": "dangerFullAccess" }),
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
