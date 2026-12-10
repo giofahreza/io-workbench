@@ -694,7 +694,7 @@ async fn chat_commands_codex_mcp_reports_runtime_status() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn codex_goal_lifecycle_uses_native_app_server_and_preserves_thread_settings() {
+async fn ac_001_codex_goal_runtime_gate_preserves_native_lifecycle() {
     use std::os::unix::fs::PermissionsExt;
 
     let (mut state, root, project) = temporary_app_state("commands-codex-goal").await;
@@ -773,6 +773,69 @@ input.on('close', () => process.exit(0));
             confirm_replace: false,
         }
     };
+
+    let native_catalog = state
+        .chat_command_catalog(&context, "user-1", true)
+        .await
+        .unwrap();
+    assert!(
+        native_catalog
+            .commands
+            .iter()
+            .any(|command| command.name == "goal" && command.available)
+    );
+
+    let gateway_session = state
+        .sessions
+        .create_or_update(
+            Provider::Codex,
+            project.display().to_string(),
+            None,
+            false,
+            Some("cod:gpt-5.3-codex".into()),
+            Some(ChatRuntime::IoGateway),
+            Some("high".into()),
+            Some("accept-edits".into()),
+            Some(false),
+            Some(true),
+        )
+        .await
+        .unwrap();
+    let mut gateway_context = context.clone();
+    gateway_context.session_id = Some(gateway_session.id);
+    gateway_context.model = Some("cod:gpt-5.3-codex".into());
+    gateway_context.runtime = ChatRuntime::IoGateway;
+    let gateway_catalog = state
+        .chat_command_catalog(&gateway_context, "user-1", true)
+        .await
+        .unwrap();
+    let gateway_goal = gateway_catalog
+        .commands
+        .iter()
+        .find(|command| command.name == "goal")
+        .expect("goal availability is explicit for Codex sessions");
+    let runtime_reason =
+        "Codex /goal requires a Native CLI chat. Start a new chat using Native CLI.";
+    assert!(!gateway_goal.available);
+    assert_eq!(gateway_goal.reason.as_deref(), Some(runtime_reason));
+
+    let prepared = state
+        .prepare_chat_command(
+            &iowb_protocol::PrepareChatCommandRequest {
+                context: gateway_context.clone(),
+                prompt: "/goal".into(),
+                command_id: Some("codex:goal".into()),
+            },
+            "user-1",
+        )
+        .await;
+    assert!(matches!(prepared, Err(CoreError::Conflict(message)) if message == runtime_reason));
+    assert!(matches!(
+        state
+            .chat_goal_command(&request(&gateway_context, "/goal task"), "user-1")
+            .await,
+        Err(CoreError::InvalidInput(message)) if message == runtime_reason
+    ));
 
     let created = state
         .chat_goal_command(&request(&context, "/goal review the project"), "user-1")

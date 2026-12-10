@@ -110,3 +110,76 @@ async fn chat_goal_api_requires_a_codex_native_goal_command() {
     server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn ac_002_codex_goal_catalog_blocks_io_gateway_sessions_with_native_cli_guidance() {
+    let (root, state) = test_app_state().await;
+    let project = root.join("gateway-project");
+    std::fs::create_dir_all(&project).unwrap();
+    let session = state
+        .sessions
+        .create_or_update(
+            iowb_protocol::Provider::Codex,
+            project.display().to_string(),
+            None,
+            false,
+            Some("cod:gpt-5.3-codex".into()),
+            Some(iowb_protocol::ChatRuntime::IoGateway),
+            Some("high".into()),
+            Some("accept-edits".into()),
+            Some(false),
+            Some(true),
+        )
+        .await
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = build_router(state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/api/chat/commands");
+    let catalog: iowb_protocol::ChatCommandCatalog = client
+        .get(&url)
+        .query(&[
+            ("provider", "codex"),
+            ("projectPath", project.to_str().unwrap()),
+            ("sessionId", session.id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let goal = catalog
+        .commands
+        .iter()
+        .find(|command| command.name == "goal")
+        .expect("Codex goal command remains discoverable");
+    let reason = "Codex /goal requires a Native CLI chat. Start a new chat using Native CLI.";
+    assert!(!goal.available);
+    assert_eq!(goal.reason.as_deref(), Some(reason));
+
+    let response = client
+        .post(format!("{url}/prepare"))
+        .json(&serde_json::json!({
+            "provider": "codex",
+            "projectPath": project,
+            "sessionId": session.id,
+            "prompt": "/goal",
+            "commandId": "codex:goal"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(response.text().await.unwrap().contains(reason));
+
+    server.abort();
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}

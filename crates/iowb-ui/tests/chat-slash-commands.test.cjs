@@ -371,6 +371,42 @@ test('goal input and replacement cancellation preserve the composer draft', asyn
   assert.equal(run('requests.length'), 4);
 });
 
+test('empty goal objectives are rejected without sending a second goal request', async () => {
+  const run = fixture();
+  run(`input.value = '/goal'; provider = 'codex'; promptAnswers.push('')`);
+  let pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[1].resolve({ inputRequired: true, inputValue: '', message: 'Enter an objective.' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('requests.length'), 2);
+  assert.equal(run('input.value'), '/goal');
+  assert.equal(run('errors[0]'), 'Goal objective must not be empty.');
+
+  run(`input.value = '/goal edit'; promptAnswers.push('   ')`);
+  pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[2].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[3].resolve({ inputRequired: true, inputValue: 'Existing objective', message: 'Edit the goal.' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('requests.length'), 4);
+  assert.equal(run('input.value'), '/goal edit');
+  assert.equal(run('errors[1]'), 'Goal objective must not be empty.');
+});
+
+test('goal objectives over 4,000 Unicode characters are rejected before dispatch', async () => {
+  const run = fixture();
+  run(`input.value = '/goal'; provider = 'codex'; promptAnswers.push('💡'.repeat(4001))`);
+  const pending = run('interceptChatSlashCommand(input.value)');
+  run(`requests[0].resolve({ action: 'goal', command: { id: 'codex:goal' } })`);
+  await new Promise((resolve) => setImmediate(resolve));
+  run(`requests[1].resolve({ inputRequired: true, inputValue: '', message: 'Enter an objective.' })`);
+  assert.equal(await pending, true);
+  assert.equal(run('requests.length'), 2);
+  assert.equal(run('input.value'), '/goal');
+  assert.equal(run('errors[0]'), 'Goal objective must be 4,000 characters or fewer.');
+});
+
 test('failed goal operations preserve the command draft and report the error', async () => {
   const run = fixture();
   run(`input.value = '/goal objective'; provider = 'codex'`);

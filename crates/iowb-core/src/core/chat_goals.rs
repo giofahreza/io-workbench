@@ -12,6 +12,9 @@ use crate::{
     normalize_agent_mode, should_use_direct_ai_gateway_runtime,
 };
 
+pub(crate) const CODEX_GOAL_NATIVE_RUNTIME_REASON: &str =
+    "Codex /goal requires a Native CLI chat. Start a new chat using Native CLI.";
+
 impl AppState {
     pub async fn chat_goal_command(
         &self,
@@ -25,7 +28,7 @@ impl AppState {
         }
         if request.context.runtime != ChatRuntime::NativeCli {
             return Err(CoreError::InvalidInput(
-                "Codex goals are available only for the native Codex runtime.".into(),
+                CODEX_GOAL_NATIVE_RUNTIME_REASON.into(),
             ));
         }
 
@@ -71,7 +74,7 @@ impl AppState {
             .or(request.context.model.as_deref());
         if should_use_direct_ai_gateway_runtime(Provider::Codex, selected_model) {
             return Err(CoreError::InvalidInput(
-                "Codex goals are available only for the native Codex runtime.".into(),
+                CODEX_GOAL_NATIVE_RUNTIME_REASON.into(),
             ));
         }
         let thread_id = session

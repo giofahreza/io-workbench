@@ -129,6 +129,15 @@ async function submitChatGoalCommand(prompt, commandId, context, payload = {}) {
   });
 }
 
+function validateChatGoalObjective(value) {
+  const objective = value.trim();
+  if (!objective) throw new Error("Goal objective must not be empty.");
+  if (Array.from(objective).length > 4000) {
+    throw new Error("Goal objective must be 4,000 characters or fewer.");
+  }
+  return objective;
+}
+
 async function runChatGoalCommand(prompt, commandId, context, unchanged) {
   let operationPrompt = prompt;
   let result = await submitChatGoalCommand(operationPrompt, commandId, context);
@@ -137,7 +146,7 @@ async function runChatGoalCommand(prompt, commandId, context, unchanged) {
   if (result.inputRequired) {
     const objective = window.prompt(result.message || "Enter a goal objective.", result.inputValue || "");
     if (objective == null) return;
-    const cleaned = objective.trim();
+    const cleaned = validateChatGoalObjective(objective);
     const editing = prompt.trim() !== "/goal";
     operationPrompt = editing ? prompt : `/goal ${cleaned}`;
     result = await submitChatGoalCommand(operationPrompt, commandId, context, editing
