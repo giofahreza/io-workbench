@@ -220,6 +220,103 @@ impl SessionManager {
             .map(|record| record.file_path)
     }
 
+    /// Normalize transcripts already mapped to Workbench-owned Claude sessions
+    /// so the native CLI `/resume` picker can list them without a user sync.
+    /// External Claude sessions remain untouched.
+    pub async fn ensure_internal_claude_transcripts_resume_visible(&self) -> Result<()> {
+        let native_session_ids = self
+            .storage
+            .list_internal_native_session_ids()?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        if native_session_ids.is_empty() {
+            return Ok(());
+        }
+
+        let external_home = self.external_home.clone();
+        let storage = self.storage.clone();
+        let records = tokio::task::spawn_blocking(move || {
+            crate::external_sessions::sync_claude_sessions(&external_home, &storage)
+        })
+        .await
+        .map_err(|error| CoreError::Io(std::io::Error::other(error)))??;
+        let paths = records
+            .into_iter()
+            .filter(|record| {
+                record.summary.provider == Provider::Claude
+                    && native_session_ids.contains(&record.summary.id)
+            })
+            .map(|record| record.file_path)
+            .collect::<HashSet<_>>();
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let outcomes = tokio::task::spawn_blocking(move || {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let result =
+                        crate::external_sessions::mark_claude_transcript_cli_resumable(&path);
+                    (path, result)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|error| CoreError::Io(std::io::Error::other(error)))?;
+        let mut changed = false;
+        for (path, result) in outcomes {
+            match result {
+                Ok(true) => {
+                    changed = true;
+                    info!(transcript = %path.display(), "made Workbench Claude transcript visible to /resume");
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    warn!(error = %error, transcript = %path.display(), "could not normalize Workbench Claude transcript for /resume");
+                }
+            }
+        }
+        if changed {
+            self.invalidate_external_history_cache().await;
+        }
+        Ok(())
+    }
+
+    /// Ensure a completed native Claude CLI turn is visible to the native
+    /// `/resume` picker. The caller must pass a Workbench-owned session id.
+    pub async fn ensure_claude_session_resume_visible(&self, session_id: &str) -> Result<bool> {
+        let Some(session) = self.get_stored(session_id) else {
+            return Ok(false);
+        };
+        if session.provider != Provider::Claude
+            || session.external
+            || session.native_session_id.is_none()
+        {
+            return Ok(false);
+        }
+        let Some(path) = self.external_session_file(session_id).await else {
+            return Ok(false);
+        };
+        let changed = tokio::task::spawn_blocking(move || {
+            crate::external_sessions::mark_claude_transcript_cli_resumable(&path)
+        })
+        .await
+        .map_err(|error| CoreError::Io(std::io::Error::other(error)))??;
+        if changed {
+            self.invalidate_external_history_cache().await;
+        }
+        Ok(changed)
+    }
+
+    async fn invalidate_external_history_cache(&self) {
+        let mut cache = self.external_cache.write().await;
+        cache.loaded_at = None;
+        cache.messages.clear();
+        cache.message_bytes = 0;
+        cache.history_windows.clear();
+    }
+
     async fn external_messages_for_session(
         &self,
         session_id: &str,
@@ -239,7 +336,10 @@ impl SessionManager {
                 && session.runtime == Some(ChatRuntime::NativeCli)
                 && session.native_rollout_owned_by_provider
         });
-        if record.summary.id == session_id && shared_native.is_none() && record.summary.provider != Provider::Claude {
+        if record.summary.id == session_id
+            && shared_native.is_none()
+            && record.summary.provider != Provider::Claude
+        {
             return Ok(Some(external.as_ref().clone()));
         }
 

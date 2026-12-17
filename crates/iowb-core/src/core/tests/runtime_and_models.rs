@@ -747,16 +747,10 @@ async fn claude_question_tool_cli_probe_checks_prompt_and_native_tool_blocking_f
     std::fs::write(&script, script_body("2.1.335")).expect("write supported fixture");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .expect("make supported fixture executable");
-    assert!(claude_cli_supports_workbench_question_tool(
-        script.to_string_lossy().as_ref()
-    )
-    .await);
+    assert!(claude_cli_supports_workbench_question_tool(script.to_string_lossy().as_ref()).await);
 
     std::fs::write(&script, script_body("2.1.334")).expect("write older fixture");
-    assert!(!claude_cli_supports_workbench_question_tool(
-        script.to_string_lossy().as_ref()
-    )
-    .await);
+    assert!(!claude_cli_supports_workbench_question_tool(script.to_string_lossy().as_ref()).await);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -798,6 +792,199 @@ fn claude_stream_input_uses_human_origin_and_now_priority_for_steering() {
     let steer = claude_stream_input_message("redirect", "uuid-2", true);
     assert_eq!(steer["priority"], "now");
     assert_eq!(steer["origin"]["kind"], "human");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn ac_001_native_claude_turn_and_abort_make_transcripts_resume_visible() {
+    let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut state, root, project) = temporary_app_state("claude-resume-runtime").await;
+    state.sessions.external_home = Arc::new(root.clone());
+    let script = root.join("fake-claude-resume.sh");
+    let project_path = project.display().to_string();
+    let claude_config_path = root.join(".claude").display().to_string();
+    let script_body = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ] || [ "$1" = "--permission-prompts" ] || [ "$1" = "--disallowedTools" ]; then
+  echo 'Claude Code v2.1.335'
+  exit 0
+fi
+encoded_project=$(printf '%s' "$PWD" | tr '/' '-')
+transcript="{claude_config_path}/projects/$encoded_project/$CLAUDE_TEST_SESSION_ID.jsonl"
+mkdir -p "$(dirname "$transcript")" || exit 10
+printf '{{"type":"user","sessionId":"%s","cwd":"{project_path}","timestamp":"2026-12-09T12:00:00Z","entrypoint":"sdk-cli","uuid":"user-1","message":{{"role":"user","content":"Workbench prompt"}}}}\n' "$CLAUDE_TEST_SESSION_ID" > "$transcript"
+printf '{{"type":"assistant","sessionId":"%s","cwd":"{project_path}","timestamp":"2026-12-09T12:00:01Z","entrypoint":"sdk-cli","message":{{"role":"assistant","content":[{{"type":"text","text":"Resume fixture answer"}}]}}}}\n' "$CLAUDE_TEST_SESSION_ID" >> "$transcript"
+printf '{{"type":"system","subtype":"init","session_id":"%s"}}\n' "$CLAUDE_TEST_SESSION_ID"
+if [ "$CLAUDE_TEST_ABORT" = "1" ]; then sleep 30; exit 0; fi
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Resume fixture answer"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","result":"Resume fixture answer"}}'
+"#
+    );
+    std::fs::write(&script, script_body).expect("fake Claude script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake Claude executable");
+
+    let keys = [
+        "IO_WORKBENCH_CLAUDE_COMMAND",
+        "IO_WORKBENCH_CLAUDE_ARGS_JSON",
+        "IO_WORKBENCH_AGENT_ARGS_JSON",
+        "CLAUDE_TEST_SESSION_ID",
+        "CLAUDE_TEST_ABORT",
+    ];
+    let previous = keys.map(|key| (key, std::env::var_os(key)));
+    let native_id = Uuid::new_v4().to_string();
+    unsafe {
+        std::env::set_var("IO_WORKBENCH_CLAUDE_COMMAND", &script);
+        std::env::remove_var("IO_WORKBENCH_CLAUDE_ARGS_JSON");
+        std::env::remove_var("IO_WORKBENCH_AGENT_ARGS_JSON");
+        std::env::set_var("CLAUDE_TEST_SESSION_ID", &native_id);
+        std::env::set_var("CLAUDE_TEST_ABORT", "0");
+    }
+
+    let session = state
+        .start_agent_session(
+            Provider::Claude,
+            project_path,
+            "Workbench prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ChatRuntime::NativeCli,
+            None,
+            Some("user-1".to_string()),
+        )
+        .await
+        .expect("Claude session starts");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !state.sessions.get(&session.id).await.unwrap().active {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Claude turn finishes");
+
+    let transcript = root
+        .join(".claude/projects")
+        .join(project.display().to_string().replace('/', "-"))
+        .join(format!("{native_id}.jsonl"));
+    let read_entrypoints = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .expect("fake Claude wrote transcript")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("valid JSONL row")["entrypoint"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read_entrypoints(&transcript), ["cli", "cli"]);
+    assert_eq!(
+        state
+            .sessions
+            .get(&session.id)
+            .await
+            .unwrap()
+            .native_session_id
+            .as_deref(),
+        Some(native_id.as_str())
+    );
+    assert!(
+        state
+            .sessions
+            .messages(&session.id)
+            .expect("session messages")
+            .iter()
+            .any(|message| message.content == "Resume fixture answer")
+    );
+
+    let aborted_native_id = Uuid::new_v4().to_string();
+    unsafe {
+        std::env::set_var("CLAUDE_TEST_SESSION_ID", &aborted_native_id);
+        std::env::set_var("CLAUDE_TEST_ABORT", "1");
+    }
+    let aborted_session = state
+        .start_agent_session(
+            Provider::Claude,
+            project.display().to_string(),
+            "Abort this fixture turn",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ChatRuntime::NativeCli,
+            None,
+            Some("user-1".to_string()),
+        )
+        .await
+        .expect("second Claude session starts");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state
+                .sessions
+                .get(&aborted_session.id)
+                .await
+                .unwrap()
+                .native_session_id
+                .as_deref()
+                == Some(aborted_native_id.as_str())
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("aborted transcript session id is captured");
+    assert!(
+        state
+            .abort_agent_session(Provider::Claude, &aborted_session.id)
+            .await
+            .expect("abort request")
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !state
+                .sessions
+                .get(&aborted_session.id)
+                .await
+                .unwrap()
+                .active
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("aborted Claude process is reaped");
+    let aborted_transcript = root
+        .join(".claude/projects")
+        .join(project.display().to_string().replace('/', "-"))
+        .join(format!("{aborted_native_id}.jsonl"));
+    assert_eq!(read_entrypoints(&aborted_transcript), ["cli", "cli"]);
+
+    unsafe {
+        for (key, value) in previous {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).expect("remove test root");
 }
 
 #[cfg(unix)]

@@ -721,6 +721,12 @@ impl AgentRuntimeManager {
                                 &mut pending_claude_steers,
                                 &mut output,
                             ).await;
+                            if context.provider == Provider::Claude
+                                && context.runtime == ChatRuntime::NativeCli
+                                && context.context_rollover_id.is_none()
+                            {
+                                make_claude_session_resume_visible(&context).await;
+                            }
                             flush_gemini_live_output(
                                 &manager,
                                 &context,
@@ -868,7 +874,42 @@ impl AgentRuntimeManager {
                             claude_stdin.take();
                             claude_steer_rx.take();
                             terminate_agent_process_tree(&mut child, &context.session_id).await;
-                            drain_aborted_agent_output(&mut output_rx).await;
+                            output_rx.close();
+                            let drain_started = Instant::now();
+                            while let Some(remaining) =
+                                AGENT_ABORT_OUTPUT_DRAIN_TIMEOUT.checked_sub(drain_started.elapsed())
+                            {
+                                match tokio::time::timeout(remaining, output_rx.recv()).await {
+                                    Ok(Some(event)) => {
+                                        process_agent_event(
+                                            &manager,
+                                            &context,
+                                            &key,
+                                            event,
+                                            &mut codex_normalizer,
+                                            &mut claude_normalizer,
+                                            &mut gemini_normalizer,
+                                            &mut pending_claude_steers,
+                                            &mut output,
+                                        ).await;
+                                    }
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                            flush_claude_live_output(
+                                &manager,
+                                &context,
+                                &key,
+                                &mut claude_normalizer,
+                                &mut pending_claude_steers,
+                                &mut output,
+                            ).await;
+                            if context.provider == Provider::Claude
+                                && context.runtime == ChatRuntime::NativeCli
+                                && context.context_rollover_id.is_none()
+                            {
+                                make_claude_session_resume_visible(&context).await;
+                            }
                             fail_pending_claude_steers(&mut pending_claude_steers);
                             let codex_final_assistant = codex_normalizer
                                 .as_mut()

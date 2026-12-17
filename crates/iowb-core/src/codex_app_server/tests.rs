@@ -352,7 +352,7 @@ async fn reports_app_server_errors_and_timeouts() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn runs_live_turn_start_sequence() {
+async fn ac_001_new_live_codex_threads_are_persistent_for_cli_resume() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = std::env::temp_dir().join(format!("iowb-app-server-{}", uuid::Uuid::new_v4()));
@@ -418,6 +418,7 @@ async fn runs_live_turn_start_sequence() {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|value| value["method"] == "thread/start")
         .unwrap();
+    assert_eq!(thread_start["params"]["ephemeral"], false);
     assert_eq!(thread_start["params"]["modelProvider"], "test-provider");
     assert_eq!(
         thread_start["params"]["config"]["model_reasoning_effort"],

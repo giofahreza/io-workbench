@@ -36,6 +36,111 @@ fn claude_live_history_matches_native_uuid_when_cli_repeats_the_same_prompt() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn ac_002_app_startup_migrates_only_internal_claude_transcripts_for_resume() {
+    let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
+    let root = env::temp_dir().join(format!("iowb-claude-resume-startup-{}", Uuid::new_v4()));
+    let project = root.join("project");
+    let config_dir = root.join("config");
+    std::fs::create_dir_all(&project).expect("project directory");
+    let config = AppConfig {
+        host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        config_dir: config_dir.clone(),
+        database_path: config_dir.join("test.db"),
+        workspace_root: root.clone(),
+        auth_required: false,
+        local_token: None,
+        otp_secret: None,
+        max_sessions: 10,
+        max_scan_depth: 2,
+        max_file_read_bytes: 1024 * 1024,
+    };
+    let state = AppState::initialize(config.clone())
+        .await
+        .expect("initial app state");
+    state
+        .storage
+        .create_user("user-1", "user-1", "test-hash")
+        .expect("test user");
+    let claude_config = root.join(".claude");
+    let session = state
+        .sessions
+        .create_or_update(
+            Provider::Claude,
+            project.display().to_string(),
+            None,
+            false,
+            None,
+            Some(ChatRuntime::NativeCli),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("internal Workbench session");
+    let internal_id = Uuid::new_v4().to_string();
+    state
+        .sessions
+        .set_native_session_id(&session.id, internal_id.clone())
+        .await
+        .expect("native session mapping");
+
+    let project_slug = project.display().to_string().replace('/', "-");
+    let transcript_dir = claude_config.join("projects").join(project_slug);
+    std::fs::create_dir_all(&transcript_dir).expect("Claude project directory");
+    let write_transcript = |id: &str| {
+        let rows = [
+            serde_json::json!({"type":"user","sessionId":id,"cwd":project,"timestamp":Utc::now().to_rfc3339(),"entrypoint":"sdk-cli","message":{"role":"user","content":"resume me"}}),
+            serde_json::json!({"type":"assistant","sessionId":id,"cwd":project,"timestamp":Utc::now().to_rfc3339(),"entrypoint":"sdk-cli","message":{"role":"assistant","content":[{"type":"text","text":"previous answer"}]}}),
+        ];
+        let contents = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let path = transcript_dir.join(format!("{id}.jsonl"));
+        std::fs::write(&path, contents).expect("Claude transcript");
+        path
+    };
+    let internal_path = write_transcript(&internal_id);
+    let external_path = write_transcript(&Uuid::new_v4().to_string());
+    drop(state);
+
+    let previous_cli_home = std::env::var_os("IO_WORKBENCH_CLI_HOME");
+    unsafe {
+        std::env::set_var("IO_WORKBENCH_CLI_HOME", &root);
+    }
+    let restarted_state = AppState::initialize(config).await;
+    unsafe {
+        if let Some(previous_cli_home) = previous_cli_home {
+            std::env::set_var("IO_WORKBENCH_CLI_HOME", previous_cli_home);
+        } else {
+            std::env::remove_var("IO_WORKBENCH_CLI_HOME");
+        }
+    }
+    let restarted_state =
+        restarted_state.expect("restarted app state migrates transcripts at startup");
+    let read_entrypoints = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .expect("transcript contents")
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("valid JSONL row")["entrypoint"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read_entrypoints(&internal_path), ["cli", "cli"]);
+    assert_eq!(read_entrypoints(&external_path), ["sdk-cli", "sdk-cli"]);
+    drop(restarted_state);
+    std::fs::remove_dir_all(root).expect("remove test root");
+}
+
 #[test]
 fn claude_expanded_command_history_retains_the_users_visible_command() {
     let local = ChatMessage {

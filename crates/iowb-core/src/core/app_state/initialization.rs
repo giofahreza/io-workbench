@@ -8,6 +8,12 @@ impl AppState {
         let config = Arc::new(config);
 
         let sessions = SessionManager::load(storage.clone(), config.max_sessions)?;
+        if let Err(error) = sessions
+            .ensure_internal_claude_transcripts_resume_visible()
+            .await
+        {
+            warn!(%error, "could not migrate Workbench Claude transcripts for /resume");
+        }
         let state = Self {
             config: Arc::clone(&config),
             storage: storage.clone(),

@@ -575,6 +575,25 @@ async fn persist_native_session_id(context: &AgentStartContext, native_session_i
     }
 }
 
+async fn make_claude_session_resume_visible(context: &AgentStartContext) {
+    match context
+        .sessions
+        .ensure_claude_session_resume_visible(&context.session_id)
+        .await
+    {
+        Ok(true) => info!(
+            session_id = %context.session_id,
+            "made Workbench Claude transcript visible to /resume"
+        ),
+        Ok(false) => {}
+        Err(error) => warn!(
+            %error,
+            session_id = %context.session_id,
+            "could not make Workbench Claude transcript visible to /resume"
+        ),
+    }
+}
+
 fn persist_attempt_native_session_id(context: &AgentStartContext, native_session_id: &str) {
     if let Some(attempt_id) = context.attempt_id.as_deref()
         && let Err(error) = context

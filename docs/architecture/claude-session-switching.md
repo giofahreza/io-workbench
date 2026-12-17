@@ -40,6 +40,13 @@ Original terminal-only flags, ephemeral permissions, loaded modules, or session
 state are not universally restored by `--resume`; configure those in the native
 terminal and keep it open when exact runtime continuity matters.
 
+Claude marks records written by print mode with `entrypoint: sdk-cli`, which
+keeps those sessions out of the native `/resume` picker. Workbench changes that
+metadata to `entrypoint: cli` after native turns and migrates already-mapped
+Workbench Claude transcripts during startup. The update preserves each JSONL
+record and leaves unrelated CLI sessions untouched, so the session can be
+selected directly with `/resume` without a manual history sync.
+
 The live bridge currently requires Unix. Unbridged continuation checks process
 ownership through `/proc` on Linux and Android. On other platforms, continuation
 of an imported conversation requires the live bridge because Workbench cannot

@@ -34,6 +34,17 @@ pub(crate) fn sync_external_sessions(
     Ok(unique_external_records(records))
 }
 
+/// Refresh only Claude history when the caller already knows that the
+/// requested native mappings belong to Claude.
+pub(crate) fn sync_claude_sessions(
+    home: &Path,
+    storage: &Storage,
+) -> iowb_storage::Result<Vec<ExternalSessionRecord>> {
+    let mut records = Vec::new();
+    sync_claude_sources(home, storage, &mut records)?;
+    Ok(unique_external_records(records))
+}
+
 fn unique_external_records(records: Vec<ExternalSessionRecord>) -> Vec<ExternalSessionRecord> {
     let mut unique = HashMap::<(Provider, String), ExternalSessionRecord>::new();
     for record in records {

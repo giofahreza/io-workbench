@@ -74,6 +74,10 @@ async fn start_or_resume_thread(
         // Live turns only need the thread id. Returning the entire saved
         // transcript can make resuming a long-lived chat exceed setup timeouts.
         request_params["excludeTurns"] = Value::Bool(true);
+    } else {
+        // Workbench sessions must be written to Codex's persistent history so
+        // the CLI can discover them with `/resume` after the app-server turn.
+        request_params["ephemeral"] = Value::Bool(false);
     }
     let method = if existing_thread_id.is_some() {
         "thread/resume"

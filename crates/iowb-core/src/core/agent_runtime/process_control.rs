@@ -44,6 +44,18 @@ async fn terminate_agent_process_tree(child: &mut tokio::process::Child, session
     }
 }
 
+#[cfg(test)]
+async fn drain_aborted_agent_output(output_rx: &mut mpsc::Receiver<AgentProcessEvent>) {
+    output_rx.close();
+    let started = Instant::now();
+    while let Some(remaining) = AGENT_ABORT_OUTPUT_DRAIN_TIMEOUT.checked_sub(started.elapsed()) {
+        match tokio::time::timeout(remaining, output_rx.recv()).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
 #[cfg(unix)]
 fn signal_agent_process_group(process_id: u32, signal: i32) -> std::io::Result<()> {
     let process_group = i32::try_from(process_id)
@@ -59,16 +71,5 @@ fn signal_agent_process_group(process_id: u32, signal: i32) -> std::io::Result<(
         Ok(())
     } else {
         Err(error)
-    }
-}
-
-async fn drain_aborted_agent_output(output_rx: &mut mpsc::Receiver<AgentProcessEvent>) {
-    output_rx.close();
-    let started = Instant::now();
-    while let Some(remaining) = AGENT_ABORT_OUTPUT_DRAIN_TIMEOUT.checked_sub(started.elapsed()) {
-        match tokio::time::timeout(remaining, output_rx.recv()).await {
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
     }
 }
