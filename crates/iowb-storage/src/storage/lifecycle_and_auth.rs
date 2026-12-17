@@ -247,6 +247,18 @@ impl Storage {
                 CREATE INDEX IF NOT EXISTS idx_session_drafts_session
                     ON session_drafts(session_id, updated_at DESC);
 
+                -- Imported CLI sessions are virtual records and do not have a
+                -- row in `sessions`, so their drafts need a user-scoped store
+                -- that does not require the internal-session foreign key.
+                CREATE TABLE IF NOT EXISTS external_session_drafts (
+                    user_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(user_id, session_id),
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+
                 CREATE TABLE IF NOT EXISTS queued_chat_prompts (
                     request_id TEXT PRIMARY KEY,
                     user_id TEXT NOT NULL,

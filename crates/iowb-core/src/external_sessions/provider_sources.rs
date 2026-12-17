@@ -60,6 +60,14 @@ fn update_claude_builder(sessions: &mut HashMap<String, SessionBuilder>, entry: 
         value_timestamp(entry.get("timestamp")),
     );
 
+    if entry.get("type").and_then(Value::as_str) == Some("api-request-route") {
+        builder.claude_route_evidence = builder
+            .claude_route_evidence
+            .merge(claude_api_route_evidence(
+                entry.get("provider").and_then(Value::as_str),
+            ));
+    }
+
     let Some(role) = entry
         .get("message")
         .and_then(|message| message.get("role"))
@@ -67,6 +75,18 @@ fn update_claude_builder(sessions: &mut HashMap<String, SessionBuilder>, entry: 
     else {
         return;
     };
+    if role == "assistant"
+        && let Some(model) = entry
+            .get("message")
+            .and_then(|message| message.get("model"))
+            .and_then(Value::as_str)
+    {
+        builder.claude_route_evidence =
+            builder.claude_route_evidence.merge(claude_model_route_evidence(model));
+        if builder.model.is_none() {
+            builder.model = Some(model.to_string());
+        }
+    }
     let content = extract_text(
         entry
             .get("message")
@@ -81,12 +101,22 @@ fn update_claude_builder(sessions: &mut HashMap<String, SessionBuilder>, entry: 
     if role == "user" && builder.first_user.is_none() {
         builder.first_user = Some(content);
     }
-    if role == "assistant" && builder.model.is_none() {
-        builder.model = entry
-            .get("message")
-            .and_then(|message| message.get("model"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+}
+
+fn claude_model_route_evidence(model: &str) -> ClaudeRouteEvidence {
+    if gateway_model_namespace(model).is_some() {
+        return ClaudeRouteEvidence::IoGateway;
+    }
+    ClaudeRouteEvidence::Unknown
+}
+
+fn claude_api_route_evidence(provider: Option<&str>) -> ClaudeRouteEvidence {
+    // Claude Code 2.1.346 records `firstParty` for its direct Anthropic route.
+    // A configured custom endpoint is ambiguous: it may be Gateway, a local
+    // proxy, or another provider, so only model namespace evidence can resolve it.
+    match provider {
+        Some("firstParty") => ClaudeRouteEvidence::Native,
+        _ => ClaudeRouteEvidence::Unknown,
     }
 }
 
@@ -572,9 +602,12 @@ fn finish_builder(
         .last_activity
         .or(fallback_time)
         .unwrap_or_else(|| DateTime::from_timestamp(0, 0).expect("Unix epoch is valid"));
+    let runtime = (provider == Provider::Claude)
+        .then(|| builder.claude_route_evidence.runtime())
+        .flatten();
     Some(ExternalSessionRecord {
         summary: SessionSummary {
-            runtime: (provider == Provider::Claude).then_some(ChatRuntime::NativeCli),
+            runtime,
             id: builder.id,
             provider,
             external: true,

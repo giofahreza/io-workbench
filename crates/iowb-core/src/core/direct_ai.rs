@@ -318,10 +318,10 @@ fn direct_ai_request_candidates(base_url: &str, model: &str) -> Vec<DirectAiRequ
     };
     let root = root.trim_end_matches('/').to_string();
     let base = base_url.trim_end_matches('/').to_string();
-    let prefix = gateway_model_prefix(model).unwrap_or_default();
+    let prefix = gateway_model_namespace(model).unwrap_or_default();
 
     let mut candidates = Vec::new();
-    match prefix.as_str() {
+    match prefix {
         "cld" => {
             push_direct_ai_candidate(
                 &mut candidates,

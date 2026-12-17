@@ -1,9 +1,27 @@
     use super::{
         AUTO_SESSION_TITLE_MAX_CHARS, ForkSessionRequest, SessionLifetimeTokenUsage, SessionMode,
-        SessionSpentTokenUsage, SessionSummary, WsClientCommand, WsServerEvent, ProcessStream, session_title_from_prompt,
+        SessionSpentTokenUsage, SessionSummary, WsClientCommand, WsServerEvent, ProcessStream,
+        gateway_model_namespace, is_gateway_model_id, session_title_from_prompt,
     };
     use chrono::{DateTime, Utc};
     use serde_json::json;
+
+    #[test]
+    fn ac_020_shared_gateway_model_id_classifier_covers_known_namespaces() {
+        for prefix in [
+            "agw", "cod", "proxy", "gateway", "aiproxy", "cld", "gem", "cop", "ctm",
+            "dsk", "glm", "grk", "min",
+        ] {
+            let model = format!("{prefix}:provider-model-4");
+            assert!(is_gateway_model_id(&model), "{model}");
+            assert_eq!(gateway_model_namespace(&model), Some(prefix));
+        }
+        assert_eq!(gateway_model_namespace("AGW:claude-sonnet-4-5"), Some("agw"));
+        for model in ["claude-sonnet-4-5", "unknown:model-4", "agw:", "not-a-model"] {
+            assert!(!is_gateway_model_id(model), "{model}");
+            assert_eq!(gateway_model_namespace(model), None, "{model}");
+        }
+    }
 
     #[test]
     fn start_session_fast_round_trips_and_defaults_to_unspecified() {

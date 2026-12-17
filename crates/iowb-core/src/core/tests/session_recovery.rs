@@ -103,6 +103,7 @@
             active: true,
             model: Some("gpt-test".to_string()),
             runtime: Some(ChatRuntime::NativeCli),
+            runtime_pinned: true,
             effort: Some("medium".to_string()),
             mode: Some("default".to_string()),
             thinking: Some(false),
@@ -581,7 +582,7 @@
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn codex_rollout_sync_appends_missing_workbench_turn_once() {
+    async fn codex_gateway_rollout_sync_does_not_duplicate_provider_owned_turns() {
         let root = std::env::temp_dir().join(format!("iowb-codex-sync-{}", Uuid::new_v4()));
         let project = root.join("project");
         let config_dir = root.join("config");
@@ -589,6 +590,9 @@
 
         let native_id = "44444444-4444-4444-8444-444444444444";
         let now = Utc::now();
+        let repeated_prompt = "same Gateway prompt";
+        let first_answer = "first Gateway answer";
+        let second_answer = "second Gateway answer";
         let rollout = root
             .join(".codex/sessions/2026/08/06")
             .join(format!("rollout-2026-08-06T00-00-00-{native_id}.jsonl"));
@@ -596,28 +600,75 @@
         std::fs::write(
             &rollout,
             format!(
-                "{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 serde_json::json!({
+                    "ordinal": 0,
                     "timestamp": now,
                     "type": "session_meta",
                     "payload": {"id": native_id, "cwd": project}
                 }),
                 serde_json::json!({
-                    "timestamp": now,
-                    "type": "event_msg",
+                    "ordinal": 1,
+                    "timestamp": now + chrono::Duration::milliseconds(1),
+                    "type": "response_item",
                     "payload": {
-                        "type": "user_message",
-                        "message": "original cli prompt",
-                        "kind": "plain"
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "original cli prompt"}]
                     }
                 }),
                 serde_json::json!({
-                    "timestamp": now,
+                    "ordinal": 2,
+                    "timestamp": now + chrono::Duration::milliseconds(2),
                     "type": "response_item",
                     "payload": {
                         "type": "message",
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": "original cli answer"}]
+                    }
+                }),
+                serde_json::json!({
+                    "ordinal": 3,
+                    "timestamp": now + chrono::Duration::milliseconds(3),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": repeated_prompt}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "gateway-turn-1"}
+                    }
+                }),
+                serde_json::json!({
+                    "ordinal": 4,
+                    "timestamp": now + chrono::Duration::milliseconds(4),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": first_answer}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "gateway-turn-1"}
+                    }
+                }),
+                serde_json::json!({
+                    "ordinal": 5,
+                    "timestamp": now + chrono::Duration::milliseconds(5),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": repeated_prompt}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "gateway-turn-2"}
+                    }
+                }),
+                serde_json::json!({
+                    "ordinal": 6,
+                    "timestamp": now + chrono::Duration::milliseconds(6),
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": second_answer}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "gateway-turn-2"}
                     }
                 })
             ),
@@ -634,7 +685,7 @@
                 Some("workbench-session".to_string()),
                 false,
                 None,
-                None,
+                Some(ChatRuntime::IoGateway),
                 None,
                 None,
                 None,
@@ -647,15 +698,37 @@
             .await
             .expect("native id");
 
-        let appended = sessions
+        for (role, content) in [
+            (MessageRole::User, repeated_prompt),
+            (MessageRole::Assistant, first_answer),
+            (MessageRole::User, repeated_prompt),
+            (MessageRole::Assistant, second_answer),
+        ] {
+            sessions
+                .append_message(&internal.id, role, content)
+                .await
+                .expect("store Gateway turn");
+        }
+
+        let original_rollout = std::fs::read_to_string(&rollout).expect("original rollout");
+        for (run_id, answer) in [("gateway-run-1", first_answer), ("gateway-run-2", second_answer)] {
+            let mirrored = sessions
             .sync_codex_turn_to_native_rollout(
                 &internal.id,
-                "continued in Workbench",
-                "answer from Workbench",
+                repeated_prompt,
+                answer,
+                ChatRuntime::IoGateway,
+                Some(run_id),
             )
             .await
-            .expect("sync append");
-        assert!(appended);
+                .expect("Gateway rollout sync");
+            assert!(!mirrored, "the app-server already wrote this native turn");
+        }
+        assert_eq!(
+            original_rollout,
+            std::fs::read_to_string(&rollout).expect("unchanged provider rollout"),
+            "Gateway sync must not append a second provider-owned copy"
+        );
 
         let messages = sessions
             .messages_including_external(&internal.id)
@@ -669,25 +742,12 @@
             [
                 "original cli prompt",
                 "original cli answer",
-                "continued in Workbench",
-                "answer from Workbench"
+                repeated_prompt,
+                first_answer,
+                repeated_prompt,
+                second_answer
             ]
         );
-
-        let second = sessions
-            .sync_codex_turn_to_native_rollout(
-                &internal.id,
-                "continued in Workbench",
-                "answer from Workbench",
-            )
-            .await
-            .expect("sync duplicate");
-        assert!(!second);
-        let messages_after_second = sessions
-            .messages_including_external(&internal.id)
-            .await
-            .expect("messages after duplicate sync");
-        assert_eq!(messages_after_second.len(), messages.len());
 
         drop(sessions);
         drop(storage);
@@ -768,6 +828,8 @@
                 &internal.id,
                 "continued in Workbench",
                 "Native answer with different formatting",
+                ChatRuntime::NativeCli,
+                None,
             )
             .await
             .expect("sync existing response");
@@ -784,7 +846,13 @@
             "tokens used\n{\"output_tokens\":8}"
         );
         let transcript_appended = sessions
-            .sync_codex_turn_to_native_rollout(&internal.id, "another prompt", transcript)
+            .sync_codex_turn_to_native_rollout(
+                &internal.id,
+                "another prompt",
+                transcript,
+                ChatRuntime::NativeCli,
+                None,
+            )
             .await
             .expect("sync transcript");
         assert!(!transcript_appended);
@@ -1497,7 +1565,7 @@
             cache.messages.insert(
                 cache_key,
                 CachedExternalMessages {
-                    modified_at: None,
+                    fingerprint: None,
                     estimated_bytes,
                     last_access: Instant::now(),
                     total_count: cached_messages.len(),

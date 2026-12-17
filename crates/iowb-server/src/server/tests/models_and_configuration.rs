@@ -731,6 +731,54 @@
     }
 
     #[test]
+    fn ac_025_claude_config_directory_prefers_configured_history_root() {
+        let configured = std::path::PathBuf::from("/tmp/claude-custom-config");
+        let cli_home = std::path::PathBuf::from("/tmp/iowb-cli-home");
+        let home = std::path::PathBuf::from("/tmp/user-home");
+
+        assert_eq!(
+            Some(configured.clone()),
+            resolve_claude_config_directory(
+                Some(configured.clone()),
+                Some(cli_home.clone()),
+                Some(home.clone()),
+            ),
+        );
+        assert_eq!(
+            Some(cli_home.join(".claude")),
+            resolve_claude_config_directory(None, Some(cli_home), Some(home.clone())),
+        );
+        assert_eq!(
+            Some(home.join(".claude")),
+            resolve_claude_config_directory(None, None, Some(home)),
+        );
+    }
+
+    #[tokio::test]
+    async fn ac_025_claude_token_usage_reads_custom_config_history_directory() {
+        let root = std::env::temp_dir().join(format!("iowb-claude-usage-{}", uuid::Uuid::new_v4()));
+        let project_path = "/synthetic/configured-project";
+        let session_id = "ac025-claude-session";
+        let session_file = claude_session_file(&root, project_path, session_id);
+        std::fs::create_dir_all(session_file.parent().expect("Claude project directory"))
+            .expect("create Claude project directory");
+        std::fs::write(
+            &session_file,
+            r#"{"type":"assistant","message":{"id":"msg-custom","usage":{"input_tokens":11,"output_tokens":7}}}"#,
+        )
+        .expect("write Claude session fixture");
+
+        let snapshot = claude_token_usage_from_config_dir(&root, project_path, session_id)
+            .await
+            .expect("read usage from configured Claude directory");
+        assert_eq!(18, snapshot.usage.used);
+        assert_eq!(11, snapshot.usage.input);
+        assert_eq!(7, snapshot.usage.output);
+
+        std::fs::remove_dir_all(root).expect("remove Claude usage fixture");
+    }
+
+    #[test]
     fn parses_latest_codex_usage() {
         let content = r#"
 {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":4,"cache_write_input_tokens":2,"output_tokens":2,"total_tokens":12},"model_context_window":1000}}}

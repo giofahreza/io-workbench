@@ -63,11 +63,32 @@ fallback. Explicit legacy argument/stdin overrides or
   and request IDs prevent a client replay or Workbench restart from generating
   the same accepted prompt again. An ambiguous outcome is reported for inspection,
   not automatically resent.
+- Queued-turn recovery uses the paginated turn-list API when available. If an
+  older app-server rejects it with JSON-RPC `-32601`, Workbench reads
+  `thread/read` with `includeTurns` and matches the stable client message ID
+  before accepting a recovered turn. Native thread reads use embedded turn
+  items when their list APIs are unsupported.
 - Native history is merged with Workbench rows, including later CLI turns,
   while retaining local message IDs, raw slash-command drafts, and errors.
-  Workbench does not append synthetic messages to provider-owned rollout files.
+  The merged-history cache checks both the stored message-history version and
+  the provider transcript's file identity, size, and nanosecond modification
+  time, so CLI appends invalidate snapshots even when the file timestamp alone
+  is unchanged. Workbench does not append synthetic messages to provider-owned
+  rollout files.
 - Shared connections close only their own transport, not the daemon or another
   client's CLI. Gateway credentials are never attached to a shared native runtime.
+- Gateway sessions have a separate shell configuration boundary. Workbench
+  supplies the Gateway URL and credential to its app-server process; a shell
+  `codex` does not inherit that server-side configuration. Continuing the same
+  thread in the CLI requires access to the same native session store and project
+  directory, plus a compatible provider endpoint configured locally. If those
+  conditions cannot be established, keep the Workbench session on IO Gateway
+  and report that CLI continuation is unavailable. Do not silently switch
+  routes or copy history into a new thread and call it continuation.
+- Codex turns executed through Workbench's Gateway-configured CLI are already
+  written to the native rollout by Codex. Workbench skips the Gateway rollout
+  mirror so each provider turn appears once. This does not configure the shell
+  CLI's Gateway endpoint or prove that its provider route can resume the thread.
 - Native permissions remain in force. Approval and user-input requests currently
   need to be answered in the attached Codex CLI; Workbench warns about this and
   neither auto-declines nor bypasses them. Web/mobile approval controls are not
@@ -99,16 +120,11 @@ flowchart TD
 ```sh
 cargo test -p iowb-core -p iowb-storage -p iowb-server --lib
 cargo build -p iowb-cli --bin io-workbench
-python3 scripts/test-codex-session-switching.py
 ```
 
-The integration script runs the real Codex TUI, daemon, native protocol and
-Workbench HTTP/WebSocket endpoints. A loopback Responses fixture replaces model
-calls; credentials, homes, database, sockets and project are disposable. It checks
-both history directions, private-writer handoff, active-turn rejection, native
-queue atomicity, request deduplication and restart recovery without touching
-production conversations or stopping a production daemon. It also verifies that
-native approval requests reach a second subscribed client and that a decline
-from that client resolves the request without bypassing the native policy.
+The Codex and Workbench handoff paths were manually checked in both directions
+against a loopback Responses fixture using disposable credentials, homes,
+database, sockets and project. No automated end-to-end integration script is
+included in this checkout.
 
 Protocol reference: <https://learn.chatgpt.com/docs/app-server>.

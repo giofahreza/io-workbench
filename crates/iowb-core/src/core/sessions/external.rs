@@ -89,13 +89,11 @@ impl SessionManager {
             let cache = self.external_cache.read().await;
             for record in &mut records {
                 let key = external_session_cache_key(record);
-                let modified_at = std::fs::metadata(&record.file_path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok();
+                let fingerprint = external_file_fingerprint(&record.file_path);
                 if let Some(cached) = cache
                     .messages
                     .get(&key)
-                    .filter(|cached| cached.modified_at == modified_at)
+                    .filter(|cached| fingerprint.is_some() && cached.fingerprint == fingerprint)
                 {
                     record.summary.message_count = cached.total_count;
                 }
@@ -661,13 +659,11 @@ impl SessionManager {
         limit: usize,
     ) -> (Vec<ChatMessage>, usize) {
         let key = external_session_cache_key(record);
-        let modified_at = std::fs::metadata(&record.file_path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
+        let fingerprint = external_file_fingerprint(&record.file_path);
         {
             let mut cache = self.external_cache.write().await;
             if let Some(cached) = cache.messages.get_mut(&key) {
-                if cached.modified_at == modified_at {
+                if fingerprint.is_some() && cached.fingerprint == fingerprint {
                     cached.last_access = Instant::now();
                     let start = cached.messages.len().saturating_sub(limit);
                     return (cached.messages[start..].to_vec(), cached.total_count);
@@ -711,13 +707,11 @@ impl SessionManager {
 
     async fn external_messages(&self, record: &ExternalSessionRecord) -> Arc<Vec<ChatMessage>> {
         let key = external_session_cache_key(record);
-        let modified_at = std::fs::metadata(&record.file_path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
+        let fingerprint = external_file_fingerprint(&record.file_path);
         {
             let mut cache = self.external_cache.write().await;
             if let Some(cached) = cache.messages.get_mut(&key) {
-                if cached.modified_at == modified_at && cached.complete {
+                if fingerprint.is_some() && cached.fingerprint == fingerprint && cached.complete {
                     cached.last_access = Instant::now();
                     return cached.messages.clone();
                 } else if let Some(stale) = cache.messages.remove(&key) {
@@ -728,7 +722,7 @@ impl SessionManager {
 
         let cache_warning_session_id = record.summary.id.clone();
         let cache_warning_provider = record.summary.provider;
-        let fingerprint_before = external_file_fingerprint(&record.file_path);
+        let fingerprint_before = fingerprint;
         let file_path = record.file_path.display().to_string();
         let persisted = fingerprint_before.as_ref().and_then(|fingerprint| {
             let storage_fingerprint = ExternalHistoryFingerprint {
@@ -816,7 +810,7 @@ impl SessionManager {
             cache.messages.insert(
                 key,
                 CachedExternalMessages {
-                    modified_at,
+                    fingerprint: fingerprint_before,
                     estimated_bytes: cached_bytes,
                     last_access: Instant::now(),
                     total_count,

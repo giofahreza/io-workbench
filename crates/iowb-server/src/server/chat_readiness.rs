@@ -196,8 +196,12 @@ fn chat_setup_problem(code: &str, message: &str, action: &str, docs: Option<&str
     serde_json::json!({ "code": code, "message": message, "action": action, "docsUrl": docs })
 }
 
-fn apply_imported_chat_catalog(catalog: &mut Value, imported: Option<&SessionSummary>) {
-    if !imported.is_some_and(|session| session.runtime == Some(ChatRuntime::NativeCli)) {
+fn apply_imported_chat_catalog(
+    catalog: &mut Value,
+    imported: Option<&SessionSummary>,
+    runtime: ChatRuntime,
+) {
+    if runtime != ChatRuntime::NativeCli || imported.is_none() {
         return;
     }
     catalog["nativeSessionSettings"] = Value::Bool(true);

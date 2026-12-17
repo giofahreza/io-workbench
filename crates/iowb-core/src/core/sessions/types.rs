@@ -34,7 +34,7 @@ enum HistoryWindowValue {
 
 #[derive(Clone)]
 struct CachedExternalMessages {
-    modified_at: Option<SystemTime>,
+    fingerprint: Option<ExternalFileFingerprint>,
     estimated_bytes: usize,
     last_access: Instant,
     total_count: usize,

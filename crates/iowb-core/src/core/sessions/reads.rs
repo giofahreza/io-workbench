@@ -136,15 +136,13 @@ impl SessionManager {
         record: &ExternalSessionRecord,
     ) -> Option<usize> {
         let key = external_session_cache_key(record);
-        let modified_at = std::fs::metadata(&record.file_path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
+        let fingerprint = external_file_fingerprint(&record.file_path);
         self.external_cache
             .read()
             .await
             .messages
             .get(&key)
-            .filter(|cached| cached.modified_at == modified_at)
+            .filter(|cached| fingerprint.is_some() && cached.fingerprint == fingerprint)
             .map(|cached| cached.total_count)
     }
 
@@ -212,7 +210,16 @@ impl SessionManager {
         session_id: &str,
         prompt: &str,
         assistant_output: &str,
+        runtime: ChatRuntime,
+        durable_run_id: Option<&str>,
     ) -> Result<bool> {
+        if runtime == ChatRuntime::IoGateway {
+            // The Codex CLI process running with Gateway settings persists
+            // these turns to its native rollout. Mirroring the Workbench copy
+            // here creates a second provider turn with the same prompt and
+            // response.
+            return Ok(false);
+        }
         let prompt = prompt.trim();
         let assistant_output = assistant_output.trim();
         if prompt.is_empty() || assistant_output.is_empty() {
@@ -234,6 +241,15 @@ impl SessionManager {
             return Ok(false);
         }
 
+        // Keep run-ID inspection and ordinal assignment atomic with respect
+        // to other Workbench writers for this external-history store.
+        let _external_sync = self.external_sync.lock().await;
+        let now = Utc::now();
+        let mut entries = Vec::new();
+        // A native CLI turn normally owns the corresponding rollout records.
+        // Keep this compatibility path for older native launch paths which
+        // may need Workbench to finish a partial pair.
+        let run_id = durable_run_id.unwrap_or("legacy-sync");
         let messages = load_external_messages(&record);
         let matching_prompt_index = messages.iter().rposition(|message| {
             message.role == MessageRole::User && message.content.trim() == prompt
@@ -248,18 +264,14 @@ impl SessionManager {
         if has_assistant_after_prompt {
             return Ok(false);
         }
-
-        let now = Utc::now();
-        let mut entries = Vec::new();
         if !has_prompt {
-            entries.push(codex_rollout_user_message(now, prompt));
+            entries.push(codex_rollout_user_message(now, prompt, run_id));
         }
-        if !has_assistant_after_prompt {
-            entries.push(codex_rollout_assistant_message(
-                now + chrono::Duration::milliseconds(entries.len() as i64),
-                assistant_output,
-            ));
-        }
+        entries.push(codex_rollout_assistant_message(
+            now + chrono::Duration::milliseconds(entries.len() as i64),
+            assistant_output,
+            run_id,
+        ));
         append_codex_rollout_entries(&record.file_path, &entries)?;
 
         {

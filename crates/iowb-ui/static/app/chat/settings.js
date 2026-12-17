@@ -337,6 +337,58 @@ function chatCliValue() {
   return CHAT_PROVIDERS_LOCAL.includes(v) ? v : "codex";
 }
 
+function chatSessionNeedsRouteChoice(session) {
+  return String(session?.provider || session?.cli || "").trim().toLowerCase() === "claude"
+    && session?.external === true
+    && session?.runtime == null
+    && session?.runtimePinned !== true;
+}
+
+function chatRuntimeForSession(session = null, sessionId = state.chatSessionId) {
+  const current = session || (sessionId ? findChatSession(sessionId) : null);
+  if (current?.runtime) return current.runtime;
+  if (chatSessionNeedsRouteChoice(current)) {
+    state.chatRuntimeChoices ||= {};
+    return state.chatRuntimeChoices[current.id] || null;
+  }
+  return state.newChatRuntime || null;
+}
+
+function chatSettingOverrideIntentForSession(sessionId = state.chatSessionId) {
+  if (sessionId && !String(sessionId).startsWith("local-")) {
+    const saved = getSessionOverridesFor(sessionId) || {};
+    return {
+      mode: saved.modeOverrideSelected === true,
+      thinking: saved.thinkingOverrideSelected === true,
+    };
+  }
+  return { ...(state.chatSettingOverrideIntent || {}) };
+}
+
+function markChatSettingOverrideSelected(name) {
+  if (!["mode", "thinking"].includes(name)) return;
+  state.chatSettingOverrideIntent ||= {};
+  state.chatSettingOverrideIntent[name] = true;
+  const sessionId = state.chatSessionId || state.pendingChatSessionId;
+  if (sessionId && !String(sessionId).startsWith("local-")) {
+    saveSessionOverrides(sessionId, { [`${name}OverrideSelected`]: true });
+  }
+}
+
+function chatRequestSettingOverrides(provider, values, selected = {}) {
+  if (String(provider || "").toLowerCase() !== "claude") {
+    // Keep the existing Codex and other-provider wire defaults intact. The
+    // unset-vs-explicit distinction applies to Claude's attached-terminal
+    // overrides, which the bridge rejects when sent without a user change.
+    return { ...values, thinking: values.thinking ?? false };
+  }
+  const overrides = {};
+  if (selected.mode === true) overrides.mode = normalizeChatMode(values.mode);
+  if (selected.thinking === true) overrides.thinking = Boolean(values.thinking);
+  // Claude fast overrides are intentionally unavailable in this UI.
+  return overrides;
+}
+
 function isGatewayModelValue(value) {
   return /^[a-z][a-z0-9_-]{1,12}:/i.test(String(value || "").trim());
 }
@@ -415,7 +467,8 @@ async function loadChatModelsIntoSelect(provider, refresh = false) {
   const generation = (state.chatModelsGeneration || 0) + 1;
   state.chatModelsGeneration = generation;
   const sessionId = state.chatSessionId || "";
-  const requestedRuntime = state.newChatRuntime || "";
+  const session = findChatSession(sessionId);
+  const requestedRuntime = chatRuntimeForSession(session, sessionId) || "";
   const scope = JSON.stringify([targetProvider, sessionId, requestedRuntime]);
   const previousCatalog = state.chatRouteCatalogScope === scope ? state.chatRouteCatalog : null;
   const currentRequest = () => state.chatModelsGeneration === generation
@@ -458,8 +511,10 @@ async function loadChatModelsIntoSelect(provider, refresh = false) {
       ? entries.map((m) => `<option value="${escapeHtml(m.value)}">${escapeHtml(m.label)}</option>`).join("")
       : `<option value="">No models available</option>`;
     const values = entries.map((m) => m.value);
+    const sessionModel = String(body.sessionModel ?? "").trim();
     const preferred = String(state.preferences.chatModel ?? "").trim();
     if (body.nativeSessionSettings === true && values.includes("")) select.value = "";
+    else if (sessionModel && values.includes(sessionModel)) select.value = sessionModel;
     else if (values.includes(preferred)) select.value = preferred;
     else if (values.includes(current)) select.value = current;
     else select.value = values[0] ?? "";
@@ -468,7 +523,8 @@ async function loadChatModelsIntoSelect(provider, refresh = false) {
   } catch (error) {
     if (currentRequest()) {
       state.chatRouteCatalog = { ...previousCatalog, ready: false, provider: targetProvider, models: [],
-        runtime: previousCatalog?.runtime || requestedRuntime || "native_cli",
+        runtime: previousCatalog?.runtime ?? (requestedRuntime || null),
+        routeUnknown: previousCatalog?.routeUnknown === true,
         problem: { message: "Could not check this chat route. Check the connection and Recheck.", action: "recheck",
           docsUrl: previousCatalog?.problem?.docsUrl || null } };
       state.chatRouteCatalogScope = scope;
@@ -494,21 +550,36 @@ function safeProviderDocsUrl(value) {
 function renderChatReadiness(body) {
   const route = qs("#chat-route");
   const existing = state.currentSession || (state.chatSessionId && findChatSession(state.chatSessionId));
+  const routeUnknown = body.routeUnknown === true || chatSessionNeedsRouteChoice(existing);
   if (route) {
-    route.disabled = body.pinned === true || Boolean(existing?.runtime);
-    route.value = route.disabled ? body.runtime : state.newChatRuntime || "";
+    route.disabled = !routeUnknown && (body.pinned === true || Boolean(existing?.runtime));
+    const option = route.querySelector?.('option[value=""]');
+    if (option) option.textContent = routeUnknown ? "Choose a route" : "Server default for new chat";
+    route.value = routeUnknown
+      ? (chatRuntimeForSession(existing, state.chatSessionId) || body.runtime || "")
+      : route.disabled ? (body.runtime || existing?.runtime || "") : state.newChatRuntime || "";
   }
   const card = qs("#chat-provider-readiness");
   if (!card) return;
-  card.classList.toggle("hidden", body.ready === true);
+  const routeNotice = routeUnknown ? String(body.routeChoiceNotice || body.problem?.message || "") : "";
+  card.classList.toggle("hidden", body.ready === true && !routeNotice);
   card.replaceChildren();
+  if (routeNotice) {
+    const message = document.createElement("p");
+    message.textContent = routeNotice;
+    card.append(message);
+  }
   if (body.ready === true) return;
-  const message = document.createElement("p");
-  message.textContent = body.problem?.message || "Check provider setup on the Workbench server.";
-  card.append(message);
-  const scope = document.createElement("small");
-  scope.textContent = body.readiness?.scope || "Install and authenticate on the Workbench server as the service user, not on your phone.";
-  card.append(scope);
+  if (!routeNotice) {
+    const message = document.createElement("p");
+    message.textContent = body.problem?.message || "Check provider setup on the Workbench server.";
+    card.append(message);
+  }
+  if (body.readiness?.scope && !routeNotice) {
+    const scope = document.createElement("small");
+    scope.textContent = body.readiness.scope || "Install and authenticate on the Workbench server as the service user, not on your phone.";
+    card.append(scope);
+  }
   for (const [raw, text] of [[body.problem?.docsUrl, "Official setup guide"],
     [body.readiness?.nodeAvailable === false || body.readiness?.npmAvailable === false ? body.readiness?.nodeInstallUrl : null, "Node.js installation guide"]]) {
     const url = safeProviderDocsUrl(raw);
@@ -609,6 +680,7 @@ function loadSessionOverridesIntoState(sessionId, session = null) {
     fast: state.preferences.chatFast,
   }, true);
   const localControls = normalizeSessionControls(getSessionOverridesFor(sessionId), true);
+  const savedIntent = getSessionOverridesFor(sessionId) || {};
   const sessionControls = normalizeSessionControls(session, false);
   const next = {
     cli: "codex",
@@ -620,10 +692,16 @@ function loadSessionOverridesIntoState(sessionId, session = null) {
     ...globalControls,
     ...localControls,
     ...sessionControls,
-    // The active prompt mode is a prompt configuration choice. A restored
-    // session's recorded mode describes that session; it must not replace the
-    // user's current mode selection when switching chats or refreshing one.
-    mode: globalControls.mode || "default",
+  };
+  // The active prompt mode is a prompt configuration choice. A restored
+  // session's recorded mode describes that session; it must not replace the
+  // user's current mode selection when switching chats or refreshing one.
+  next.mode = next.cli === "claude"
+    ? localControls.mode || sessionControls.mode || "default"
+    : globalControls.mode || "default";
+  state.chatSettingOverrideIntent = {
+    mode: savedIntent.modeOverrideSelected === true,
+    thinking: savedIntent.thinkingOverrideSelected === true,
   };
   state.preferences.chatCli = next.cli;
   state.preferences.chatProvider = next.cli;

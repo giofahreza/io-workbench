@@ -54,12 +54,12 @@ fn runtime_status_label(status: iowb_protocol::SessionRuntimeStatus) -> &'static
 }
 
 fn uses_codex_aiproxy_cli_runtime(model: &str) -> bool {
-    gateway_model_prefix(model).is_some_and(|prefix| prefix == "cod")
+    gateway_model_namespace(model).is_some_and(|prefix| prefix == "cod")
 }
 
 #[cfg(test)]
 fn uses_claude_aiproxy_cli_runtime(model: &str) -> bool {
-    let Some(prefix) = gateway_model_prefix(model) else {
+    let Some(prefix) = gateway_model_namespace(model) else {
         return false;
     };
     prefix != "cod"

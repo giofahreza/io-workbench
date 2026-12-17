@@ -53,6 +53,47 @@ of an imported conversation requires the live bridge because Workbench cannot
 reliably rule out another native owner. Linux was tested; other Unix platforms
 have not been exercised by the integration harness.
 
+IO Gateway credentials and endpoint configuration are supplied to Workbench's
+server-side Claude process; a shell `claude` does not inherit them. Continuing
+the same Gateway-backed conversation from a CLI requires the CLI to use the
+same project directory, Claude session store, native UUID, and a compatible
+Gateway endpoint and local credentials. A matching UUID alone does not prove
+cross-route continuity. If the CLI cannot use that configuration, keep the
+Workbench conversation pinned to IO Gateway and explain the limitation instead
+of silently switching to a native route or copying history into another session.
+
+## Imported route evidence
+
+Imported Claude sessions keep their provider UUID and transcript. Workbench
+infers Native CLI only from Claude Code's saved `api-request-route` record for
+the `firstParty` provider. It infers IO Gateway from a recognized Gateway
+namespace in an assistant transcript model ID. An unprefixed `claude-*` model,
+`customEndpoint` route, missing evidence, unsupported evidence, or conflicting
+evidence does not establish a route; the session remains unknown until the user
+chooses Native CLI or IO Gateway for that session. The choice is stored after a
+successful continuation and then stays pinned when the global route changes.
+
+Before choosing IO Gateway, verify that the CLI and Workbench use compatible
+Gateway endpoints and credentials. A `customEndpoint` record does not identify
+which endpoint was used, and the same Claude UUID does not prove that the two
+clients share provider-side state. If that compatibility is uncertain, keep the
+session's route unknown until it can be checked; do not silently substitute a
+different provider session or copy the transcript.
+
+Attached native Claude terminals own their permission, thinking, and fast
+settings. Web and Android omit untouched defaults from the turn request. A
+deliberately selected unsupported override is still rejected, with the prompt
+left available for retry.
+
+Detached Native CLI and IO Gateway turns use Claude Code's print-mode CLI.
+Permission mode and effort are supported per invocation through
+--permission-mode and --effort. The Gateway route adds its configured endpoint
+and credentials to that process; Native CLI does not receive the Workbench
+Gateway credentials. These values belong to the selected chat, and omitted
+settings are not carried over from another chat. Claude thinking and fast
+overrides are not supported by this launch path and are omitted by the Web and
+mobile clients.
+
 ## Delivery and recovery
 
 - The mod spawns a local Workbench helper that listens on an ephemeral IPv4
@@ -83,8 +124,8 @@ have not been exercised by the integration harness.
 ## Boundaries
 
 This is an integration with Claude's mods API, not an implementation of Claude
-Remote Control and not complete CLI feature parity. It was tested with Claude
-Code **2.1.332**; older builds or organization policies that disable mods may
+Remote Control and not complete CLI feature parity. The current route parser
+was checked against Claude Code **2.1.346**; older builds or organization policies that disable mods may
 prevent the bridge from loading.
 
 Tool permission prompts and interactive questions remain in the terminal. The
@@ -106,15 +147,12 @@ active turn.
 ```sh
 cargo build -p iowb-cli --bin io-workbench
 cargo test -p iowb-core -p iowb-storage -p iowb-server --lib
-python3 scripts/test-claude-session-switching.py
 ```
 
-The integration script runs a real Claude TUI and Workbench against a loopback
-Anthropic API fixture with disposable configuration and a dummy key. It verifies
-both switching directions, request deduplication, server restart during a turn,
-busy rejection, targeted abort, terminal approval routing, helper-loss
-uncertainty, `/clear`, `/resume`, and closed-terminal continuation. It does not
-send inference to an external provider or use personal provider credentials.
+The Claude and Workbench handoff paths were manually checked in both directions
+against a loopback Anthropic API fixture with disposable configuration and a
+dummy key. No automated end-to-end integration script is included in this
+checkout.
 
 Sources: [Claude mods API](https://code.claude.com/docs/en/plugins/mods/api),
 [mods reference](https://code.claude.com/docs/en/plugins/mods/reference), and

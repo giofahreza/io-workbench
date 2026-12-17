@@ -268,6 +268,7 @@ impl AppState {
                     session_id: command_session_id,
                     model: model.clone(),
                     runtime,
+                    requested_runtime: None,
                 },
                 &prompt,
                 user_id.as_deref().unwrap_or("local"),
@@ -573,6 +574,8 @@ impl AppState {
             return Err(error);
         }
 
+        session = self.sessions.pin_runtime(&session.id, runtime).await?;
+
         self.ws_hub.publish(WsServerEvent::ActiveSessions {
             sessions: self.sessions.list_active().await,
         });
@@ -752,6 +755,7 @@ impl AppState {
             active: false,
             model: source.model.clone(),
             runtime: source.runtime,
+            runtime_pinned: source.runtime_pinned,
             effort: source.effort.clone(),
             mode: source.mode.clone(),
             thinking: source.thinking,

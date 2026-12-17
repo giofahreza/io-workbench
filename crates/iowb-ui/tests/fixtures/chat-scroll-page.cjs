@@ -22,7 +22,7 @@ function syntheticMessage(index, sessionId = 'scroll-regression') {
 // Real application startup, DOM, CSS, API client, websocket handlers and timers.
 // Only external I/O is synthetic. Nothing is read from a running workbench or a
 // developer's config, and unexpected external resources are blocked.
-async function openChatScrollPage(browser, { width = 1280, autoScroll = false, provider = 'claude' } = {}) {
+async function openChatScrollPage(browser, { width = 1280, autoScroll = false, provider = 'claude', authStatusFailures = 0 } = {}) {
   const context = await browser.newContext({
     viewport: { width, height: 900 }, serviceWorkers: 'block',
   });
@@ -33,6 +33,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
   const sockets = [];
   const clientMessages = [];
   const gates = new Map();
+  let authStatusFailuresRemaining = authStatusFailures;
   let deleteStatus = 200;
   const session = {
     id: 'scroll-regression', provider, title: 'Synthetic scroll regression',
@@ -79,6 +80,11 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
       path: url.pathname, query: url.search, method: request.method(), startedAt: Date.now(),
     };
     requests.push(entry);
+    if (url.pathname === '/api/auth/status' && authStatusFailuresRemaining > 0) {
+      authStatusFailuresRemaining -= 1;
+      entry.failed = true;
+      return route.abort('failed');
+    }
     let body = {};
     let responseStatus = 200;
     let gateKind = '';

@@ -46,7 +46,8 @@ test('running chats queue the next prompt, keep Stop separate, and clear drafts 
     const queuedCommand = fixture.clientMessages.find(message => message.type === 'queue_session_prompt');
     assert.ok(queuedCommand, 'running chat sends the queue command');
     assert.equal(queuedCommand.request.prompt, 'follow up while running');
-    assert.equal(queuedCommand.request.thinking, false);
+    assert.equal(queuedCommand.request.thinking, undefined,
+      'an untouched Claude default is omitted from queued prompts');
     assert.equal(queuedCommand.request.sessionId, fixture.session.id);
     assert.equal(fixture.clientMessages.some(message => message.type === 'start_session'), false);
     assert.equal(await page.locator('#chat-prompt').inputValue(), 'follow up while running');
@@ -100,6 +101,142 @@ test('running chats queue the next prompt, keep Stop separate, and clear drafts 
     assert.deepEqual(fixture.errors, []);
   } finally {
     await fixture.close();
+    await browser.close();
+  }
+});
+
+test('Claude WebSocket start and queue requests omit untouched settings but preserve explicit false', {
+  skip: !process.env.PLAYWRIGHT_MODULE,
+}, async () => {
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
+  const browser = await chromium.launch({
+    headless: true,
+    ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}),
+  });
+  try {
+    const startFixture = await openChatScrollPage(browser, { provider: 'claude' });
+    try {
+      await startFixture.stopPolling();
+      await startFixture.page.locator('#chat-prompt').fill('Claude normal start');
+      await startFixture.page.locator('#chat-submit').click();
+      await startFixture.waitForRequests(
+        () => startFixture.clientMessages.filter(message => message.type === 'start_session'), 1,
+      );
+      const start = startFixture.clientMessages.find(message => message.type === 'start_session');
+      assert.equal(start.mode, undefined);
+      assert.equal(start.thinking, undefined);
+      assert.equal(start.fast, undefined);
+
+      const explicitFixture = await openChatScrollPage(browser, { provider: 'claude' });
+      try {
+        await explicitFixture.stopPolling();
+        await explicitFixture.page.evaluate(() => saveSessionOverrides('scroll-regression', {
+          mode: 'default', thinking: false,
+          modeOverrideSelected: true, thinkingOverrideSelected: true,
+        }));
+        await explicitFixture.page.locator('#chat-prompt').fill('Claude explicit false start');
+        await explicitFixture.page.locator('#chat-submit').click();
+        await explicitFixture.waitForRequests(
+          () => explicitFixture.clientMessages.filter(message => message.type === 'start_session'), 1,
+        );
+        const explicitStart = explicitFixture.clientMessages.find(message => message.type === 'start_session');
+        assert.equal(explicitStart.mode, 'default');
+        assert.equal(explicitStart.thinking, false);
+        assert.equal(explicitStart.fast, undefined);
+      } finally {
+        await explicitFixture.close();
+      }
+    } finally {
+      await startFixture.close();
+    }
+
+    const queueFixture = await openChatScrollPage(browser, { provider: 'claude' });
+    try {
+      const { page } = queueFixture;
+      await queueFixture.stopPolling();
+      await queueFixture.startStream();
+
+      await page.locator('#chat-prompt').fill('Claude untouched queue');
+      await openFollowUpMenu(page);
+      await page.locator('[data-chat-send-option="queue"]').click();
+      await page.waitForFunction(() => Object.values(state.chatQueuedPrompts || {})
+        .some(entry => entry.status === 'sending'));
+      const untouchedQueue = queueFixture.clientMessages.find(message => message.type === 'queue_session_prompt');
+      assert.equal(untouchedQueue.request?.mode, undefined);
+      assert.equal(untouchedQueue.request?.thinking, undefined);
+      assert.equal(untouchedQueue.request?.fast, undefined);
+      queueFixture.send({
+        type: 'prompt_queue_status', sessionId: queueFixture.session.id,
+        requestId: untouchedQueue.request.requestId, prompt: 'Claude untouched queue', status: 'queued',
+      });
+      await page.waitForFunction(() => document.querySelector('#chat-prompt').value === '');
+      queueFixture.send({
+        type: 'prompt_queue_status', sessionId: queueFixture.session.id,
+        requestId: untouchedQueue.request.requestId, prompt: 'Claude untouched queue', status: 'delivered',
+      });
+
+      await page.evaluate(() => saveSessionOverrides('scroll-regression', {
+        mode: 'default', thinking: false,
+        modeOverrideSelected: true, thinkingOverrideSelected: true,
+      }));
+      await page.locator('#chat-prompt').fill('Claude explicit false queue');
+      await openFollowUpMenu(page);
+      await page.locator('[data-chat-send-option="queue"]').click();
+      await page.waitForFunction(() => Object.values(state.chatQueuedPrompts || {})
+        .some(entry => entry.status === 'sending'));
+      const explicitQueue = queueFixture.clientMessages
+        .filter(message => message.type === 'queue_session_prompt').at(-1);
+      assert.equal(explicitQueue.request?.mode, 'default');
+      assert.equal(explicitQueue.request?.thinking, false);
+      assert.equal(explicitQueue.request?.fast, undefined);
+      assert.deepEqual(queueFixture.errors, []);
+    } finally {
+      await queueFixture.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('AC-023 Codex start and queue requests retain the existing false thinking default', {
+  skip: !process.env.PLAYWRIGHT_MODULE,
+}, async () => {
+  const { chromium } = require(process.env.PLAYWRIGHT_MODULE);
+  const browser = await chromium.launch({
+    headless: true,
+    ...(process.env.CHROME_EXECUTABLE ? { executablePath: process.env.CHROME_EXECUTABLE } : {}),
+  });
+  try {
+    const startFixture = await openChatScrollPage(browser, { provider: 'codex' });
+    try {
+      await startFixture.stopPolling();
+      await startFixture.page.locator('#chat-prompt').fill('Codex default start');
+      await startFixture.page.locator('#chat-submit').click();
+      await startFixture.waitForRequests(
+        () => startFixture.clientMessages.filter(message => message.type === 'start_session'), 1,
+      );
+      const start = startFixture.clientMessages.find(message => message.type === 'start_session');
+      assert.equal(start.thinking, false);
+    } finally {
+      await startFixture.close();
+    }
+
+    const queueFixture = await openChatScrollPage(browser, { provider: 'codex' });
+    try {
+      await queueFixture.stopPolling();
+      await queueFixture.startStream();
+      await queueFixture.page.locator('#chat-prompt').fill('Codex default queued turn');
+      await openFollowUpMenu(queueFixture.page);
+      await queueFixture.page.locator('[data-chat-send-option="queue"]').click();
+      await queueFixture.waitForRequests(
+        () => queueFixture.clientMessages.filter(message => message.type === 'queue_session_prompt'), 1,
+      );
+      const queued = queueFixture.clientMessages.find(message => message.type === 'queue_session_prompt');
+      assert.equal(queued.request.thinking, false);
+    } finally {
+      await queueFixture.close();
+    }
+  } finally {
     await browser.close();
   }
 });

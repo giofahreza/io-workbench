@@ -1,8 +1,18 @@
 #[test]
+fn ac_019_unknown_chat_route_catalog_is_selectable_and_explains_gateway_compatibility() {
+    let catalog = unknown_chat_route_catalog(Provider::Claude);
+    assert_eq!(catalog["routeUnknown"], true);
+    assert_eq!(catalog["runtime"], Value::Null);
+    assert_eq!(catalog["pinned"], false);
+    let notice = catalog["routeChoiceNotice"].as_str().unwrap();
+    assert!(notice.contains("compatible endpoint and credentials"));
+}
+
+#[test]
 fn claude_native_catalog_offers_inheritance_without_overriding_the_terminal() {
     let session = SessionSummary { provider:Provider::Claude,runtime:Some(ChatRuntime::NativeCli),external:true,..Default::default() };
     let mut catalog = serde_json::json!({"ready":true,"models":[{"value":"","label":"Native default"},{"value":"sonnet"}]});
-    apply_imported_chat_catalog(&mut catalog,Some(&session));
+    apply_imported_chat_catalog(&mut catalog,Some(&session),ChatRuntime::NativeCli);
     assert_eq!(catalog["nativeSessionSettings"],true);
     assert_eq!(catalog["models"][0]["label"],"Keep native Claude session settings");
     assert_eq!(catalog["models"].as_array().unwrap().len(),2);

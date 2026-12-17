@@ -350,6 +350,47 @@ pub enum ChatRuntime {
     IoGateway,
 }
 
+/// Returns the recognized IO Gateway namespace at the start of a model ID.
+/// Keep route classification centralized so imported histories, CLI launch,
+/// and server validation agree on the same prefixes.
+pub fn gateway_model_namespace(model: &str) -> Option<&'static str> {
+    let trimmed = model.trim();
+    let (prefix, rest) = trimmed.split_once(':')?;
+    if prefix.len() < 2
+        || prefix.len() > 12
+        || rest.trim().is_empty()
+        || !prefix
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return None;
+    }
+    match prefix.to_ascii_lowercase().as_str() {
+        "agw" => Some("agw"),
+        "cod" => Some("cod"),
+        "proxy" => Some("proxy"),
+        "gateway" => Some("gateway"),
+        "aiproxy" => Some("aiproxy"),
+        "cld" => Some("cld"),
+        "gem" => Some("gem"),
+        "cop" => Some("cop"),
+        "ctm" => Some("ctm"),
+        "dsk" => Some("dsk"),
+        "glm" => Some("glm"),
+        "grk" => Some("grk"),
+        "min" => Some("min"),
+        _ => None,
+    }
+}
+
+pub fn is_gateway_model_id(model: &str) -> bool {
+    gateway_model_namespace(model).is_some()
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 impl SessionMode {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -430,6 +471,11 @@ pub struct SessionSummary {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<ChatRuntime>,
+    /// True after Workbench successfully starts a session on the chosen route.
+    /// Imported transcript inference leaves this false so refreshed evidence
+    /// can correct stale import metadata.
+    #[serde(default, rename = "runtimePinned", skip_serializing_if = "is_false")]
+    pub runtime_pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

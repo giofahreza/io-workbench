@@ -23,6 +23,7 @@ impl App {
                 .then(|| session.id.clone()),
             model: session.model.clone(),
             runtime: session.runtime.unwrap_or_default(),
+            requested_runtime: None,
         })
     }
 

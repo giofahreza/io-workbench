@@ -13,7 +13,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use bcrypt::{DEFAULT_COST, hash, verify};
@@ -27,7 +27,7 @@ use iowb_protocol::{
     MessageRole, PRODUCT_NAME, ProjectSummary, PromptHistoryCursor, PromptHistoryEntry, Provider,
     ServerStatusResponse, SessionDraftResponse, SessionLifetimeTokenUsage, SessionSummary,
     SessionTitleSource, SessionTokenUsage, TokenUsageCompleteness, UserProfile, WsServerEvent,
-    new_id, session_title_from_prompt,
+    gateway_model_namespace, is_gateway_model_id, new_id, session_title_from_prompt,
 };
 use iowb_storage::{
     CreateSessionForkOutcome, ExternalHistoryFingerprint, MessageHistoryVersion, Storage, StoredChatRunAttempt,

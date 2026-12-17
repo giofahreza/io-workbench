@@ -50,7 +50,7 @@ fn durable_chat_recovery_prompt(original_prompt: &str) -> String {
     )
 }
 
-fn codex_rollout_user_message(timestamp: DateTime<Utc>, prompt: &str) -> Value {
+fn codex_rollout_user_message(timestamp: DateTime<Utc>, prompt: &str, run_id: &str) -> Value {
     serde_json::json!({
         "timestamp": timestamp.to_rfc3339(),
         "type": "event_msg",
@@ -58,12 +58,17 @@ fn codex_rollout_user_message(timestamp: DateTime<Utc>, prompt: &str) -> Value {
             "type": "user_message",
             "message": prompt,
             "kind": "plain",
-            "source": "io-workbench"
+            "source": "io-workbench",
+            "ioWorkbenchRunId": run_id
         }
     })
 }
 
-fn codex_rollout_assistant_message(timestamp: DateTime<Utc>, assistant_output: &str) -> Value {
+fn codex_rollout_assistant_message(
+    timestamp: DateTime<Utc>,
+    assistant_output: &str,
+    run_id: &str,
+) -> Value {
     serde_json::json!({
         "timestamp": timestamp.to_rfc3339(),
         "type": "response_item",
@@ -75,18 +80,72 @@ fn codex_rollout_assistant_message(timestamp: DateTime<Utc>, assistant_output: &
                 "type": "output_text",
                 "text": assistant_output
             }],
-            "source": "io-workbench"
+            "source": "io-workbench",
+            "ioWorkbenchRunId": run_id
         }
     })
+}
+
+fn advance_codex_rollout_ordinal(next_ordinal: &mut u64, entry: &Value) -> Result<()> {
+    if let Some(ordinal) = entry.get("ordinal") {
+        let ordinal = ordinal.as_u64().ok_or_else(|| {
+            CoreError::InvalidInput("Codex rollout contains an invalid ordinal".into())
+        })?;
+        *next_ordinal = (*next_ordinal).max(ordinal.checked_add(1).ok_or_else(|| {
+            CoreError::InvalidInput("Codex rollout ordinal is exhausted".into())
+        })?);
+    } else {
+        *next_ordinal = next_ordinal.checked_add(1).ok_or_else(|| {
+            CoreError::InvalidInput("Codex rollout ordinal is exhausted".into())
+        })?;
+    }
+    Ok(())
+}
+
+fn codex_rollout_next_ordinal(path: &Path) -> Result<u64> {
+    use std::io::BufRead as _;
+
+    let mut next_ordinal = 0u64;
+    let existing = std::fs::File::open(path)?;
+    for line in std::io::BufReader::new(existing).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry = serde_json::from_str::<Value>(&line).map_err(|_| {
+            CoreError::InvalidInput(
+                "Codex rollout contains an invalid record; refusing to append".into(),
+            )
+        })?;
+        advance_codex_rollout_ordinal(&mut next_ordinal, &entry)?;
+    }
+    Ok(next_ordinal)
 }
 
 fn append_codex_rollout_entries(path: &Path, entries: &[Value]) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
+    let next_ordinal = codex_rollout_next_ordinal(path)?;
+    append_codex_rollout_entries_with_next_ordinal(path, entries, next_ordinal)
+}
+
+fn append_codex_rollout_entries_with_next_ordinal(
+    path: &Path,
+    entries: &[Value],
+    mut next_ordinal: u64,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let mut file = OpenOptions::new().append(true).open(path)?;
     for entry in entries {
-        writeln!(file, "{}", serde_json::to_string(entry)?)?;
+        let mut entry = entry.clone();
+        entry["ordinal"] = serde_json::json!(next_ordinal);
+        writeln!(file, "{}", serde_json::to_string(&entry)?)?;
+        next_ordinal = next_ordinal.checked_add(1).ok_or_else(|| {
+            CoreError::InvalidInput("Codex rollout ordinal is exhausted".into())
+        })?;
     }
     file.flush()?;
     Ok(())

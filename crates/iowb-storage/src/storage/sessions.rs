@@ -383,6 +383,10 @@ impl Storage {
                 "DELETE FROM queued_chat_prompts WHERE session_id = ?1",
                 params![session_id],
             )?;
+            transaction.execute(
+                "DELETE FROM external_session_drafts WHERE session_id = ?1",
+                params![session_id],
+            )?;
             let changed =
                 transaction.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
             transaction.commit()?;

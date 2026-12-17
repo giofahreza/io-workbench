@@ -961,7 +961,7 @@ impl AgentRuntimeManager {
         )
         .await;
 
-        let mut launch_options = match codex_app_server_launch_options(
+        let mut launch_options = match codex_app_server_live_turn_launch_options(
             context.runtime,
             context.direct_ai_config.as_ref(),
         ) {
@@ -1749,12 +1749,21 @@ impl AgentRuntimeManager {
                 {
                     let native_prompt = resolve_cli_slash_prompt(Provider::Codex, &context.prompt)
                         .unwrap_or_else(|_| context.prompt.clone());
+                    let sync_run_id = context.durable_run_id.clone().or_else(|| {
+                        context
+                            .storage
+                            .latest_user_message_id(&context.session_id)
+                            .ok()
+                            .flatten()
+                    });
                     if let Err(error) = context
                         .sessions
                         .sync_codex_turn_to_native_rollout(
                             &context.session_id,
                             &native_prompt,
                             &persisted_output,
+                            context.runtime,
+                            sync_run_id.as_deref(),
                         )
                         .await
                     {

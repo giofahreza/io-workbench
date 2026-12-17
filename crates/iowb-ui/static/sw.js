@@ -1,4 +1,4 @@
-const APP_VERSION = "20261209-multiline-slash-commands-01";
+const APP_VERSION = "20261211-startup-recovery-01";
 const CACHE_NAME = `io-workbench-web-${APP_VERSION}`;
 const CORE_ASSETS = [
   "/",

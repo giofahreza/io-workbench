@@ -12,6 +12,7 @@ function fixture() {
     const select = { dataset: {}, disabled: false, innerHTML: '', value: '' };
     const requests = [];
     let provider = 'codex';
+    findChatSession = (id) => (state.sessions || []).find((session) => session.id === id) || null;
     qs = () => select;
     canLoadProtectedData = () => true;
     chatCliValue = () => provider;

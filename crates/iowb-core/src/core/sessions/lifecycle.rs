@@ -113,7 +113,10 @@ impl SessionManager {
                 last_activity: now,
                 active: true,
                 model: model.clone(),
-                runtime,
+                // A route chosen for an unresolved imported history is only
+                // tentative until the provider accepts the continuation.
+                runtime: runtime.filter(|_| !external),
+                runtime_pinned: false,
                 effort: effort.clone(),
                 mode: mode.clone(),
                 thinking,
@@ -135,7 +138,9 @@ impl SessionManager {
         if let Some(model) = model {
             session.model = Some(model);
         }
-        if let Some(runtime) = runtime {
+        if let Some(runtime) = runtime
+            && !(session.external && !session.runtime_pinned && session.runtime.is_none())
+        {
             session.runtime = Some(runtime);
         }
         if let Some(effort) = effort {
@@ -154,6 +159,28 @@ impl SessionManager {
         session.active = true;
         session.token_usage = None;
 
+        self.storage.upsert_session(session)?;
+        let updated = session.clone();
+        self.evict_if_needed(&mut sessions)?;
+        Ok(updated)
+    }
+
+    pub async fn pin_runtime(
+        &self,
+        session_id: &str,
+        runtime: ChatRuntime,
+    ) -> Result<SessionSummary> {
+        let mut sessions = self.sessions.write().await;
+        if !sessions.contains_key(session_id)
+            && let Some(stored) = self.storage.get_session_summary(session_id)?
+        {
+            sessions.insert(session_id.to_string(), stored);
+        }
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| CoreError::SessionNotFound(session_id.to_string()))?;
+        session.runtime = Some(runtime);
+        session.runtime_pinned = true;
         self.storage.upsert_session(session)?;
         let updated = session.clone();
         self.evict_if_needed(&mut sessions)?;

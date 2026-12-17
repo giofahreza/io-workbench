@@ -697,6 +697,23 @@ impl Storage {
                     },
                 )
                 .optional()?;
+            let row = match row {
+                Some(row) => Some(row),
+                None => conn
+                    .query_row(
+                        r#"
+                        SELECT content, updated_at
+                        FROM external_session_drafts
+                        WHERE user_id = ?1 AND session_id = ?2
+                        "#,
+                        params![user_id, session_id],
+                        |row| {
+                            let updated_at = parse_time_sql(row.get::<_, String>(1)?)?;
+                            Ok((row.get::<_, String>(0)?, updated_at))
+                        },
+                    )
+                    .optional()?,
+            };
             Ok(match row {
                 Some((content, updated_at)) => SessionDraftResponse {
                     session_id: session_id.to_string(),
@@ -720,16 +737,40 @@ impl Storage {
     ) -> Result<SessionDraftResponse> {
         let now = Utc::now();
         self.with_connection(|conn| {
-            conn.execute(
-                r#"
-                INSERT INTO session_drafts (user_id, session_id, content, updated_at)
-                VALUES (?1, ?2, ?3, ?4)
-                ON CONFLICT(user_id, session_id) DO UPDATE SET
-                    content = excluded.content,
-                    updated_at = excluded.updated_at
-                "#,
-                params![user_id, session_id, content, now.to_rfc3339()],
+            let transaction = conn.unchecked_transaction()?;
+            let is_internal_session = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                params![session_id],
+                |row| row.get::<_, bool>(0),
             )?;
+            if is_internal_session {
+                transaction.execute(
+                    r#"
+                    INSERT INTO session_drafts (user_id, session_id, content, updated_at)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(user_id, session_id) DO UPDATE SET
+                        content = excluded.content,
+                        updated_at = excluded.updated_at
+                    "#,
+                    params![user_id, session_id, content, now.to_rfc3339()],
+                )?;
+                transaction.execute(
+                    "DELETE FROM external_session_drafts WHERE user_id = ?1 AND session_id = ?2",
+                    params![user_id, session_id],
+                )?;
+            } else {
+                transaction.execute(
+                    r#"
+                    INSERT INTO external_session_drafts (user_id, session_id, content, updated_at)
+                    VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(user_id, session_id) DO UPDATE SET
+                        content = excluded.content,
+                        updated_at = excluded.updated_at
+                    "#,
+                    params![user_id, session_id, content, now.to_rfc3339()],
+                )?;
+            }
+            transaction.commit()?;
             Ok(SessionDraftResponse {
                 session_id: session_id.to_string(),
                 content: content.to_string(),
@@ -740,10 +781,16 @@ impl Storage {
 
     pub fn delete_session_draft(&self, user_id: &str, session_id: &str) -> Result<()> {
         self.with_connection(|conn| {
-            conn.execute(
+            let transaction = conn.unchecked_transaction()?;
+            transaction.execute(
                 "DELETE FROM session_drafts WHERE user_id = ?1 AND session_id = ?2",
                 params![user_id, session_id],
             )?;
+            transaction.execute(
+                "DELETE FROM external_session_drafts WHERE user_id = ?1 AND session_id = ?2",
+                params![user_id, session_id],
+            )?;
+            transaction.commit()?;
             Ok(())
         })
     }

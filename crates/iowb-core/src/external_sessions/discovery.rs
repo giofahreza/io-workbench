@@ -154,6 +154,10 @@ fn sync_claude_sources(
                 && source.file_size <= fingerprint.file_size
                 && source.scan_offset <= source.file_size
                 && !source.records.is_empty()
+                && source
+                    .records
+                    .iter()
+                    .all(|record| record.summary.runtime.is_some())
         }) {
             let mut builders = stored
                 .records
@@ -170,6 +174,10 @@ fn sync_claude_sources(
                             message_count: summary.message_count,
                             last_activity: Some(summary.last_activity),
                             model: summary.model.clone(),
+                            claude_route_evidence: summary
+                                .runtime
+                                .map(ClaudeRouteEvidence::from_runtime)
+                                .unwrap_or_default(),
                         },
                     )
                 })

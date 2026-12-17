@@ -1,9 +1,34 @@
+const STARTUP_RETRY_BASE_DELAY_MS = 500;
+const STARTUP_RETRY_MAX_DELAY_MS = 5000;
+
+function isTransientStartupError(error) {
+  return error instanceof TypeError || Number(error?.status) >= 500;
+}
+
+async function loadAuthStatusWithRetry() {
+  let retryAttempt = 0;
+  while (true) {
+    try {
+      return await loadAuthStatus();
+    } catch (error) {
+      if (!isTransientStartupError(error)) throw error;
+      const delay = Math.min(
+        STARTUP_RETRY_BASE_DELAY_MS * (2 ** Math.min(retryAttempt, 8)),
+        STARTUP_RETRY_MAX_DELAY_MS,
+      );
+      retryAttempt += 1;
+      setWsStatus("reconnecting", `Server unavailable. Retrying in ${Math.ceil(delay / 1000)}s`);
+      await new Promise((resolve) => window.setTimeout(resolve, delay));
+    }
+  }
+}
+
 async function bootstrapProtected() {
   try {
     // Compact/migrate any cache created by an older shell before it can
     // compete with the history request or the other browser preferences.
     persistChatTranscriptCache();
-    const canLoadProtected = await loadAuthStatus();
+    const canLoadProtected = await loadAuthStatusWithRetry();
     if (!canLoadProtected) {
       setWsStatus("error");
       return;

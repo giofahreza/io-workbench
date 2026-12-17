@@ -127,11 +127,18 @@ function bindForms() {
   qs("#chat-empty-add-project")?.addEventListener("click", openAddProjectFolderBrowser);
   qs("#sidebar-refresh")?.addEventListener("click", (event) => {
     withButtonLoading(event.currentTarget, async () => {
+      const selectedSessionId = state.chatSessionId;
       await Promise.all([
         loadSharedPinnedChatSessions().catch(showError),
         loadProjects().catch(showError),
         loadView(activeView()).catch(showError),
       ]);
+      // Native CLIs append directly to their own transcript and do not send a
+      // Workbench WebSocket event. Refresh the selected chat along with the
+      // workspace so a manual refresh shows those turns immediately.
+      if (selectedSessionId && state.chatSessionId === selectedSessionId && findChatSession(selectedSessionId)) {
+        await loadChatHistoryForSession(selectedSessionId);
+      }
       showToast("Workspace refreshed", "ok");
     }).catch(showError);
   });
@@ -145,8 +152,13 @@ function bindForms() {
     closeSidebar();
   }, true);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && chatSessionIsLive()) {
-      scheduleChatReconciliation();
+    if (document.visibilityState === "visible") {
+      const selectedSessionId = state.chatSessionId;
+      if (selectedSessionId && findChatSession(selectedSessionId)) {
+        // Reconcile sessions when returning from a native CLI. Provider-owned
+        // transcript writes do not arrive over Workbench's WebSocket.
+        scheduleChatReconciliation(selectedSessionId);
+      }
     }
     if (
       document.visibilityState === "visible"
@@ -225,7 +237,14 @@ function bindForms() {
     button.addEventListener("click", () => chooseNewChatProvider(button.dataset.chatProviderOption));
   });
   qs("#chat-route")?.addEventListener("change", (event) => {
-    state.newChatRuntime = event.target.value;
+    const session = findChatSession(state.chatSessionId);
+    if (chatSessionNeedsRouteChoice(session)) {
+      state.chatRuntimeChoices ||= {};
+      if (event.target.value) state.chatRuntimeChoices[session.id] = event.target.value;
+      else delete state.chatRuntimeChoices[session.id];
+    } else {
+      state.newChatRuntime = event.target.value;
+    }
     state.preferences.chatModel = "";
     loadChatModelsIntoSelect(chatCliValue()).catch(() => {});
   });
@@ -408,6 +427,9 @@ function bindForms() {
   qs("#chat-fast-toggle")?.addEventListener("change", (event) => {
     setChatFastRequested(event.currentTarget.checked);
   });
+  document.querySelectorAll("[data-chat-thinking-setting]").forEach((input) => {
+    input.addEventListener("change", () => markChatSettingOverrideSelected("thinking"));
+  });
 	  qs("#reload-chat-session")?.addEventListener("click", (event) => {
 	    const sessionId = state.chatSessionId || state.preferences.lastChatSessionId || "";
 	    if (!sessionId) return;
@@ -581,21 +603,31 @@ function bindForms() {
         return;
       }
       const session = findChatSession(selectedRun.sessionId);
+      const requestedRuntime = chatRuntimeForSession(session, selectedRun.sessionId);
+      if (chatSessionNeedsRouteChoice(session) && !requestedRuntime) {
+        const error = new Error("Choose Native CLI or IO Gateway for this imported Claude session before queueing a prompt.");
+        showError(error);
+        failChatSlashBatchTransport(error);
+        return;
+      }
+      const settingOverrides = chatRequestSettingOverrides(selectedRun.provider, {
+        mode: chatModeValue(),
+        thinking: chatThinkingValue(),
+        fast: chatFastValue(),
+      }, chatSettingOverrideIntentForSession(selectedRun.sessionId));
       const requestId = globalThis.crypto?.randomUUID?.() || `queue-${Date.now()}-${Math.random()}`;
       const queued = {
         type: "queue_session_prompt",
         request: {
           requestId,
           provider: selectedRun.provider,
-          runtime: session?.runtime || undefined,
+          runtime: requestedRuntime || undefined,
           projectPath: session?.projectPath || projectPath,
           prompt,
           sessionId: selectedRun.sessionId,
           model: chatModelValue() || undefined,
           effort: chatEffortValue() || undefined,
-          mode: chatModeValue() || undefined,
-          thinking: false,
-          fast: chatFastValue() || undefined,
+          ...settingOverrides,
         },
       };
       state.chatQueueSubmitting = true;
@@ -615,6 +647,13 @@ function bindForms() {
         renderChatQueueStatus();
       }
       updateChatComposerState();
+      return;
+    }
+    const activeSessionForSubmit = findChatSession(state.chatSessionId);
+    if (chatSessionNeedsRouteChoice(activeSessionForSubmit)
+      && !chatRuntimeForSession(activeSessionForSubmit, state.chatSessionId)) {
+      showError(new Error("Choose Native CLI or IO Gateway for this imported Claude session before continuing."));
+      failChatSlashBatchTransport(new Error("Choose a route for this imported Claude session before continuing."));
       return;
     }
     const stagedEdit = stagedChatEdit();
@@ -685,7 +724,7 @@ function bindForms() {
     const model = chatModelValue();
     const effort = chatEffortValue();
     const mode = chatModeValue();
-    const thinking = false;
+    const thinking = chatThinkingValue();
     const fast = chatFastValue();
     state.preferences.chatCli = cli;
     state.preferences.chatModel = model;
@@ -703,24 +742,29 @@ function bindForms() {
       state.pendingChatSessionId = sessionId;
       renderChatQueueStatus();
     }
+    const settingIntent = chatSettingOverrideIntentForSession(sessionId);
+    const settingOverrides = chatRequestSettingOverrides(cli, { mode, thinking, fast }, settingIntent);
     ensureChatPromptHistoryScope(sessionId);
     rememberChatPrompt(draftContent);
     if (sessionId) {
-      saveSessionOverrides(sessionId, { cli, model, effort, mode, thinking, fast, sentAt: startedAt });
+      saveSessionOverrides(sessionId, {
+        cli, model, effort, mode, thinking, fast,
+        modeOverrideSelected: settingIntent.mode === true,
+        thinkingOverrideSelected: settingIntent.thinking === true,
+        sentAt: startedAt,
+      });
       rememberSidebarSessionStatus({ sessionId, provider: cli, status: "starting" });
     }
     const message = {
       type: "start_session",
       requestId: globalThis.crypto?.randomUUID?.() || `request-${Date.now()}-${Math.random()}`,
-      runtime: state.newChatRuntime || undefined,
+      runtime: chatRuntimeForSession(findChatSession(sessionId), sessionId) || undefined,
       provider: cli,
       projectPath,
       prompt,
       model,
       effort,
-      mode,
-      thinking: false,
-      fast,
+      ...settingOverrides,
     };
     if (sessionId) message.sessionId = sessionId;
     state.chatSetupAttempt = { sessionId, requestId: message.requestId, draft: draftContent, projectPath, handled: false };
@@ -785,16 +829,17 @@ function bindForms() {
     const optimisticMessageId = `local-user-${message.requestId}`;
     state.chatSetupAttempt.optimisticMessageId = optimisticMessageId;
     noteChatSessionEvent(sessionId);
-    appendUserPromptToChat(prompt, {
-      id: optimisticMessageId, cli, model, effort, mode, thinking, fast, sentAt: startedAt,
-    });
+    const optimisticMeta = {
+      id: optimisticMessageId, cli, model, effort, ...settingOverrides, sentAt: startedAt,
+    };
+    appendUserPromptToChat(prompt, optimisticMeta);
     const currentMessages = chatHistoryWindow.sessionId === sessionId ? chatHistoryWindow.messages : [];
     const nextMessages = currentMessages.concat({
       id: optimisticMessageId,
       role: "user",
       content: prompt,
       timestamp: startedAt,
-      metadata: { cli, model, effort, mode, thinking, fast, sentAt: startedAt },
+      metadata: { cli, model, effort, ...settingOverrides, sentAt: startedAt },
     });
     chatHistoryWindow = {
       sessionId,
@@ -848,9 +893,10 @@ function bindForms() {
   });
   qs("#chat-mode")?.addEventListener("change", () => {
     state.preferences.chatMode = chatModeValue();
+    markChatSettingOverrideSelected("mode");
     savePreferences();
     const sid = state.chatSessionId || state.pendingChatSessionId || state.preferences.lastChatSessionId;
-    if (sid) saveSessionOverrides(sid, { mode: state.preferences.chatMode });
+    if (sid) saveSessionOverrides(sid, { mode: state.preferences.chatMode, modeOverrideSelected: true });
   });
   qs("#chat-effort")?.addEventListener("change", () => {
     state.preferences.chatEffort = chatEffortValue();

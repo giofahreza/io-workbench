@@ -300,12 +300,15 @@ async fn handle_ws_command(
             ..
         } => {
             if chat_session_subscription_limit_exceeded(chat_session_ids.as_deref()) {
-                let _ = direct_tx.send(WsServerEvent::Error {
-                    history_message: None,
-                    message: "A websocket subscription can include at most 64 chat sessions.".into(),
-                    details: None,
-                    session_id: None,
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::Error {
+                        history_message: None,
+                        message: "A websocket subscription can include at most 64 chat sessions."
+                            .into(),
+                        details: None,
+                        session_id: None,
+                    })
+                    .await;
                 return;
             }
             *chat_session_subscriptions = validated_chat_session_subscriptions(chat_session_ids);
@@ -336,14 +339,22 @@ async fn handle_ws_command(
                         } else {
                             prompt.status
                         };
-                        if direct_tx.try_send(WsServerEvent::PromptQueueStatus {
-                            session_id: session_id.clone(),
-                            request_id: prompt.request_id,
-                            action,
-                            prompt: prompt.payload.get("prompt").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
-                            status,
-                            error: prompt.error,
-                        }).is_err() {
+                        if direct_tx
+                            .try_send(WsServerEvent::PromptQueueStatus {
+                                session_id: session_id.clone(),
+                                request_id: prompt.request_id,
+                                action,
+                                prompt: prompt
+                                    .payload
+                                    .get("prompt")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                status,
+                                error: prompt.error,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -410,14 +421,17 @@ async fn handle_ws_command(
             fast,
         } => {
             let session_id = Some(session_id.unwrap_or_else(|| new_id("session")));
-            let imported = state.native_chat_configuration(provider, session_id.as_deref()).await;
-            let runtime = imported.as_ref().and_then(|session| session.runtime).unwrap_or_else(|| requested_chat_runtime(
+            let imported = state
+                .native_chat_configuration(provider, session_id.as_deref())
+                .await;
+            let runtime = requested_chat_runtime(
                 state,
                 &user.id,
                 provider,
                 session_id.as_deref(),
                 requested_runtime,
-            ));
+                imported.as_ref(),
+            );
             // Context recovery takes precedence over unrelated setup checks.
             if let Some(id) = session_id.as_deref()
                 && let Ok(Some(recovery)) = state.context_recovery(id).await
@@ -432,19 +446,54 @@ async fn handle_ws_command(
                     .await;
                 return;
             }
+            let Some(runtime) = runtime else {
+                let session_id = session_id.as_deref().unwrap_or_default().to_string();
+                let message = unknown_claude_route_message();
+                let event = if request_id.is_none() {
+                    WsServerEvent::Error {
+                        history_message: None,
+                        message,
+                        details: None,
+                        session_id: Some(session_id),
+                    }
+                } else {
+                    WsServerEvent::ChatSetupRequired {
+                        history_message: None,
+                        provider,
+                        session_id,
+                        request_id,
+                        code: "chat_route_unknown".into(),
+                        message,
+                        action: "choose_route".into(),
+                        docs_url: None,
+                    }
+                };
+                let _ = direct_tx.send(event).await;
+                return;
+            };
             let mut model = model
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty());
-            let inherit_native = runtime == ChatRuntime::NativeCli && imported.as_ref().is_some_and(|session| {
-                model.as_deref().is_none_or(|model| session.model.as_deref() == Some(model))
-            });
-            if inherit_native { model = None; }
+            let inherit_native = runtime == ChatRuntime::NativeCli
+                && imported.as_ref().is_some_and(|session| {
+                    model
+                        .as_deref()
+                        .is_none_or(|model| session.model.as_deref() == Some(model))
+                });
+            if inherit_native {
+                model = None;
+            }
             let mut problem = native_model_problem(runtime, model.as_deref());
             if let Some(value) = effort_override.as_deref()
                 && (!matches!(provider, Provider::Codex | Provider::Claude)
                     || !match provider {
-                        Provider::Codex => matches!(value, "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"),
-                        Provider::Claude => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
+                        Provider::Codex => matches!(
+                            value,
+                            "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                        ),
+                        Provider::Claude => {
+                            matches!(value, "low" | "medium" | "high" | "xhigh" | "max")
+                        }
                         _ => false,
                     })
             {
@@ -468,13 +517,18 @@ async fn handle_ws_command(
                 ));
             }
             if problem.is_none() {
-                let mut catalog = chat_route_catalog(state, &user.id, provider, runtime, true).await;
-                apply_imported_chat_catalog(&mut catalog, imported.as_ref());
+                let mut catalog =
+                    chat_route_catalog(state, &user.id, provider, runtime, true).await;
+                apply_imported_chat_catalog(&mut catalog, imported.as_ref(), runtime);
                 problem = catalog.get("problem").filter(|v| !v.is_null()).cloned();
                 if problem.is_none()
                     && let Some(requested) = effort_override.as_deref()
                     && let Some(levels) = catalog["models"].as_array().and_then(|models| {
-                        models.iter().find(|option| option["value"].as_str() == Some(model.as_deref().unwrap_or("")))
+                        models
+                            .iter()
+                            .find(|option| {
+                                option["value"].as_str() == Some(model.as_deref().unwrap_or(""))
+                            })
                             .and_then(|option| option["supportedEfforts"].as_array())
                     })
                     && !levels.iter().any(|level| level.as_str() == Some(requested))
@@ -503,11 +557,23 @@ async fn handle_ws_command(
             }
             if let Some(problem) = problem {
                 let history_message = match persist_rejected_chat_send(
-                    state, &user.id, provider, runtime, session_id.as_deref().unwrap(),
-                    request_id.as_deref(), &project_path, &prompt, &problem,
-                ).await {
+                    state,
+                    &user.id,
+                    provider,
+                    runtime,
+                    session_id.as_deref().unwrap(),
+                    request_id.as_deref(),
+                    &project_path,
+                    &prompt,
+                    &problem,
+                )
+                .await
+                {
                     Ok(message) => Some(message),
-                    Err(error) => { warn!(error = %error.body.error, "could not persist rejected chat send"); None }
+                    Err(error) => {
+                        warn!(error = %error.body.error, "could not persist rejected chat send");
+                        None
+                    }
                 };
                 let event = if request_id.is_none() {
                     WsServerEvent::Error {
@@ -543,12 +609,25 @@ async fn handle_ws_command(
             let (model, effort, mode, thinking) = if runtime == ChatRuntime::NativeCli
                 && model.as_deref().is_none_or(|model| model.trim().is_empty())
             {
-                (None, None, None, None)
+                // Native Claude inherits its model and effort from the CLI
+                // transcript, but an explicitly selected setting must still
+                // reach the attached-session guard. Clearing these options
+                // here would silently turn a rejected override into a sent
+                // prompt. Keep Codex's existing native inheritance behavior.
+                if provider == Provider::Claude {
+                    (None, None, mode, thinking)
+                } else {
+                    (None, None, None, None)
+                }
             } else {
                 (model, effort, mode, thinking)
             };
             let effort = effort_override.or(effort);
-            let fast = if inherit_native { None } else { fast };
+            let fast = if inherit_native && provider != Provider::Claude {
+                None
+            } else {
+                fast
+            };
             let direct_ai_config = (runtime == ChatRuntime::IoGateway)
                 .then(|| direct_ai_runtime_config_for_user(state, &user.id, provider))
                 .flatten();
@@ -596,12 +675,25 @@ async fn handle_ws_command(
                     }
                 }
                 if !recovery_sent {
-                    let explanation = if matches!(error, iowb_core::CoreError::Conflict(_)) { error.to_string() } else { "Failed to start session.".into() };
+                    let explanation = if matches!(error, iowb_core::CoreError::Conflict(_)) {
+                        error.to_string()
+                    } else {
+                        "Failed to start session.".into()
+                    };
                     let problem = serde_json::json!({ "code": "chat_start_failed", "message": explanation, "action": "retry" });
                     let history_message = persist_rejected_chat_send(
-                        state, &user.id, provider, runtime, requested_session_id.as_deref().unwrap(),
-                        request_id.as_deref(), &project_path, &prompt, &problem,
-                    ).await.ok();
+                        state,
+                        &user.id,
+                        provider,
+                        runtime,
+                        requested_session_id.as_deref().unwrap(),
+                        request_id.as_deref(),
+                        &project_path,
+                        &prompt,
+                        &problem,
+                    )
+                    .await
+                    .ok();
                     let _ = direct_tx
                         .send(WsServerEvent::Error {
                             history_message,
@@ -618,194 +710,245 @@ async fn handle_ws_command(
             let prompt = request.prompt.trim();
             let session_id = request.session_id.trim();
             if request_id.is_empty() || prompt.is_empty() || session_id.is_empty() {
-                let _ = direct_tx.send(WsServerEvent::Error {
-                    history_message: None,
-                    message: "A queued prompt needs a request id, chat session, and prompt.".into(),
-                    details: None,
-                    session_id: Some(session_id.to_string()),
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::Error {
+                        history_message: None,
+                        message: "A queued prompt needs a request id, chat session, and prompt."
+                            .into(),
+                        details: None,
+                        session_id: Some(session_id.to_string()),
+                    })
+                    .await;
                 return;
             }
             if prompt.len() > 256 * 1024 {
-                let _ = direct_tx.send(WsServerEvent::Error {
-                    history_message: None,
-                    message: "Queued prompts cannot exceed 256 KiB.".into(),
-                    details: None,
-                    session_id: Some(session_id.to_string()),
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::Error {
+                        history_message: None,
+                        message: "Queued prompts cannot exceed 256 KiB.".into(),
+                        details: None,
+                        session_id: Some(session_id.to_string()),
+                    })
+                    .await;
                 return;
             }
             let session = match state.sessions.get(session_id).await {
                 Ok(session) if session.provider == request.provider => session,
                 Ok(_) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "This chat belongs to a different provider.".into(),
-                        details: None,
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "This chat belongs to a different provider.".into(),
+                            details: None,
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
                 Err(error) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Could not queue a prompt for this chat.".into(),
-                        details: Some(error.to_string()),
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "Could not queue a prompt for this chat.".into(),
+                            details: Some(error.to_string()),
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
             };
             if session.project_path != request.project_path {
-                let _ = direct_tx.send(WsServerEvent::Error {
-                    history_message: None,
-                    message: "The queued prompt project does not match this chat.".into(),
-                    details: None,
-                    session_id: Some(session_id.to_string()),
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::Error {
+                        history_message: None,
+                        message: "The queued prompt project does not match this chat.".into(),
+                        details: None,
+                        session_id: Some(session_id.to_string()),
+                    })
+                    .await;
                 return;
             }
             let payload = match serde_json::to_value(&request) {
                 Ok(payload) => payload,
                 Err(error) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Could not save this queued prompt.".into(),
-                        details: Some(error.to_string()),
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "Could not save this queued prompt.".into(),
+                            details: Some(error.to_string()),
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
             };
-            let queued = match state.storage.enqueue_chat_prompt(&user.id, session_id, request_id, &payload) {
-                Ok(queued) if queued.user_id == user.id && queued.session_id == session_id && queued.action == "queue" && queued.payload == payload => queued,
+            let queued = match state
+                .storage
+                .enqueue_chat_prompt(&user.id, session_id, request_id, &payload)
+            {
+                Ok(queued)
+                    if queued.user_id == user.id
+                        && queued.session_id == session_id
+                        && queued.action == "queue"
+                        && queued.payload == payload =>
+                {
+                    queued
+                }
                 Ok(_) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "This request id was already used for a different queued prompt.".into(),
-                        details: None,
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message:
+                                "This request id was already used for a different queued prompt."
+                                    .into(),
+                            details: None,
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
                 Err(error) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Could not save this queued prompt.".into(),
-                        details: Some(error.to_string()),
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "Could not save this queued prompt.".into(),
+                            details: Some(error.to_string()),
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
             };
-            let _ = direct_tx.send(WsServerEvent::PromptQueueStatus {
-                session_id: session_id.to_string(),
-                request_id: request_id.to_string(),
-                action: "queue".into(),
-                prompt: prompt.to_string(),
-                status: queued.status.clone(),
-                error: queued.error.clone(),
-            }).await;
-            spawn_queued_prompt_worker(state.clone(), user.id.clone(), session_id.to_string()).await;
+            let _ = direct_tx
+                .send(WsServerEvent::PromptQueueStatus {
+                    session_id: session_id.to_string(),
+                    request_id: request_id.to_string(),
+                    action: "queue".into(),
+                    prompt: prompt.to_string(),
+                    status: queued.status.clone(),
+                    error: queued.error.clone(),
+                })
+                .await;
+            spawn_queued_prompt_worker(state.clone(), user.id.clone(), session_id.to_string())
+                .await;
         }
         WsClientCommand::SteerSessionPrompt { request } => {
             let request_id = request.request_id.trim();
             let prompt = request.prompt.trim();
             let session_id = request.session_id.trim();
             if request_id.is_empty() || prompt.is_empty() || session_id.is_empty() {
-                let _ = direct_tx.send(WsServerEvent::Error {
-                    history_message: None,
-                    message: "A steer request needs a request id, chat session, and prompt.".into(),
-                    details: None,
-                    session_id: Some(session_id.to_string()),
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::Error {
+                        history_message: None,
+                        message: "A steer request needs a request id, chat session, and prompt."
+                            .into(),
+                        details: None,
+                        session_id: Some(session_id.to_string()),
+                    })
+                    .await;
                 return;
             }
             if prompt.len() > 256 * 1024 {
-                let _ = direct_tx.send(WsServerEvent::Error {
-                    history_message: None,
-                    message: "Steered prompts cannot exceed 256 KiB.".into(),
-                    details: None,
-                    session_id: Some(session_id.to_string()),
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::Error {
+                        history_message: None,
+                        message: "Steered prompts cannot exceed 256 KiB.".into(),
+                        details: None,
+                        session_id: Some(session_id.to_string()),
+                    })
+                    .await;
                 return;
             }
             let session = match state.sessions.get(session_id).await {
-                Ok(session)
-                    if matches!(session.provider, Provider::Codex | Provider::Claude) =>
-                {
+                Ok(session) if matches!(session.provider, Provider::Codex | Provider::Claude) => {
                     session
                 }
                 Ok(_) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Steering is currently supported only for Codex and Claude chats.".into(),
-                        details: None,
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message:
+                                "Steering is currently supported only for Codex and Claude chats."
+                                    .into(),
+                            details: None,
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
                 Err(error) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Could not steer this chat.".into(),
-                        details: Some(error.to_string()),
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "Could not steer this chat.".into(),
+                            details: Some(error.to_string()),
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
             };
             let payload = match serde_json::to_value(&request) {
                 Ok(payload) => payload,
                 Err(error) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Could not record this steer request.".into(),
-                        details: Some(error.to_string()),
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "Could not record this steer request.".into(),
+                            details: Some(error.to_string()),
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
             };
-            let (delivery, created) = match state.storage.begin_steer_chat_prompt(
-                &user.id,
-                session_id,
-                request_id,
-                &payload,
-            ) {
+            let (delivery, created) = match state
+                .storage
+                .begin_steer_chat_prompt(&user.id, session_id, request_id, &payload)
+            {
                 Ok(delivery)
                     if delivery.0.user_id == user.id
                         && delivery.0.session_id == session_id
                         && delivery.0.action == "steer"
-                        && delivery.0.payload == payload => delivery,
+                        && delivery.0.payload == payload =>
+                {
+                    delivery
+                }
                 Ok(_) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "This request id was already used for a different prompt.".into(),
-                        details: None,
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "This request id was already used for a different prompt."
+                                .into(),
+                            details: None,
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
                 Err(error) => {
-                    let _ = direct_tx.send(WsServerEvent::Error {
-                        history_message: None,
-                        message: "Could not record this steer request.".into(),
-                        details: Some(error.to_string()),
-                        session_id: Some(session_id.to_string()),
-                    }).await;
+                    let _ = direct_tx
+                        .send(WsServerEvent::Error {
+                            history_message: None,
+                            message: "Could not record this steer request.".into(),
+                            details: Some(error.to_string()),
+                            session_id: Some(session_id.to_string()),
+                        })
+                        .await;
                     return;
                 }
             };
             if !created {
-                let _ = direct_tx.send(WsServerEvent::PromptQueueStatus {
-                    session_id: session_id.to_string(),
-                    request_id: request_id.to_string(),
-                    action: "steer".into(),
-                    prompt: prompt.to_string(),
-                    status: delivery.status,
-                    error: delivery.error,
-                }).await;
+                let _ = direct_tx
+                    .send(WsServerEvent::PromptQueueStatus {
+                        session_id: session_id.to_string(),
+                        request_id: request_id.to_string(),
+                        action: "steer".into(),
+                        prompt: prompt.to_string(),
+                        status: delivery.status,
+                        error: delivery.error,
+                    })
+                    .await;
                 return;
             }
             state.ws_hub.publish(WsServerEvent::PromptQueueStatus {
@@ -832,7 +975,10 @@ async fn handle_ws_command(
             let (status, error) = match result {
                 Ok(()) => ("steered", None),
                 Err(error) => {
-                    let status = if matches!(error, iowb_core::CoreError::Conflict(_) | iowb_core::CoreError::InvalidInput(_)) {
+                    let status = if matches!(
+                        error,
+                        iowb_core::CoreError::Conflict(_) | iowb_core::CoreError::InvalidInput(_)
+                    ) {
                         "failed"
                     } else {
                         "uncertain"
@@ -1007,7 +1153,9 @@ fn ws_event_visible_to_user(
         WsServerEvent::InteractionRequired { owner_user_id, .. }
         | WsServerEvent::InteractionUpdated { owner_user_id, .. }
         | WsServerEvent::InteractionDecisionRejected { owner_user_id, .. }
-        | WsServerEvent::InteractionSnapshotComplete { owner_user_id, .. } => owner_user_id.as_deref(),
+        | WsServerEvent::InteractionSnapshotComplete { owner_user_id, .. } => {
+            owner_user_id.as_deref()
+        }
         _ => return ws_event_visible_to_connection(event, chat_session_subscriptions),
     };
     owner == Some(user_id) && ws_event_visible_to_connection(event, chat_session_subscriptions)
@@ -1044,22 +1192,55 @@ fn resolve_session_chat_runtime(
     }
 }
 
+fn is_unknown_imported_claude_route(session: &SessionSummary) -> bool {
+    session.provider == Provider::Claude
+        && session.external
+        && !session.runtime_pinned
+        && session.runtime.is_none()
+}
+
+fn pinned_session_runtime(session: &SessionSummary) -> Option<ChatRuntime> {
+    session
+        .runtime
+        .filter(|_| session.runtime_pinned || !session.external)
+}
+
+fn unknown_claude_route_message() -> String {
+    "This imported Claude session's route is unknown. Choose Native CLI or IO Gateway for this session before continuing. Gateway continuation also requires compatible endpoint and credentials between the CLI and Workbench; the route category alone does not establish that compatibility.".to_string()
+}
+
 fn requested_chat_runtime(
     state: &AppState,
     user_id: &str,
     provider: Provider,
     session_id: Option<&str>,
     requested: Option<ChatRuntime>,
-) -> ChatRuntime {
+    imported: Option<&SessionSummary>,
+) -> Option<ChatRuntime> {
+    let stored = session_id.and_then(|id| state.storage.get_session_summary(id).ok().flatten());
+    if let Some(runtime) = stored.as_ref().and_then(pinned_session_runtime) {
+        return Some(runtime);
+    }
+    if let Some(runtime) = imported.and_then(|session| session.runtime) {
+        return Some(runtime);
+    }
+    if imported.is_some_and(is_unknown_imported_claude_route) {
+        return requested;
+    }
+    if stored.as_ref().is_some_and(|session| {
+        session.provider == Provider::Claude && session.external && !session.runtime_pinned
+    }) {
+        return requested;
+    }
     // A client may choose a route only before a session exists. Legacy runtime
     // inference uses stored metadata, never a newly submitted model.
-    let exists = session_id
-        .and_then(|id| state.storage.get_session_summary(id).ok().flatten())
-        .is_some_and(|session| !rejected_chat_draft(state, &session));
+    let exists = stored.is_some_and(|session| !rejected_chat_draft(state, &session));
     if exists || requested.is_none() {
-        resolve_session_chat_runtime(state, user_id, provider, session_id, None)
+        Some(resolve_session_chat_runtime(
+            state, user_id, provider, session_id, None,
+        ))
     } else {
-        requested.unwrap_or(ChatRuntime::NativeCli)
+        requested
     }
 }
 
@@ -1076,12 +1257,7 @@ async fn spawn_queued_prompt_worker(state: AppState, user_id: String, session_id
                 Ok(session) => session,
                 Err(_) => break,
             };
-            if state
-                .agents
-                .is_running(session.provider, &session_id)
-                .await
-                || session.active
-            {
+            if state.agents.is_running(session.provider, &session_id).await || session.active {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 continue;
             }
@@ -1089,33 +1265,54 @@ async fn spawn_queued_prompt_worker(state: AppState, user_id: String, session_id
                 Ok(Some(queued)) => queued,
                 Ok(None) | Err(_) => break,
             };
-            let request: QueueSessionPromptRequest = match serde_json::from_value(queued.payload.clone()) {
-                Ok(request) => request,
-                Err(error) => {
-                    let message = format!("Saved queued prompt is invalid: {error}");
-                    let _ = state.storage.update_queued_chat_prompt(
-                        &queued.request_id,
-                        "failed",
-                        Some(&message),
-                    );
-                    state.ws_hub.publish(WsServerEvent::PromptQueueStatus {
-                        session_id: session_id.clone(),
-                        request_id: queued.request_id,
-                        action: "queue".into(),
-                        prompt: String::new(),
-                        status: "failed".into(),
-                        error: Some(message),
-                    });
-                    continue;
-                }
-            };
-            let runtime = requested_chat_runtime(
+            let request: QueueSessionPromptRequest =
+                match serde_json::from_value(queued.payload.clone()) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        let message = format!("Saved queued prompt is invalid: {error}");
+                        let _ = state.storage.update_queued_chat_prompt(
+                            &queued.request_id,
+                            "failed",
+                            Some(&message),
+                        );
+                        state.ws_hub.publish(WsServerEvent::PromptQueueStatus {
+                            session_id: session_id.clone(),
+                            request_id: queued.request_id,
+                            action: "queue".into(),
+                            prompt: String::new(),
+                            status: "failed".into(),
+                            error: Some(message),
+                        });
+                        continue;
+                    }
+                };
+            let imported = state
+                .native_chat_configuration(request.provider, Some(&session_id))
+                .await;
+            let Some(runtime) = requested_chat_runtime(
                 &state,
                 &user_id,
                 request.provider,
                 Some(&session_id),
                 request.runtime,
-            );
+                imported.as_ref(),
+            ) else {
+                let message = unknown_claude_route_message();
+                let _ = state.storage.update_queued_chat_prompt(
+                    &request.request_id,
+                    "failed",
+                    Some(&message),
+                );
+                state.ws_hub.publish(WsServerEvent::PromptQueueStatus {
+                    session_id: session_id.clone(),
+                    request_id: request.request_id,
+                    action: "queue".into(),
+                    prompt: request.prompt,
+                    status: "failed".into(),
+                    error: Some(message),
+                });
+                continue;
+            };
             let direct_ai_config = (runtime == ChatRuntime::IoGateway)
                 .then(|| direct_ai_runtime_config_for_user(&state, &user_id, request.provider))
                 .flatten();
@@ -1155,9 +1352,15 @@ async fn spawn_queued_prompt_worker(state: AppState, user_id: String, session_id
                 Err(error) => {
                     let message = error.to_string();
                     let normalized = message.to_lowercase();
-                    if ["already has a running turn", "still running", "is busy", "active turn", "session_active"]
-                        .iter()
-                        .any(|needle| normalized.contains(needle))
+                    if [
+                        "already has a running turn",
+                        "still running",
+                        "is busy",
+                        "active turn",
+                        "session_active",
+                    ]
+                    .iter()
+                    .any(|needle| normalized.contains(needle))
                     {
                         let _ = state.storage.update_queued_chat_prompt(
                             &request.request_id,

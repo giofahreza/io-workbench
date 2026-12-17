@@ -796,6 +796,281 @@ fn claude_stream_input_uses_human_origin_and_now_priority_for_steering() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
+async fn ac_023_detached_claude_native_and_gateway_settings_are_session_scoped() {
+    let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mut state, root, project) = temporary_app_state("ac-023-detached-claude-settings").await;
+    let script = root.join("fake-claude-settings.sh");
+    let capture = root.join("claude-launches.tsv");
+    let script_body = r##"#!/bin/sh
+case "$*" in
+  *--version*|*--permission-prompts*|*--disallowedTools*)
+    printf '%s\n' 'Claude Code v2.1.300'
+    exit 0
+    ;;
+esac
+api_key_state=absent
+[ -n "$ANTHROPIC_API_KEY" ] && api_key_state=present
+auth_token_state=absent
+[ -n "$ANTHROPIC_AUTH_TOKEN" ] && auth_token_state=present
+printf '%s\t%s\t%s\t%s\n' "$*" "$ANTHROPIC_BASE_URL" "$api_key_state" "$auth_token_state" >> "$CLAUDE_TEST_CAPTURE"
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$CLAUDE_TEST_SESSION_ID"
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"AC-023 fixture reply"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","result":"AC-023 fixture reply"}'
+"##;
+    std::fs::write(&script, script_body).expect("write fake Claude CLI");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make fake Claude CLI executable");
+
+    const ENV_KEYS: [&str; 10] = [
+        "IO_WORKBENCH_CLAUDE_COMMAND",
+        "IO_WORKBENCH_CLAUDE_ARGS_JSON",
+        "IO_WORKBENCH_AGENT_ARGS_JSON",
+        "IO_WORKBENCH_CLAUDE_BRIDGE_DIR",
+        "CLAUDE_TEST_CAPTURE",
+        "CLAUDE_TEST_SESSION_ID",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ];
+    struct RestoreEnvironment(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            unsafe {
+                for (key, value) in &self.0 {
+                    if let Some(value) = value {
+                        std::env::set_var(*key, value);
+                    } else {
+                        std::env::remove_var(*key);
+                    }
+                }
+            }
+        }
+    }
+    let _environment = RestoreEnvironment(
+        ENV_KEYS
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect(),
+    );
+    unsafe {
+        std::env::set_var("IO_WORKBENCH_CLAUDE_COMMAND", &script);
+        std::env::remove_var("IO_WORKBENCH_CLAUDE_ARGS_JSON");
+        std::env::remove_var("IO_WORKBENCH_AGENT_ARGS_JSON");
+        std::env::set_var("IO_WORKBENCH_CLAUDE_BRIDGE_DIR", root.join("no-bridge"));
+        std::env::set_var("CLAUDE_TEST_CAPTURE", &capture);
+        std::env::remove_var("ANTHROPIC_BASE_URL");
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var("ANTHROPIC_AUTH_TOKEN");
+        std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN");
+    }
+    state.sessions.external_home = Arc::new(root.join("isolated-cli-home"));
+
+    let gateway_config = DirectAiRuntimeConfig {
+        base_url: "https://gateway.fixture/v1".into(),
+        api_key: "ac-023-fixture-key".into(),
+        max_tokens: None,
+    };
+    let cases = [
+        (ChatRuntime::NativeCli, Some("plan"), Some("high")),
+        (ChatRuntime::NativeCli, None, None),
+        (ChatRuntime::IoGateway, Some("accept-edits"), Some("low")),
+        (ChatRuntime::IoGateway, None, None),
+    ];
+    let case_count = cases.len();
+    let mut expected_session_ids = Vec::with_capacity(case_count);
+
+    for (index, (runtime, mode, effort)) in cases.iter().copied().enumerate() {
+        let session_id = Uuid::new_v4().to_string();
+        expected_session_ids.push(session_id.clone());
+        let native_session = SessionSummary {
+            id: session_id.clone(),
+            provider: Provider::Claude,
+            external: true,
+            project_path: project.display().to_string(),
+            native_session_id: Some(session_id.clone()),
+            native_rollout_owned_by_provider: true,
+            model: Some(if runtime == ChatRuntime::IoGateway {
+                "cld:claude-sonnet-4-5".into()
+            } else {
+                "claude-sonnet-4-5".into()
+            }),
+            runtime: Some(runtime),
+            ..Default::default()
+        };
+        state
+            .storage
+            .upsert_session(&native_session)
+            .expect("persist detached Claude session");
+        state
+            .sessions
+            .remember_persisted_session(native_session)
+            .await
+            .expect("cache detached Claude session");
+        unsafe {
+            std::env::set_var("CLAUDE_TEST_SESSION_ID", &session_id);
+        }
+
+        let prompt = format!("AC-023 detached turn {index}");
+        let session = state
+            .start_agent_session(
+                Provider::Claude,
+                project.display().to_string(),
+                prompt.clone(),
+                Some(session_id.clone()),
+                None,
+                effort.map(str::to_string),
+                mode.map(str::to_string),
+                None,
+                None,
+                runtime,
+                (runtime == ChatRuntime::IoGateway).then(|| gateway_config.clone()),
+                Some("user-1".into()),
+            )
+            .await
+            .expect("detached Claude turn starts");
+        assert_eq!(session.id, session_id, "keep the imported Claude UUID");
+        assert_eq!(session.runtime, Some(runtime));
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if !state
+                    .sessions
+                    .get(&session_id)
+                    .await
+                    .expect("chat session")
+                    .active
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fake Claude turn finishes");
+        let messages = state
+            .sessions
+            .messages_including_external(&session_id)
+            .await
+            .expect("read detached Claude transcript");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == MessageRole::User && message.content == prompt)
+                .count(),
+            1,
+            "each detached prompt is appended once"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    message.role == MessageRole::Assistant
+                        && message.content == "AC-023 fixture reply"
+                })
+                .count(),
+            1,
+            "each detached fixture reply appears once"
+        );
+    }
+
+    let launch_log =
+        std::fs::read_to_string(&capture).expect("fake Claude recorded all detached launches");
+    let launches = launch_log
+        .lines()
+        .map(|line| {
+            let fields = line.split('\t').collect::<Vec<_>>();
+            assert_eq!(fields.len(), 4, "captured route-safe fields only: {line:?}");
+            (fields[0], fields[1], fields[2], fields[3])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(launches.len(), case_count);
+
+    for (launch, expected_id) in launches.iter().zip(&expected_session_ids) {
+        assert!(
+            launch.0.contains(&format!("--resume {expected_id}")),
+            "resume the same Claude UUID {expected_id}: {:?}",
+            launch.0
+        );
+    }
+    assert!(
+        launches[0].0.contains("--permission-mode plan"),
+        "args: {:?}",
+        launches[0].0
+    );
+    assert!(
+        launches[0].0.contains("--effort high"),
+        "args: {:?}",
+        launches[0].0
+    );
+    assert_eq!(launches[0].1, "", "Native CLI has no Gateway endpoint");
+    assert_eq!(launches[0].2, "absent", "Native CLI has no Gateway key");
+
+    assert!(
+        !launches[1].0.contains("--permission-mode"),
+        "args: {:?}",
+        launches[1].0
+    );
+    assert!(
+        !launches[1].0.contains("--effort"),
+        "args: {:?}",
+        launches[1].0
+    );
+    assert_eq!(launches[1].1, "", "Native CLI has no Gateway endpoint");
+
+    assert!(
+        launches[2].0.contains("--resume"),
+        "args: {:?}",
+        launches[2].0
+    );
+    assert!(
+        launches[2].0.contains("--permission-mode acceptEdits"),
+        "args: {:?}",
+        launches[2].0
+    );
+    assert!(
+        launches[2].0.contains("--effort low"),
+        "args: {:?}",
+        launches[2].0
+    );
+    assert!(
+        launches[2]
+            .0
+            .contains("--setting-sources user,project,local"),
+        "args: {:?}",
+        launches[2].0
+    );
+    assert_eq!(launches[2].1, "https://gateway.fixture/v1");
+    assert_eq!(launches[2].2, "present");
+    assert_eq!(launches[2].3, "present");
+
+    assert!(
+        !launches[3].0.contains("--permission-mode"),
+        "args: {:?}",
+        launches[3].0
+    );
+    assert!(
+        !launches[3].0.contains("--effort"),
+        "args: {:?}",
+        launches[3].0
+    );
+    assert!(
+        launches[3]
+            .0
+            .contains("--setting-sources user,project,local"),
+        "args: {:?}",
+        launches[3].0
+    );
+    assert_eq!(launches[3].1, "https://gateway.fixture/v1");
+    assert_eq!(launches[3].2, "present");
+
+    drop(state);
+    std::fs::remove_dir_all(root).expect("remove isolated AC-023 test directory");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
 async fn ac_001_native_claude_turn_and_abort_make_transcripts_resume_visible() {
     let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
     use std::os::unix::fs::PermissionsExt;
@@ -989,6 +1264,236 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"Resume fixture an
 
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
+async fn ac_022_attached_native_claude_accepts_defaults_and_rejects_overrides_without_append() {
+    let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut state, root, project) = temporary_app_state("claude-attached-settings").await;
+    let config_dir = root.join("claude-config");
+    let bridge_dir = root.join("bridge-registry");
+    std::fs::create_dir_all(&config_dir).expect("Claude config dir");
+    state.sessions.external_home = Arc::new(root.clone());
+
+    let keys = ["CLAUDE_CONFIG_DIR", "IO_WORKBENCH_CLAUDE_BRIDGE_DIR"];
+    let previous = keys.map(|key| (key, std::env::var_os(key)));
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", &config_dir);
+        std::env::set_var("IO_WORKBENCH_CLAUDE_BRIDGE_DIR", &bridge_dir);
+    }
+
+    let native_id = Uuid::new_v4().to_string();
+    let project_key = project.display().to_string().replace('/', "-");
+    let transcript = config_dir
+        .join("projects")
+        .join(project_key)
+        .join(format!("{native_id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().expect("transcript parent"))
+        .expect("transcript directory");
+    let entries = [
+        serde_json::json!({"type":"user","sessionId":native_id,"cwd":project,"message":{"role":"user","content":"before Workbench"}}),
+        serde_json::json!({"type":"api-request-route","sessionId":native_id,"provider":"firstParty"}),
+        serde_json::json!({"type":"assistant","sessionId":native_id,"cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"previous reply"}}),
+    ];
+    std::fs::write(
+        &transcript,
+        format!(
+            "{}\n",
+            entries
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+    )
+    .expect("seed isolated Claude transcript");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake Claude bridge");
+    let address = listener.local_addr().expect("bridge address");
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let read_session = native_id.clone();
+    let submit_counter = submissions.clone();
+    let app = axum::Router::new()
+        .route(
+            "/read",
+            axum::routing::post(move || {
+                let session_id = read_session.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "sessionId": session_id,
+                        "connected": true,
+                        "busy": false,
+                        "stopped": false
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/submit",
+            axum::routing::post(
+                move |axum::Json(request): axum::Json<claude_bridge::Submission>| {
+                    let counter = submit_counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(claude_bridge::Submission {
+                            id: request.id,
+                            prompt: request.prompt,
+                            status: "completed".into(),
+                            turn_id: Some("fixture-turn-1".into()),
+                            user_message_id: Some("fixture-user-1".into()),
+                            output: "Attached Claude fixture reply".into(),
+                            answer: "Attached Claude fixture reply".into(),
+                            ..Default::default()
+                        })
+                    }
+                },
+            ),
+        );
+    let bridge_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let manifest_dir = bridge_dir.join(&native_id);
+    std::fs::create_dir_all(&manifest_dir).expect("bridge registry directory");
+    let manifest_path = manifest_dir.join("connection.json");
+    let manifest = claude_bridge::Manifest {
+        protocol: 1,
+        session_id: native_id.clone(),
+        cwd: project.canonicalize().expect("canonical project path"),
+        url: format!("http://{address}"),
+        token: "isolated-fixture-token".into(),
+        instance: "isolated-fixture-instance".into(),
+        pid: std::process::id(),
+    };
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&manifest).expect("encode bridge manifest"),
+    )
+    .expect("write bridge manifest");
+    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600))
+        .expect("make bridge manifest private");
+
+    let session = state
+        .start_agent_session(
+            Provider::Claude,
+            project.display().to_string(),
+            "Workbench normal turn",
+            Some(native_id.clone()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ChatRuntime::NativeCli,
+            None,
+            Some("user-1".into()),
+        )
+        .await
+        .expect("normal attached Claude turn is accepted");
+    assert_eq!(session.id, native_id, "continue the same Claude UUID");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if !state.sessions.get(&native_id).await.expect("session").active {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("attached Claude fixture turn completes");
+    let before_rejections = state
+        .sessions
+        .messages_including_external(&native_id)
+        .await
+        .expect("messages before explicit override checks");
+    assert_eq!(
+        before_rejections
+            .iter()
+            .filter(|message| {
+                message.role == MessageRole::User && message.content == "Workbench normal turn"
+            })
+            .count(),
+        1,
+        "the accepted prompt appears once"
+    );
+    assert_eq!(
+        before_rejections
+            .iter()
+            .filter(|message| message.content == "Attached Claude fixture reply")
+            .count(),
+        1,
+        "the accepted reply appears once"
+    );
+    let message_ids_before_rejections = before_rejections
+        .iter()
+        .map(|message| message.id.clone())
+        .collect::<Vec<_>>();
+
+    let unsupported_overrides = [
+        (Some("default".to_string()), None, None),
+        (None, Some(false), None),
+        (None, None, Some(false)),
+    ];
+    for (index, (mode, thinking, fast)) in unsupported_overrides.into_iter().enumerate() {
+        let error = state
+            .start_agent_session(
+                Provider::Claude,
+                project.display().to_string(),
+                format!("Unsupported override prompt {index}"),
+                Some(native_id.clone()),
+                None,
+                None,
+                mode,
+                thinking,
+                fast,
+                ChatRuntime::NativeCli,
+                None,
+                Some("user-1".into()),
+            )
+            .await
+            .expect_err("attached native Claude rejects deliberate overrides");
+        assert!(
+            error.to_string().contains("no message was sent"),
+            "clear recoverable error: {error}"
+        );
+        assert_eq!(
+            submissions.load(Ordering::SeqCst),
+            1,
+            "rejected prompts never reach the bridge"
+        );
+        let after_rejection = state
+            .sessions
+            .messages_including_external(&native_id)
+            .await
+            .expect("messages after explicit override rejection");
+        assert_eq!(
+            after_rejection
+                .iter()
+                .map(|message| message.id.clone())
+                .collect::<Vec<_>>(),
+            message_ids_before_rejections,
+            "rejected prompt {index} is not appended or resent"
+        );
+    }
+
+    bridge_task.abort();
+    drop(state);
+    unsafe {
+        for (key, value) in previous {
+            if let Some(value) = value {
+                std::env::set_var(key, value);
+            } else {
+                std::env::remove_var(key);
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).expect("remove isolated Claude bridge fixture");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
 async fn claude_streaming_cli_delivers_and_acknowledges_active_steer() {
     let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
     use std::os::unix::fs::PermissionsExt;
@@ -1129,16 +1634,25 @@ async fn claude_goal_command_reaches_the_native_cli_unchanged() {
     let (state, root, project) = temporary_app_state("claude-goal-command").await;
     let script = root.join("fake-claude.sh");
     let input_log = root.join("claude-input.ndjson");
+    let gateway_env_log = root.join("claude-gateway-env.log");
     std::fs::write(
         &script,
         format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = \"--version\" ]; then echo 'Claude Code v2.1.335'; exit 0; fi\n\
+             if [ \"$1\" = \"--version\" ]; then echo 'Claude Code v2.1.341'; exit 0; fi\n\
+             test \"${{ANTHROPIC_BASE_URL:-}}\" = \"https://gateway.fixture/claude\" && echo base-url-ok >> \"{}\"\n\
+             test \"${{ANTHROPIC_API_KEY:-}}\" = \"fixture-claude-secret\" && echo api-key-ok >> \"{}\"\n\
+             test \"${{ANTHROPIC_AUTH_TOKEN:-}}\" = \"fixture-claude-secret\" && echo auth-token-ok >> \"{}\"\n\
+             test -z \"${{CLAUDE_CODE_OAUTH_TOKEN:-}}\" && echo oauth-removed >> \"{}\"\n\
              IFS= read -r initial || exit 2\n\
-             printf '%s\\n' \"$initial\" > \"{}\"\n\
+             printf '%s\\n' \"$initial\" >> \"{}\"\n\
              initial_uuid=$(printf '%s\\n' \"$initial\" | sed -E 's/.*\\\"uuid\\\":\\\"([^\\\"]+)\\\".*/\\1/')\n\
              printf '{{\"type\":\"user\",\"uuid\":\"%s\",\"isReplay\":true,\"message\":{{\"role\":\"user\",\"content\":[]}}}}\\n' \"$initial_uuid\"\n\
              printf '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"Fake CLI completed\",\"queued_turn_count\":0}}\\n'\n",
+            gateway_env_log.display(),
+            gateway_env_log.display(),
+            gateway_env_log.display(),
+            gateway_env_log.display(),
             input_log.display(),
         ),
     )
@@ -1203,6 +1717,58 @@ async fn claude_goal_command_reaches_the_native_cli_unchanged() {
             .iter()
             .any(|message| { message.role == MessageRole::User && message.content == prompt })
     );
+
+    let gateway_prompt = "/goal review through IO Gateway";
+    let gateway_session = state
+        .start_agent_session(
+            Provider::Claude,
+            project.display().to_string(),
+            gateway_prompt,
+            None,
+            Some("sonnet".into()),
+            None,
+            None,
+            None,
+            None,
+            ChatRuntime::IoGateway,
+            Some(crate::DirectAiRuntimeConfig {
+                base_url: "https://gateway.fixture/claude".into(),
+                api_key: "fixture-claude-secret".into(),
+                max_tokens: None,
+            }),
+            Some("user-1".to_string()),
+        )
+        .await
+        .expect("Gateway Claude session starts");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !state.sessions.get(&gateway_session.id).await.unwrap().active {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fake Gateway Claude turn finishes");
+    let inputs = std::fs::read_to_string(&input_log)
+        .expect("fake CLI captured both routes")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("valid Claude input"))
+        .collect::<Vec<_>>();
+    assert_eq!(inputs[0]["message"]["content"], prompt);
+    assert_eq!(inputs[1]["message"]["content"], gateway_prompt);
+    let gateway_env = std::fs::read_to_string(&gateway_env_log).unwrap_or_default();
+    for marker in ["base-url-ok", "api-key-ok", "auth-token-ok", "oauth-removed"] {
+        assert!(gateway_env.lines().any(|line| line == marker), "missing {marker}");
+    }
+    assert!(!gateway_env.contains("fixture-claude-secret"));
+    let gateway_messages = state
+        .sessions
+        .messages(&gateway_session.id)
+        .expect("Gateway session messages");
+    assert!(gateway_messages
+        .iter()
+        .any(|message| message.role == MessageRole::User && message.content == gateway_prompt));
 
     unsafe {
         for (key, value) in previous {

@@ -758,3 +758,163 @@ fn write_jsonl(path: &Path, entries: &[Value]) {
         .join("\n");
     fs::write(path, format!("{content}\n")).unwrap();
 }
+
+#[test]
+fn ac_018_claude_gateway_model_namespace_sets_gateway_route_evidence() {
+    let root = std::env::temp_dir().join(format!("iowb-claude-route-{}", Uuid::new_v4()));
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let session_id = "a1111111-1111-4111-8111-111111111111";
+    let path = root
+        .join(".claude/projects/test")
+        .join(format!("{session_id}.jsonl"));
+    write_jsonl(
+        &path,
+        &[
+            json!({"type":"user","sessionId":session_id,"cwd":project,"message":{"role":"user","content":"first"}}),
+            json!({"type":"api-request-route","sessionId":session_id,"provider":"customEndpoint","credential":"key"}),
+            json!({"type":"assistant","sessionId":session_id,"cwd":project,"message":{"role":"assistant","model":"agw:claude-sonnet-4-5","content":"reply"}}),
+        ],
+    );
+
+    let record = discover_external_sessions(&root)
+        .into_iter()
+        .find(|record| record.summary.id == session_id)
+        .expect("imported Claude session");
+    assert_eq!(record.summary.id, session_id, "preserve the Claude UUID");
+    assert_eq!(record.summary.runtime, Some(ChatRuntime::IoGateway));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ac_018_claude_first_party_route_evidence_sets_native_route() {
+    let root = std::env::temp_dir().join(format!("iowb-claude-route-{}", Uuid::new_v4()));
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let session_id = "a2222222-2222-4222-8222-222222222222";
+    let path = root
+        .join(".claude/projects/test")
+        .join(format!("{session_id}.jsonl"));
+    write_jsonl(
+        &path,
+        &[
+            json!({"type":"user","sessionId":session_id,"cwd":project,"message":{"role":"user","content":"first"}}),
+            json!({"type":"api-request-route","sessionId":session_id,"provider":"firstParty","credential":"key"}),
+            json!({"type":"assistant","sessionId":session_id,"cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"reply"}}),
+        ],
+    );
+
+    let record = discover_external_sessions(&root)
+        .into_iter()
+        .find(|record| record.summary.id == session_id)
+        .expect("imported Claude session");
+    assert_eq!(record.summary.runtime, Some(ChatRuntime::NativeCli));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ac_018_claude_missing_or_conflicting_route_evidence_stays_unknown() {
+    let root = std::env::temp_dir().join(format!("iowb-claude-route-{}", Uuid::new_v4()));
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let cases = [
+        (
+            "a3333333-3333-4333-8333-333333333333",
+            vec![],
+        ),
+        (
+            "a4444444-4444-4444-8444-444444444444",
+            vec![json!({"type":"assistant","sessionId":"a4444444-4444-4444-8444-444444444444","cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"normalized response"}})],
+        ),
+        (
+            "a5555555-5555-4555-8555-555555555555",
+            vec![
+                json!({"type":"api-request-route","sessionId":"a5555555-5555-4555-8555-555555555555","provider":"customEndpoint"}),
+                json!({"type":"assistant","sessionId":"a5555555-5555-4555-8555-555555555555","cwd":project,"message":{"role":"assistant","model":"claude-opus-4-6","content":"normalized Gateway response"}}),
+            ],
+        ),
+        (
+            "a7777777-7777-4777-8777-777777777777",
+            vec![
+                json!({"type":"api-request-route","sessionId":"a7777777-7777-4777-8777-777777777777","provider":"firstParty"}),
+                json!({"type":"assistant","sessionId":"a7777777-7777-4777-8777-777777777777","cwd":project,"message":{"role":"assistant","model":"agw:claude-sonnet-4-5","content":"conflicting Gateway namespace"}}),
+            ],
+        ),
+    ];
+    for (session_id, route_and_model_entries) in cases {
+        let path = root
+            .join(".claude/projects/test")
+            .join(format!("{session_id}.jsonl"));
+        let mut entries = vec![json!({"type":"user","sessionId":session_id,"cwd":project,"message":{"role":"user","content":"first"}})];
+        entries.extend(route_and_model_entries);
+        write_jsonl(&path, &entries);
+    }
+
+    let records = discover_external_sessions(&root);
+    assert_eq!(records.len(), 4);
+    for record in records {
+        assert_eq!(record.summary.runtime, None, "{}", record.summary.id);
+    }
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ac_018_cached_claude_route_metadata_is_reparsed_after_parser_version_change() {
+    let root = std::env::temp_dir().join(format!("iowb-claude-route-cache-{}", Uuid::new_v4()));
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let session_id = "a6666666-6666-4666-8666-666666666666";
+    let history = root
+        .join(".claude/projects/test")
+        .join(format!("{session_id}.jsonl"));
+    write_jsonl(
+        &history,
+        &[
+            json!({"type":"user","sessionId":session_id,"cwd":project,"message":{"role":"user","content":"first"}}),
+            json!({"type":"assistant","sessionId":session_id,"cwd":project,"message":{"role":"assistant","model":"agw:claude-sonnet-4-5","content":"reply"}}),
+        ],
+    );
+    let fingerprint = external_file_fingerprint(&history).expect("history fingerprint");
+    let stale = SessionSummary {
+        id: session_id.to_string(),
+        provider: Provider::Claude,
+        external: true,
+        project_path: project.display().to_string(),
+        title: "first".to_string(),
+        message_count: 2,
+        last_activity: chrono::Utc::now(),
+        active: false,
+        model: Some("agw:claude-sonnet-4-5".to_string()),
+        runtime: Some(ChatRuntime::NativeCli),
+        ..Default::default()
+    };
+    let storage = Storage::open(root.join("index.db")).expect("storage");
+    storage
+        .upsert_external_history_source(&StoredExternalHistorySource {
+            provider: Provider::Claude,
+            source_path: history.display().to_string(),
+            file_identity: fingerprint.file_identity.clone(),
+            file_size: fingerprint.file_size,
+            modified_nanos: fingerprint.modified_nanos,
+            scan_offset: fingerprint.file_size,
+            parser_version: 3,
+            records: vec![StoredExternalSessionRecord {
+                summary: stale,
+                file_path: history.display().to_string(),
+            }],
+        })
+        .expect("seed previous parser cache");
+
+    let records = sync_external_sessions(&root, &storage).expect("re-parse cached transcript");
+    let record = records
+        .iter()
+        .find(|record| record.summary.id == session_id)
+        .expect("imported Claude session");
+    assert_eq!(record.summary.runtime, Some(ChatRuntime::IoGateway));
+
+    drop(storage);
+    fs::remove_dir_all(root).unwrap();
+}

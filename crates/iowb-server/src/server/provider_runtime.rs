@@ -209,14 +209,45 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 async fn claude_token_usage(project_path: &str, session_id: &str) -> Result<TokenUsageSnapshot> {
-    let home = home_dir()
-        .ok_or_else(|| ServerError::new(StatusCode::NOT_FOUND, "home directory not found"))?;
+    let config_dir = configured_claude_config_directory().ok_or_else(|| {
+        ServerError::new(StatusCode::NOT_FOUND, "Claude config directory not found")
+    })?;
+    claude_token_usage_from_config_dir(&config_dir, project_path, session_id).await
+}
+
+fn configured_claude_config_directory() -> Option<PathBuf> {
+    resolve_claude_config_directory(
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from),
+        env::var_os("IO_WORKBENCH_CLI_HOME").map(PathBuf::from),
+        home_dir(),
+    )
+}
+
+fn resolve_claude_config_directory(
+    claude_config_dir: Option<PathBuf>,
+    cli_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    claude_config_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| cli_home.filter(|path| !path.as_os_str().is_empty()).map(|path| path.join(".claude")))
+        .or_else(|| home.map(|path| path.join(".claude")))
+}
+
+fn claude_session_file(config_dir: &Path, project_path: &str, session_id: &str) -> PathBuf {
     let encoded_project = encode_claude_project_path(project_path);
-    let session_file = home
-        .join(".claude")
+    config_dir
         .join("projects")
         .join(encoded_project)
-        .join(format!("{session_id}.jsonl"));
+        .join(format!("{session_id}.jsonl"))
+}
+
+async fn claude_token_usage_from_config_dir(
+    config_dir: &Path,
+    project_path: &str,
+    session_id: &str,
+) -> Result<TokenUsageSnapshot> {
+    let session_file = claude_session_file(config_dir, project_path, session_id);
 
     let content = tokio::fs::read_to_string(&session_file)
         .await

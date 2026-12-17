@@ -19,6 +19,9 @@ fn serialize_session_metadata(session: &SessionSummary) -> String {
     if let Some(runtime) = session.runtime {
         value.insert("runtime".into(), json!(runtime));
     }
+    if session.runtime_pinned {
+        value.insert("runtimePinned".into(), json!(true));
+    }
     if let Some(effort) = session.effort.as_ref() {
         value.insert("effort".into(), json!(effort));
     }
@@ -84,6 +87,9 @@ fn merge_metadata_into(session: &mut SessionSummary, value: serde_json::Value) {
     }
     if let Some(v) = value.get("runtime") {
         session.runtime = serde_json::from_value(v.clone()).ok();
+    }
+    if let Some(v) = value.get("runtimePinned").and_then(Value::as_bool) {
+        session.runtime_pinned = v;
     }
     if let Some(v) = value.get("effort").and_then(Value::as_str) {
         session.effort = Some(v.to_string());

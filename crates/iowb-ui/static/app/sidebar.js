@@ -1150,6 +1150,8 @@ function updatePendingChatProvider(provider) {
     mode: chatModeValue(),
     thinking: chatThinkingValue(),
     fast: chatFastValue(),
+    modeOverrideSelected: chatSettingOverrideIntentForSession(state.pendingChatSessionId).mode === true,
+    thinkingOverrideSelected: chatSettingOverrideIntentForSession(state.pendingChatSessionId).thinking === true,
   });
   renderSidebarProjects();
 }

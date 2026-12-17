@@ -234,27 +234,7 @@ fn effective_codex_reasoning_effort(effort: Option<&str>, _thinking: bool) -> Op
 
 /// Returns true when a model id belongs to the IO gateway namespace.
 fn looks_like_proxy_model(model: &str) -> bool {
-    gateway_model_prefix(model).is_some()
-}
-
-fn gateway_model_prefix(model: &str) -> Option<String> {
-    let trimmed = model.trim();
-    let (prefix, rest) = trimmed.split_once(':')?;
-    let normalized = prefix.to_ascii_lowercase();
-    if prefix.len() < 2
-        || prefix.len() > 12
-        || rest.trim().is_empty()
-        || !prefix
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-    {
-        return None;
-    }
-    Some(match normalized.as_str() {
-        "agw" | "cod" | "proxy" | "gateway" | "aiproxy" | "cld" | "gem" | "cop" | "ctm" | "dsk"
-        | "glm" | "grk" | "min" => normalized,
-        _ => return None,
-    })
+    is_gateway_model_id(model)
 }
 
 fn agent_cli_model_arg(provider: Provider, model: &str) -> Option<String> {
@@ -278,7 +258,7 @@ fn is_local_codex_cli_model(model: &str) -> bool {
     let trimmed = model.trim();
     !trimmed.is_empty()
         && !trimmed.contains(':')
-        && gateway_model_prefix(trimmed).is_none()
+        && gateway_model_namespace(trimmed).is_none()
         && !trimmed.eq_ignore_ascii_case("gpt-5-codex")
 }
 
@@ -332,7 +312,7 @@ fn codex_app_server_launch_options(
     if runtime == ChatRuntime::IoGateway {
         let config = config.ok_or_else(|| {
             CoreError::InvalidInput(
-                "IO Gateway is not configured for Codex context compaction".to_string(),
+                "IO Gateway is not configured for Codex app-server use".to_string(),
             )
         })?;
         apply_codex_cli_io_gateway_args(&mut args, &config.base_url);
@@ -357,6 +337,37 @@ fn codex_app_server_launch_options(
         transport,
         codex_home: None,
     }))
+}
+
+fn codex_app_server_live_turn_launch_options(
+    runtime: ChatRuntime,
+    config: Option<&DirectAiRuntimeConfig>,
+) -> Result<Option<CodexAppServerLaunchOptions>> {
+    let mut options = codex_app_server_launch_options(runtime, config)?;
+    if let Some(options) = options.as_mut() {
+        let native_socket = env::var_os("IO_WORKBENCH_CODEX_APP_SERVER_SOCKET")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+        options.transport = codex_app_server_live_turn_transport(runtime, native_socket);
+    }
+    Ok(options)
+}
+
+fn codex_app_server_live_turn_transport(
+    runtime: ChatRuntime,
+    native_socket: Option<PathBuf>,
+) -> CodexAppServerTransport {
+    if runtime == ChatRuntime::NativeCli {
+        native_socket
+            .map(CodexAppServerTransport::UnixSocket)
+            // The managed daemon retains its thread-store writer after an
+            // unsubscribe. A turn-scoped stdio process releases that writer
+            // when the confirmed terminal turn closes, so the real CLI can
+            // immediately resume the same native thread.
+            .unwrap_or(CodexAppServerTransport::Stdio)
+    } else {
+        CodexAppServerTransport::Stdio
+    }
 }
 
 fn codex_app_server_live_enabled(context: &AgentStartContext) -> bool {
@@ -558,7 +569,8 @@ fn push_codex_config_override(args: &mut Vec<String>, key: &str, value: &str) {
 
 #[cfg(test)]
 mod sandbox_policy_tests {
-    use super::codex_app_server_sandbox_policy;
+    use super::{codex_app_server_live_turn_transport, codex_app_server_sandbox_policy};
+    use crate::{ChatRuntime, CodexAppServerTransport};
     use serde_json::json;
     use std::path::Path;
 
@@ -580,6 +592,25 @@ mod sandbox_policy_tests {
                 "writableRoots": ["/workspace/project"],
                 "networkAccess": false,
             })),
+        );
+    }
+
+    #[test]
+    fn ac_026_native_live_turn_uses_stdio_transport_to_release_thread_writer() {
+        assert_eq!(
+            codex_app_server_live_turn_transport(ChatRuntime::NativeCli, None),
+            CodexAppServerTransport::Stdio,
+        );
+        assert_eq!(
+            codex_app_server_live_turn_transport(
+                ChatRuntime::NativeCli,
+                Some(Path::new("/tmp/iowb-test.sock").to_path_buf()),
+            ),
+            CodexAppServerTransport::UnixSocket(Path::new("/tmp/iowb-test.sock").to_path_buf()),
+        );
+        assert_eq!(
+            codex_app_server_live_turn_transport(ChatRuntime::IoGateway, None),
+            CodexAppServerTransport::Stdio,
         );
     }
 }

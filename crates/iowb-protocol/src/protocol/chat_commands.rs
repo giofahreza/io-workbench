@@ -9,6 +9,9 @@ pub struct ChatCommandContext {
     pub model: Option<String>,
     #[serde(default)]
     pub runtime: ChatRuntime,
+    /// Runtime selected for a new chat. Saved session routes remain authoritative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_runtime: Option<ChatRuntime>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -193,6 +196,7 @@ mod chat_command_tests {
                 session_id: Some("session-1".into()),
                 model: Some("gpt-5.3-codex".into()),
                 runtime: ChatRuntime::NativeCli,
+                requested_runtime: None,
             },
             prompt: "/goal edit".into(),
             command_id: Some("codex:goal".into()),

@@ -527,21 +527,46 @@ async fn chat_provider_models(
         None => Provider::Codex,
     };
     let imported = state.native_chat_configuration(provider, query.session_id.as_deref()).await;
-    let runtime = imported.as_ref().and_then(|session| session.runtime).unwrap_or_else(|| requested_chat_runtime(
+    let stored = query
+        .session_id
+        .as_deref()
+        .and_then(|id| state.storage.get_session_summary(id).ok().flatten());
+    let stored_pinned_route = stored.as_ref().and_then(pinned_session_runtime).is_some();
+    let route_unknown = !stored_pinned_route
+        && (imported
+            .as_ref()
+            .is_some_and(is_unknown_imported_claude_route)
+            || (imported.is_none()
+                && stored.as_ref().is_some_and(|session| {
+                    session.provider == Provider::Claude
+                        && session.external
+                        && !session.runtime_pinned
+                })));
+    let runtime = requested_chat_runtime(
         &state,
         &user.0.id,
         provider,
         query.session_id.as_deref(),
         query.runtime,
-    ));
+        imported.as_ref(),
+    );
+    let Some(runtime) = runtime else {
+        return Ok(Json(unknown_chat_route_catalog(provider)));
+    };
     let mut catalog =
         chat_route_catalog(&state, &user.0.id, provider, runtime, query.refresh).await;
-    apply_imported_chat_catalog(&mut catalog, imported.as_ref());
-    let stored = query
-        .session_id
-        .as_deref()
-        .and_then(|id| state.storage.get_session_summary(id).ok().flatten());
-    catalog["pinned"] = Value::Bool(imported.is_some() || stored.as_ref().is_some_and(|session| !rejected_chat_draft(&state, session)));
+    apply_imported_chat_catalog(&mut catalog, imported.as_ref(), runtime);
+    catalog["routeUnknown"] = Value::Bool(route_unknown);
+    if route_unknown {
+        catalog["routeChoiceNotice"] = Value::String(unknown_claude_route_message());
+    }
+    catalog["pinned"] = Value::Bool(
+        !route_unknown
+            && (imported.is_some()
+                || stored
+                    .as_ref()
+                    .is_some_and(|session| !rejected_chat_draft(&state, session))),
+    );
     if runtime == ChatRuntime::NativeCli
         && catalog["ready"] == true
         && let Some(session) = stored.filter(|session| session.provider == provider)
@@ -559,7 +584,39 @@ async fn chat_provider_models(
     {
         models.push(serde_json::json!({"value": model, "label": format!("{model} (this chat)")}));
     }
+    if runtime == ChatRuntime::IoGateway
+        && let Some(model) = imported
+            .as_ref()
+            .and_then(|session| session.model.as_deref())
+            .filter(|model| is_io_gateway_model(model) && valid_chat_model_id(model))
+    {
+        catalog["sessionModel"] = serde_json::json!(model);
+        if let Some(models) = catalog["models"].as_array_mut()
+            && !models.iter().any(|item| item["value"].as_str() == Some(model))
+        {
+            models.push(serde_json::json!({"value": model, "label": format!("{model} (this chat)")}));
+        }
+    }
     Ok(Json(catalog))
+}
+
+fn unknown_chat_route_catalog(provider: Provider) -> Value {
+    serde_json::json!({
+        "success": true,
+        "provider": provider.as_str(),
+        "runtime": null,
+        "models": [],
+        "ready": false,
+        "pinned": false,
+        "routeUnknown": true,
+        "routeChoiceNotice": unknown_claude_route_message(),
+        "problem": {
+            "code": "chat_route_unknown",
+            "message": unknown_claude_route_message(),
+            "action": "choose_route",
+            "docsUrl": null
+        }
+    })
 }
 
 fn push_chat_model(
@@ -597,28 +654,7 @@ fn is_local_codex_cli_model(model: &str) -> bool {
 }
 
 fn is_io_gateway_model(model: &str) -> bool {
-    let trimmed = model.trim();
-    let Some((prefix, rest)) = trimmed.split_once(':') else {
-        return false;
-    };
-    !rest.trim().is_empty()
-        && looks_like_model_id(trimmed)
-        && matches!(
-            prefix.to_ascii_lowercase().as_str(),
-            "agw"
-                | "cod"
-                | "proxy"
-                | "gateway"
-                | "aiproxy"
-                | "cld"
-                | "gem"
-                | "cop"
-                | "ctm"
-                | "dsk"
-                | "glm"
-                | "grk"
-                | "min"
-        )
+    iowb_protocol::is_gateway_model_id(model) && looks_like_model_id(model.trim())
 }
 
 async fn cached_codex_model_efforts() -> serde_json::Map<String, Value> {
