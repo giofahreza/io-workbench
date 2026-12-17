@@ -30,6 +30,12 @@ fn app_server_response_error(error: &Value) -> CoreError {
     })
 }
 
+fn codex_app_server_method_not_supported(error: &CoreError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("error -32601:")
+        && (message.contains("not supported") || message.contains("method not found"))
+}
+
 fn app_server_command(command: &OsString, launch_options: &CodexAppServerLaunchOptions) -> Command {
     let mut child_command = Command::new(command);
     if launch_options.args.is_empty() {

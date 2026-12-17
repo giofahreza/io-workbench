@@ -247,46 +247,140 @@ async fn recover_existing_turn(
     events: &mpsc::Sender<CodexAppServerLiveTurnEvent>,
     request_timeout: Duration,
 ) -> Result<Option<Value>> {
-    let recovery = params.recovery.as_ref();
-    let mut cursor = Value::Null;
+    let retry_deadline = Instant::now() + Duration::from_secs(2);
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
     loop {
-        let result = shared_request(stdin, lines, "thread/turns/list", 15,
-            json!({"threadId": thread_id, "limit": 50, "itemsView": "full", "sortDirection": "desc", "cursor": cursor}), events, thread_id, request_timeout).await?;
-        for turn in result
+        let mut page_params = json!({
+            "threadId": thread_id,
+            "limit": 50,
+            "itemsView": "full",
+            "sortDirection": "desc",
+        });
+        if let Some(cursor) = cursor.as_deref() {
+            page_params["cursor"] = json!(cursor);
+        }
+        let result = loop {
+            match shared_request(
+                stdin,
+                lines,
+                "thread/turns/list",
+                15,
+                page_params.clone(),
+                events,
+                thread_id,
+                request_timeout,
+            )
+            .await
+            {
+                Ok(result) => break result,
+                Err(error) if codex_app_server_method_not_supported(&error) => {
+                    let result = shared_request(
+                        stdin,
+                        lines,
+                        "thread/read",
+                        15,
+                        json!({"threadId": thread_id, "includeTurns": true}),
+                        events,
+                        thread_id,
+                        request_timeout,
+                    )
+                    .await?;
+                    let read_thread_id = result
+                        .pointer("/thread/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if read_thread_id != thread_id {
+                        return Err(CoreError::Conflict(
+                            "Codex thread/read returned a different thread during turn recovery"
+                                .into(),
+                        ));
+                    }
+                    let turns = result
+                        .pointer("/thread/turns")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            CoreError::InvalidInput(
+                                "Codex thread/read response omitted turns during turn recovery"
+                                    .into(),
+                            )
+                        })?;
+                    return Ok(find_recovered_turn(turns, params));
+                }
+                Err(error) if codex_rollout_is_temporarily_empty(&error) => {
+                    if Instant::now() >= retry_deadline {
+                        warn!(
+                            thread_id,
+                            error = %error,
+                            "Codex native rollout remained empty during turn recovery"
+                        );
+                        return Ok(None);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let turns = result
             .get("data")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let matches_id = recovery
+            .ok_or_else(|| {
+                CoreError::InvalidInput("Codex thread/turns/list response omitted data".into())
+            })?;
+        if let Some(turn) = find_recovered_turn(turns, params) {
+            return Ok(Some(turn));
+        }
+        let Some(next_cursor) = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            break;
+        };
+        if !seen_cursors.insert(next_cursor.clone()) {
+            return Err(CoreError::InvalidInput(
+                "Codex thread/turns/list repeated a pagination cursor".into(),
+            ));
+        }
+        cursor = Some(next_cursor);
+    }
+    Ok(None)
+}
+
+fn find_recovered_turn(turns: &[Value], params: &CodexAppServerLiveTurnParams) -> Option<Value> {
+    turns
+        .iter()
+        .find(|turn| {
+            let matches_id = params
+                .recovery
+                .as_ref()
                 .and_then(|recovery| recovery.turn_id.as_deref())
                 .is_some_and(|id| turn.get("id").and_then(Value::as_str) == Some(id));
-            let matches_client =
-                params
-                    .client_user_message_id
-                    .as_deref()
-                    .is_some_and(|client_id| {
-                        turn.get("items")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .any(|item| {
-                                item.get("type").and_then(Value::as_str) == Some("userMessage")
-                                    && (item.get("clientId").and_then(Value::as_str)
-                                        == Some(client_id)
-                                        || item.get("id").and_then(Value::as_str)
-                                            == Some(client_id))
-                            })
-                    });
-            if matches_id || matches_client {
-                return Ok(Some(turn.clone()));
-            }
-        }
-        cursor = result.get("nextCursor").cloned().unwrap_or(Value::Null);
-        if cursor.is_null() || recovery.is_none() {
-            return Ok(None);
-        }
-    }
+            let matches_client = params
+                .client_user_message_id
+                .as_deref()
+                .is_some_and(|client_id| {
+                    turn.get("items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .any(|item| {
+                            item.get("type").and_then(Value::as_str) == Some("userMessage")
+                                && (item.get("clientId").and_then(Value::as_str)
+                                    == Some(client_id)
+                                    || item.get("id").and_then(Value::as_str) == Some(client_id))
+                        })
+                });
+            matches_id || matches_client
+        })
+        .cloned()
+}
+
+fn codex_rollout_is_temporarily_empty(error: &CoreError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("failed to read thread")
+        && message.contains("rollout")
+        && message.contains(" is empty")
 }
 
 async fn replay_recovered_turn(

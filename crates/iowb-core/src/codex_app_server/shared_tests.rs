@@ -9,6 +9,50 @@ struct SharedSocketFixture {
 #[cfg(unix)]
 impl SharedSocketFixture {
     async fn start(resume_status: &str, recovered_turn: Option<Value>, queue_busy: bool) -> Self {
+        Self::start_with_read_errors(resume_status, recovered_turn, queue_busy, 0).await
+    }
+
+    async fn start_with_read_errors(
+        resume_status: &str,
+        recovered_turn: Option<Value>,
+        queue_busy: bool,
+        empty_thread_reads: usize,
+    ) -> Self {
+        Self::start_with_options(
+            resume_status,
+            recovered_turn,
+            queue_busy,
+            empty_thread_reads,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn start_paginated(
+        resume_status: &str,
+        recovered_turn: Option<Value>,
+        queue_busy: bool,
+    ) -> Self {
+        Self::start_with_options(resume_status, recovered_turn, queue_busy, 0, true, false).await
+    }
+
+    async fn start_with_unsupported_turn_listing(
+        resume_status: &str,
+        recovered_turn: Option<Value>,
+        queue_busy: bool,
+    ) -> Self {
+        Self::start_with_options(resume_status, recovered_turn, queue_busy, 0, false, true).await
+    }
+
+    async fn start_with_options(
+        resume_status: &str,
+        recovered_turn: Option<Value>,
+        queue_busy: bool,
+        empty_turn_pages: usize,
+        paginate_turns: bool,
+        unsupported_turn_listing: bool,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!("iowb-shared-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let socket = root.join("codex.sock");
@@ -23,6 +67,7 @@ impl SharedSocketFixture {
                 let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut queued = false;
                 let mut queue_starts = 0;
+                let mut empty_thread_reads = empty_turn_pages;
                 while let Some(Ok(message)) = websocket.next().await {
                     let tokio_tungstenite::tungstenite::Message::Text(message) = message else {
                         continue;
@@ -33,15 +78,64 @@ impl SharedSocketFixture {
                         continue;
                     };
                     let request_id = request.get("id").cloned().unwrap_or(Value::Null);
+                    if method == "thread/turns/list" && unsupported_turn_listing {
+                        websocket
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                json!({
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": "list_turns is not supported yet"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    if method == "thread/turns/list" && empty_thread_reads > 0 {
+                        empty_thread_reads -= 1;
+                        websocket
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                json!({
+                                    "id": request_id,
+                                    "error": {
+                                        "code": -32603,
+                                        "message": "failed to read thread: thread-store internal error: rollout at /tmp/codex/sessions/rollout.jsonl is empty"
+                                    }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
                     let result = match method {
                         "initialize" => json!({"codexHome": home, "userAgent":"fixture"}),
                         "initialized" => continue,
                         "thread/resume" | "thread/start" => {
                             json!({"thread":{"id":"native-thread", "status":{"type":status}, "turns":[]}, "modelProvider":"native-provider"})
                         }
+                        "thread/read" => json!({
+                            "thread": {
+                                "id": "native-thread",
+                                "turns": recovered_turn.clone().into_iter().collect::<Vec<_>>()
+                            }
+                        }),
                         "thread/settings/update" | "thread/queue/delete" => json!({}),
+                        "thread/unsubscribe" => json!({"status":"unsubscribed"}),
                         "thread/turns/list" => {
-                            json!({"data":recovered_turn.clone().into_iter().collect::<Vec<_>>(), "nextCursor":null})
+                            if paginate_turns && request["params"]["cursor"].is_null() {
+                                json!({
+                                    "data":[{"id":"older-unrelated-turn", "status":"completed", "items":[]}],
+                                    "nextCursor":"page-2"
+                                })
+                            } else {
+                                json!({"data":recovered_turn.clone().into_iter().collect::<Vec<_>>(), "nextCursor":null})
+                            }
                         }
                         "thread/queue/list" => {
                             json!({"data":if queued { vec![json!({"id":"queue-1", "clientUserMessageId":"request-user-message"})] } else { vec![] }, "nextCursor":null})
@@ -180,16 +274,26 @@ async fn shared_runtime_uses_atomic_queue_and_keeps_native_thread_settings() {
             .iter()
             .any(|request| request["method"] == "thread/settings/update")
     );
+    let unrelated_approval_responses = requests
+        .iter()
+        .filter(|request| request["id"] == "approval-other")
+        .cloned()
+        .collect::<Vec<_>>();
     assert!(
-        !requests
-            .iter()
-            .any(|request| request["id"] == "approval-other")
+        unrelated_approval_responses.is_empty(),
+        "unrelated approval responses: {unrelated_approval_responses:#?}"
     );
     assert!(
         requests
             .iter()
             .any(|request| request["method"] == "thread/queue/start"
                 && request["params"]["queuedSubmissionId"] == "queue-1")
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["method"] == "thread/unsubscribe"
+                && request["params"]["threadId"] == "native-thread")
     );
 }
 
@@ -204,6 +308,12 @@ async fn shared_runtime_rejects_active_cli_turn_without_queueing_or_interrupting
         request["method"].as_str(),
         Some("turn/start" | "turn/interrupt" | "thread/queue/add" | "thread/settings/update")
     )));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request["method"] == "thread/unsubscribe"),
+        "do not unsubscribe a thread while the CLI still has an active turn"
+    );
 }
 
 #[cfg(unix)]
@@ -245,6 +355,16 @@ async fn shared_runtime_reconciles_a_queued_message_already_started_by_the_cli()
     assert_eq!(outcome.turn_id.as_deref(), Some("cli-claimed-turn"));
     assert_eq!(outcome.status, CodexAppServerTurnTerminalStatus::Completed);
     let requests = fixture.requests.lock().await;
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["method"] == "thread/turns/list")
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request["method"] == "thread/read")
+    );
     assert_eq!(
         requests
             .iter()
@@ -256,6 +376,98 @@ async fn shared_runtime_reconciles_a_queued_message_already_started_by_the_cli()
         !requests
             .iter()
             .any(|request| request["method"] == "thread/queue/delete")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_runtime_recovers_cli_claimed_message_when_turn_listing_is_unsupported() {
+    let turn = json!({"id":"cli-claimed-turn", "status":"completed", "items":[
+        {"id":"native-user", "clientId":"request-user-message", "type":"userMessage", "content":[]},
+        {"id":"native-answer", "type":"agentMessage", "text":"already accepted", "phase":"final_answer"}
+    ]});
+    let fixture =
+        SharedSocketFixture::start_with_unsupported_turn_listing("idle", Some(turn), true).await;
+
+    let outcome = fixture.run(None).await.unwrap();
+
+    assert_eq!(outcome.turn_id.as_deref(), Some("cli-claimed-turn"));
+    assert_eq!(outcome.status, CodexAppServerTurnTerminalStatus::Completed);
+    let requests = fixture.requests.lock().await;
+    assert!(requests.iter().any(|request| {
+        request["method"] == "thread/read" && request["params"]["includeTurns"] == true
+    }));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "thread/queue/add")
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "thread/queue/start")
+            .count(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_runtime_retries_paginated_turn_listing_while_native_rollout_is_empty() {
+    let turn = json!({"id":"cli-claimed-turn", "status":"completed", "items":[
+        {"id":"native-user", "clientId":"request-user-message", "type":"userMessage", "content":[]},
+        {"id":"native-answer", "type":"agentMessage", "text":"already accepted", "phase":"final_answer"}
+    ]});
+    let fixture = SharedSocketFixture::start_with_read_errors("idle", Some(turn), true, 1).await;
+
+    let outcome = fixture.run(None).await.unwrap();
+
+    assert_eq!(outcome.turn_id.as_deref(), Some("cli-claimed-turn"));
+    assert_eq!(outcome.status, CodexAppServerTurnTerminalStatus::Completed);
+    assert_eq!(
+        fixture
+            .requests
+            .lock()
+            .await
+            .iter()
+            .filter(|request| request["method"] == "thread/turns/list")
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_runtime_recovers_a_cli_claimed_message_from_a_later_history_page() {
+    let turn = json!({"id":"cli-claimed-turn", "status":"completed", "items":[
+        {"id":"native-user", "clientId":"request-user-message", "type":"userMessage", "content":[]},
+        {"id":"native-answer", "type":"agentMessage", "text":"already accepted", "phase":"final_answer"}
+    ]});
+    let fixture = SharedSocketFixture::start_paginated("idle", Some(turn), true).await;
+
+    let outcome = fixture.run(None).await.unwrap();
+
+    assert_eq!(outcome.turn_id.as_deref(), Some("cli-claimed-turn"));
+    assert_eq!(outcome.status, CodexAppServerTurnTerminalStatus::Completed);
+    let requests = fixture.requests.lock().await;
+    let turn_pages = requests
+        .iter()
+        .filter(|request| request["method"] == "thread/turns/list")
+        .collect::<Vec<_>>();
+    assert!(turn_pages.len() >= 2);
+    assert!(
+        turn_pages
+            .iter()
+            .any(|request| request["params"]["cursor"] == "page-2")
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["method"] == "thread/queue/add")
+            .count(),
+        1
     );
 }
 

@@ -12,7 +12,6 @@ use iowb_protocol::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::chat_goals::CODEX_GOAL_NATIVE_RUNTIME_REASON;
 use crate::{
     AppState, CoreError, Result, effective_agent_command_provider,
     should_use_direct_ai_gateway_runtime,
@@ -186,10 +185,6 @@ impl AppState {
                     ChatCommandAction::Goal,
                 );
                 goal.argument_hint = "[<objective>|edit|pause|resume|clear]".into();
-                if context.runtime != ChatRuntime::NativeCli {
-                    goal.available = false;
-                    goal.reason = Some(CODEX_GOAL_NATIVE_RUNTIME_REASON.into());
-                }
                 commands.insert("goal".into(), goal);
             }
             if native && matches!(provider, Provider::Codex | Provider::Claude) {

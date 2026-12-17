@@ -4,7 +4,8 @@ function chatSlashContext() {
   const session = findChatSession(state.chatSessionId);
   return { provider: chatCliValue(), projectPath: activeProjectPath(),
     sessionId: session?.id || (state.chatSessionId && !state.chatSessionId.startsWith("local-") ? state.chatSessionId : null),
-    model: chatModelValue() || null };
+    model: chatModelValue() || null,
+    requestedRuntime: chatRuntimeForSession(session) };
 }
 
 function chatSlashName(value) {
@@ -129,6 +130,79 @@ async function submitChatGoalCommand(prompt, commandId, context, payload = {}) {
   });
 }
 
+function renderChatGoalCard(sessionId, result) {
+  const card = qs("#chat-goal-card");
+  const heading = qs("#chat-goal-heading");
+  const summary = qs("#chat-goal-summary");
+  if (!card || !summary || state.chatSessionId !== sessionId) return false;
+  const message = String(result?.message || "").trim();
+  const hasGoal = Boolean(message)
+    && !result?.inputRequired
+    && !result?.confirmationRequired
+    && !/^No goal is set\./i.test(message)
+    && !/^Goal cleared\./i.test(message);
+  card.hidden = !hasGoal;
+  card.dataset.sessionId = hasGoal ? sessionId : "";
+  if (heading) heading.textContent = "Current goal";
+  summary.textContent = hasGoal ? message : "";
+  updateChatEmptyState();
+  return hasGoal;
+}
+
+function clearChatGoalCard(sessionId = "") {
+  const card = qs("#chat-goal-card");
+  const heading = qs("#chat-goal-heading");
+  const summary = qs("#chat-goal-summary");
+  if (!card || !summary || (sessionId && card.dataset.sessionId && card.dataset.sessionId !== sessionId)) return;
+  card.hidden = true;
+  card.dataset.sessionId = "";
+  if (heading) heading.textContent = "Current goal";
+  summary.textContent = "";
+  updateChatEmptyState();
+}
+
+async function loadChatGoalForSession(sessionId) {
+  const id = String(sessionId || "").trim();
+  if (!id || state.chatSessionId !== id) return null;
+  const session = findChatSession(id);
+  if (session?.provider && sessionProvider(session) !== "codex") {
+    clearChatGoalCard(id);
+    return null;
+  }
+  const context = {
+    ...chatSlashContext(),
+    provider: String(session?.provider || session?.cli || chatCliValue()).toLowerCase(),
+    projectPath: session?.projectPath || session?.project_path || activeProjectPath(),
+    sessionId: id,
+    model: session?.model || chatModelValue() || null,
+    requestedRuntime: session?.runtime || chatSlashContext().requestedRuntime || null,
+  };
+  try {
+    const result = await submitChatGoalCommand("/goal", "codex:goal", context);
+    if (state.chatSessionId !== id) return null;
+    renderChatGoalCard(id, result);
+    return result;
+  } catch (error) {
+    if (state.chatSessionId === id) {
+      const card = qs("#chat-goal-card");
+      const heading = qs("#chat-goal-heading");
+      const summary = qs("#chat-goal-summary");
+      if (card && summary) {
+        const previousSummary = card.dataset.sessionId === id && !card.hidden ? summary.textContent : "";
+        card.hidden = false;
+        card.dataset.sessionId = id;
+        if (heading) heading.textContent = previousSummary ? "Current goal" : "Goal unavailable";
+        summary.textContent = previousSummary
+          ? `${previousSummary}\n\nCould not refresh: ${error?.message || "Could not load the Codex goal."}`
+          : error?.message || "Could not load the Codex goal.";
+        updateChatEmptyState();
+      }
+    }
+    console.warn("Unable to restore the Codex goal for this chat", error);
+    return null;
+  }
+}
+
 function validateChatGoalObjective(value) {
   const objective = value.trim();
   if (!objective) throw new Error("Goal objective must not be empty.");
@@ -173,7 +247,12 @@ async function runChatGoalCommand(prompt, commandId, context, unchanged) {
   if (result.sessionId && result.sessionId !== context.sessionId) {
     await pickChatSession(result.sessionId, activeProjectPath());
   }
-  window.alert(result.message || "Goal updated.");
+  const sessionId = result.sessionId || context.sessionId || state.chatSessionId;
+  if (sessionId) renderChatGoalCard(sessionId, result);
+  else clearChatGoalCard();
+  if (!/^Goal (?:active|paused|completed)\b/i.test(String(result.message || ""))) {
+    showToast(result.message || "Goal updated.");
+  }
   return true;
 }
 

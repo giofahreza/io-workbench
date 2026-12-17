@@ -112,10 +112,22 @@ async fn chat_goal_api_requires_a_codex_native_goal_command() {
 }
 
 #[tokio::test]
-async fn ac_002_codex_goal_catalog_blocks_io_gateway_sessions_with_native_cli_guidance() {
+async fn ac_015_codex_goal_catalog_allows_io_gateway_sessions() {
     let (root, state) = test_app_state().await;
     let project = root.join("gateway-project");
     std::fs::create_dir_all(&project).unwrap();
+    state
+        .storage
+        .set_setting(
+            &user_setting_key("local", "direct-ai"),
+            &serde_json::json!({
+                "mode": "aiproxy",
+                "gatewayUrl": "http://127.0.0.1:1/codex",
+                "gatewayApiKey": "fixture-gateway-secret",
+                "chatRuntime": "io_gateway"
+            }),
+        )
+        .unwrap();
     let session = state
         .sessions
         .create_or_update(
@@ -160,9 +172,63 @@ async fn ac_002_codex_goal_catalog_blocks_io_gateway_sessions_with_native_cli_gu
         .iter()
         .find(|command| command.name == "goal")
         .expect("Codex goal command remains discoverable");
-    let reason = "Codex /goal requires a Native CLI chat. Start a new chat using Native CLI.";
-    assert!(!goal.available);
-    assert_eq!(goal.reason.as_deref(), Some(reason));
+    assert!(goal.available);
+    assert_eq!(goal.reason, None);
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("fixture-gateway-secret")
+    );
+
+    let response = client
+        .post(format!("{url}/prepare"))
+        .json(&serde_json::json!({
+            "provider": "codex",
+            "projectPath": project,
+            "sessionId": session.id,
+            "prompt": "/goal",
+            "commandId": "codex:goal"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let prepared: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(prepared["action"], "goal");
+
+    state
+        .storage
+        .set_setting(
+            &user_setting_key("local", "direct-ai"),
+            &serde_json::json!({ "mode": "off", "chatRuntime": "io_gateway" }),
+        )
+        .unwrap();
+    let unconfigured: iowb_protocol::ChatCommandCatalog = client
+        .get(&url)
+        .query(&[
+            ("provider", "codex"),
+            ("projectPath", project.to_str().unwrap()),
+            ("sessionId", session.id.as_str()),
+            ("refresh", "true"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unavailable_goal = unconfigured
+        .commands
+        .iter()
+        .find(|command| command.id == "codex:goal")
+        .unwrap();
+    assert!(!unavailable_goal.available);
+    assert_eq!(
+        unavailable_goal.reason.as_deref(),
+        Some("Configure IO Gateway URL and credentials to use Codex /goal on this route.")
+    );
 
     let response = client
         .post(format!("{url}/prepare"))
@@ -177,7 +243,24 @@ async fn ac_002_codex_goal_catalog_blocks_io_gateway_sessions_with_native_cli_gu
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    assert!(response.text().await.unwrap().contains(reason));
+    let error = response.text().await.unwrap();
+    assert!(error.contains("Configure IO Gateway URL and credentials"));
+
+    let response = client
+        .post(format!("{url}/goal"))
+        .json(&serde_json::json!({
+            "provider": "codex",
+            "projectPath": project,
+            "sessionId": session.id,
+            "prompt": "/goal write 1-50",
+            "commandId": "codex:goal"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = response.text().await.unwrap();
+    assert!(error.contains("IO Gateway is not configured for Codex app-server use"));
 
     server.abort();
     drop(state);

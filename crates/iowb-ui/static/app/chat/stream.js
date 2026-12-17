@@ -1461,6 +1461,7 @@ async function pickChatSession(sessionId, projectPath, options = {}) {
   const session = findChatSession(id);
   state.pendingChatSessionId = id;
   state.chatSessionId = id;
+  clearChatGoalCard();
   renderChatQueueStatus();
   sendWorkspaceSubscription();
   ensureChatPromptHistoryScope(id);
@@ -1483,11 +1484,13 @@ async function pickChatSession(sessionId, projectPath, options = {}) {
       console.warn("Unable to load prompt draft for cached session", error);
     });
     await loadChatPromptHistory(id);
+    await loadChatGoalForSession(id);
     return;
   }
   await loadChatHistoryForSession(id, { forceBottom: true });
   await loadChatPromptDraft(id);
   await loadChatPromptHistory(id);
+  await loadChatGoalForSession(id);
 }
 
 // Start a fresh chat for a project. Like the Android controller, this does
@@ -1514,6 +1517,13 @@ async function startNewChatForProject(projectPath) {
   state.currentSession = null;
   state.chatSetupAttempt = null;
   state.newChatRuntime = "";
+  state.chatSettingOverrideIntent = {};
+  if (chatCliValue() === "claude") {
+    state.preferences.chatMode = "default";
+    const mode = qs("#chat-mode");
+    if (mode) mode.value = "default";
+  }
+  clearChatGoalCard();
   clearActiveChatSelection();
   ensureChatPromptHistoryScope("");
   state.chatBuffer = "";

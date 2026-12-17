@@ -229,7 +229,9 @@ function updateChatEmptyState() {
   if (activeView() === "chat") updateMainHeader("chat");
   const emptyState = qs("#chat-empty-state");
   if (!emptyState) return;
-  const shouldShow = activeView() === "chat" && chatOutputIsEmpty() && selectedChatIsFreshDraft();
+  const hasVisibleGoal = qs("#chat-goal-card")?.hidden === false
+    && qs("#chat-goal-card")?.dataset.sessionId === state.chatSessionId;
+  const shouldShow = activeView() === "chat" && !hasVisibleGoal && chatOutputIsEmpty() && selectedChatIsFreshDraft();
   const hasProject = Boolean(activeProjectPath());
   emptyState.classList.toggle("hidden", !shouldShow);
   qs("#chat-empty-add-project")?.classList.toggle("hidden", hasProject);
@@ -249,6 +251,14 @@ function updateChatEmptyState() {
 
 function chooseNewChatProvider(provider) {
   if (!CHAT_PROVIDERS_LOCAL.includes(provider)) return;
+  if (provider !== chatCliValue()) {
+    state.chatSettingOverrideIntent = {};
+    if (provider === "claude") {
+      state.preferences.chatMode = "default";
+      const mode = qs("#chat-mode");
+      if (mode) mode.value = "default";
+    }
+  }
   setChatProvider(provider);
   updatePendingChatProvider(provider);
   renderChatProviderPicker();

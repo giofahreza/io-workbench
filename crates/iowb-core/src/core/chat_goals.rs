@@ -1,19 +1,16 @@
 use std::path::{Path, PathBuf};
 
 use iowb_protocol::{
-    ChatCommandAction, ChatGoalCommandRequest, ChatGoalCommandResponse, ChatRuntime,
-    PrepareChatCommandRequest, Provider, SessionSummary, leading_chat_command,
+    ChatCommandAction, ChatGoalCommandRequest, ChatGoalCommandResponse, PrepareChatCommandRequest,
+    Provider, SessionSummary, leading_chat_command,
 };
 use serde_json::{Value, json};
 
 use crate::{
-    AppState, CodexAppServerLaunchOptions, CoreError, Result, agent_cli_model_arg,
-    codex_app_server_launch_options, effective_codex_reasoning_effort,
-    normalize_agent_mode, should_use_direct_ai_gateway_runtime,
+    AppState, CodexAppServerLaunchOptions, CoreError, DirectAiRuntimeConfig, Result,
+    agent_cli_model_arg, codex_app_server_launch_options, effective_codex_reasoning_effort,
+    normalize_agent_mode,
 };
-
-pub(crate) const CODEX_GOAL_NATIVE_RUNTIME_REASON: &str =
-    "Codex /goal requires a Native CLI chat. Start a new chat using Native CLI.";
 
 impl AppState {
     pub async fn chat_goal_command(
@@ -21,14 +18,19 @@ impl AppState {
         request: &ChatGoalCommandRequest,
         user: &str,
     ) -> Result<ChatGoalCommandResponse> {
+        self.chat_goal_command_with_gateway_config(request, user, None)
+            .await
+    }
+
+    pub async fn chat_goal_command_with_gateway_config(
+        &self,
+        request: &ChatGoalCommandRequest,
+        user: &str,
+        gateway_config: Option<DirectAiRuntimeConfig>,
+    ) -> Result<ChatGoalCommandResponse> {
         if request.context.provider != Provider::Codex {
             return Err(CoreError::InvalidInput(
                 "Codex goal operations require a Codex chat.".into(),
-            ));
-        }
-        if request.context.runtime != ChatRuntime::NativeCli {
-            return Err(CoreError::InvalidInput(
-                CODEX_GOAL_NATIVE_RUNTIME_REASON.into(),
             ));
         }
 
@@ -60,9 +62,8 @@ impl AppState {
             ));
         }
 
-        let (_, arguments) = leading_chat_command(&request.prompt).ok_or_else(|| {
-            CoreError::InvalidInput("Expected a Codex /goal command.".into())
-        })?;
+        let (_, arguments) = leading_chat_command(&request.prompt)
+            .ok_or_else(|| CoreError::InvalidInput("Expected a Codex /goal command.".into()))?;
         let args = arguments.trim();
         let session = match request.context.session_id.as_deref() {
             Some(id) => Some(self.sessions.get(id).await?),
@@ -72,19 +73,23 @@ impl AppState {
             .as_ref()
             .and_then(|session| session.model.as_deref())
             .or(request.context.model.as_deref());
-        if should_use_direct_ai_gateway_runtime(Provider::Codex, selected_model) {
-            return Err(CoreError::InvalidInput(
-                CODEX_GOAL_NATIVE_RUNTIME_REASON.into(),
-            ));
-        }
         let thread_id = session
             .as_ref()
             .and_then(|session| session.native_session_id.clone());
+        let mut _thread_mutation = match thread_id.as_deref() {
+            Some(thread_id) => Some(self.codex_thread_mutation_lock(thread_id).await),
+            None => None,
+        };
+        let gateway_runtime_key = thread_id
+            .as_deref()
+            .filter(|_| request.context.runtime == iowb_protocol::ChatRuntime::IoGateway)
+            .map(|thread_id| gateway_goal_runtime_key(user, thread_id));
 
-        let launch_options = codex_app_server_launch_options(ChatRuntime::NativeCli, None)?
-            .ok_or_else(|| {
-                CoreError::InvalidInput("Codex app-server is unavailable.".into())
-            })?;
+        let launch_options =
+            codex_app_server_launch_options(request.context.runtime, gateway_config.as_ref())?
+                .ok_or_else(|| {
+                    CoreError::InvalidInput("Codex app-server is unavailable.".into())
+                })?;
 
         if request.edited_objective.is_some() && args != "edit" {
             return Err(CoreError::InvalidInput(
@@ -92,7 +97,13 @@ impl AppState {
             ));
         }
         if args == "edit" && request.edited_objective.is_none() {
-            let goal = self.read_session_goal(thread_id.as_deref(), &launch_options).await?;
+            let goal = self
+                .read_session_goal(
+                    thread_id.as_deref(),
+                    &launch_options,
+                    gateway_runtime_key.as_deref(),
+                )
+                .await?;
             return Ok(match goal {
                 Some(goal) => input_goal_response(
                     &format!("Edit the current goal.\n\n{}", codex_goal_summary(&goal)),
@@ -113,12 +124,17 @@ impl AppState {
 
         match args {
             "" => {
-                let goal = self.read_session_goal(thread_id.as_deref(), &launch_options).await?;
+                let goal = self
+                    .read_session_goal(
+                        thread_id.as_deref(),
+                        &launch_options,
+                        gateway_runtime_key.as_deref(),
+                    )
+                    .await?;
                 return Ok(match goal {
-                    Some(goal) => goal_response(
-                        codex_goal_summary(&goal),
-                        session.map(|session| session.id),
-                    ),
+                    Some(goal) => {
+                        goal_response(codex_goal_summary(&goal), session.map(|session| session.id))
+                    }
                     None => input_goal_response(
                         "No goal is set. Enter an objective to create one.",
                         "",
@@ -129,14 +145,24 @@ impl AppState {
             }
             "pause" => {
                 let Some(thread_id) = thread_id.as_deref() else {
-                    return Ok(goal_response("No goal is set.", session.map(|session| session.id)));
+                    return Ok(goal_response(
+                        "No goal is set.",
+                        session.map(|session| session.id),
+                    ));
                 };
                 let Some(goal) = self
                     .codex_app_server
-                    .get_thread_goal(thread_id, Some(&launch_options))
+                    .get_thread_goal(
+                        thread_id,
+                        Some(&launch_options),
+                        gateway_runtime_key.as_deref(),
+                    )
                     .await?
                 else {
-                    return Ok(goal_response("No goal is set.", session.map(|session| session.id)));
+                    return Ok(goal_response(
+                        "No goal is set.",
+                        session.map(|session| session.id),
+                    ));
                 };
                 return match goal.get("status").and_then(Value::as_str) {
                     Some("paused") => Ok(goal_response(
@@ -152,6 +178,7 @@ impl AppState {
                                 Some("paused"),
                                 None,
                                 Some(&launch_options),
+                                gateway_runtime_key.as_deref(),
                             )
                             .await?;
                         Ok(goal_response(
@@ -167,14 +194,24 @@ impl AppState {
             }
             "resume" => {
                 let Some(thread_id) = thread_id.as_deref() else {
-                    return Ok(goal_response("No goal is set.", session.map(|session| session.id)));
+                    return Ok(goal_response(
+                        "No goal is set.",
+                        session.map(|session| session.id),
+                    ));
                 };
                 let Some(goal) = self
                     .codex_app_server
-                    .get_thread_goal(thread_id, Some(&launch_options))
+                    .get_thread_goal(
+                        thread_id,
+                        Some(&launch_options),
+                        gateway_runtime_key.as_deref(),
+                    )
                     .await?
                 else {
-                    return Ok(goal_response("No goal is set.", session.map(|session| session.id)));
+                    return Ok(goal_response(
+                        "No goal is set.",
+                        session.map(|session| session.id),
+                    ));
                 };
                 return match goal.get("status").and_then(Value::as_str) {
                     Some("active") => Ok(goal_response(
@@ -190,6 +227,7 @@ impl AppState {
                                 Some("active"),
                                 None,
                                 Some(&launch_options),
+                                gateway_runtime_key.as_deref(),
                             )
                             .await?;
                         Ok(goal_response(
@@ -205,29 +243,45 @@ impl AppState {
             }
             "clear" => {
                 let Some(thread_id) = thread_id.as_deref() else {
-                    return Ok(goal_response("No goal is set.", session.map(|session| session.id)));
+                    return Ok(goal_response(
+                        "No goal is set.",
+                        session.map(|session| session.id),
+                    ));
                 };
                 let cleared = self
                     .codex_app_server
-                    .clear_thread_goal(thread_id, Some(&launch_options))
+                    .clear_thread_goal(
+                        thread_id,
+                        Some(&launch_options),
+                        gateway_runtime_key.as_deref(),
+                    )
                     .await?;
                 return Ok(goal_response(
-                    if cleared { "Goal cleared." } else { "No goal is set." },
+                    if cleared {
+                        "Goal cleared."
+                    } else {
+                        "No goal is set."
+                    },
                     session.map(|session| session.id),
                 ));
             }
             _ => {}
         }
 
-        let (objective, edit_existing) = if let Some(objective) = request.edited_objective.as_deref() {
-            (validate_goal_objective(objective)?, true)
-        } else if let Some(objective) = args.strip_prefix("edit ") {
-            (validate_goal_objective(objective)?, true)
-        } else {
-            (validate_goal_objective(args)?, false)
-        };
+        let (objective, edit_existing) =
+            if let Some(objective) = request.edited_objective.as_deref() {
+                (validate_goal_objective(objective)?, true)
+            } else if let Some(objective) = args.strip_prefix("edit ") {
+                (validate_goal_objective(objective)?, true)
+            } else {
+                (validate_goal_objective(args)?, false)
+            };
         let current_goal = self
-            .read_session_goal(thread_id.as_deref(), &launch_options)
+            .read_session_goal(
+                thread_id.as_deref(),
+                &launch_options,
+                gateway_runtime_key.as_deref(),
+            )
             .await?;
 
         if edit_existing {
@@ -241,7 +295,8 @@ impl AppState {
                     check_expected_goal_version(current, request.expected_goal_updated_at)?;
                 } else if request.expected_goal_updated_at.is_some() {
                     return Err(CoreError::Conflict(
-                        "The goal changed after the edit prompt. View it again before saving.".into(),
+                        "The goal changed after the edit prompt. View it again before saving."
+                            .into(),
                     ));
                 }
             } else if request.expected_goal_updated_at.is_some() {
@@ -278,7 +333,8 @@ impl AppState {
             }
         } else if request.confirm_replace || request.expected_goal_updated_at.is_some() {
             return Err(CoreError::Conflict(
-                "The goal changed after the replacement prompt. View it again before confirming.".into(),
+                "The goal changed after the replacement prompt. View it again before confirming."
+                    .into(),
             ));
         }
 
@@ -304,15 +360,27 @@ impl AppState {
                 )
             }
         };
+        if _thread_mutation.is_none() {
+            _thread_mutation = Some(self.codex_thread_mutation_lock(&thread_id).await);
+        }
+
+        let gateway_runtime_key = (request.context.runtime
+            == iowb_protocol::ChatRuntime::IoGateway)
+            .then(|| gateway_goal_runtime_key(user, &thread_id));
 
         let goal = self
             .codex_app_server
             .set_thread_goal(
                 &thread_id,
                 Some(&objective),
-                if edit_existing && !created_thread { None } else { Some("active") },
+                if edit_existing && !created_thread {
+                    None
+                } else {
+                    Some("active")
+                },
                 None,
                 Some(&launch_options),
+                gateway_runtime_key.as_deref(),
             )
             .await?;
 
@@ -325,21 +393,22 @@ impl AppState {
             )?;
             let saved = match session {
                 Some(session) => session,
-                None => self
-                    .sessions
-                    .create_or_update(
-                        Provider::Codex,
-                        cwd.display().to_string(),
-                        None,
-                        false,
-                        start_session.model.clone(),
-                        Some(ChatRuntime::NativeCli),
-                        start_session.effort.clone(),
-                        start_session.mode.clone(),
-                        start_session.thinking,
-                        start_session.fast,
-                    )
-                    .await?,
+                None => {
+                    self.sessions
+                        .create_or_update(
+                            Provider::Codex,
+                            cwd.display().to_string(),
+                            None,
+                            false,
+                            start_session.model.clone(),
+                            Some(request.context.runtime),
+                            start_session.effort.clone(),
+                            start_session.mode.clone(),
+                            start_session.thinking,
+                            start_session.fast,
+                        )
+                        .await?
+                }
             };
             self.sessions
                 .set_native_session_id(&saved.id, thread_id.clone())
@@ -362,14 +431,19 @@ impl AppState {
         &self,
         thread_id: Option<&str>,
         launch_options: &CodexAppServerLaunchOptions,
+        gateway_runtime_key: Option<&str>,
     ) -> Result<Option<Value>> {
         let Some(thread_id) = thread_id else {
             return Ok(None);
         };
         self.codex_app_server
-            .get_thread_goal(thread_id, Some(launch_options))
+            .get_thread_goal(thread_id, Some(launch_options), gateway_runtime_key)
             .await
     }
+}
+
+fn gateway_goal_runtime_key(user: &str, thread_id: &str) -> String {
+    format!("{user}:{thread_id}")
 }
 
 fn validate_goal_objective(value: &str) -> Result<String> {
@@ -402,7 +476,10 @@ fn check_expected_goal_version(goal: &Value, expected: Option<i64>) -> Result<()
     Ok(())
 }
 
-fn goal_response(message: impl Into<String>, session_id: Option<String>) -> ChatGoalCommandResponse {
+fn goal_response(
+    message: impl Into<String>,
+    session_id: Option<String>,
+) -> ChatGoalCommandResponse {
     ChatGoalCommandResponse {
         message: Some(message.into()),
         input_required: false,
@@ -457,10 +534,7 @@ fn codex_goal_summary(goal: &Value) -> String {
         .get("timeUsedSeconds")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let tokens_used = goal
-        .get("tokensUsed")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let tokens_used = goal.get("tokensUsed").and_then(Value::as_u64).unwrap_or(0);
     let token_budget = goal
         .get("tokenBudget")
         .and_then(Value::as_u64)

@@ -54,10 +54,7 @@ async fn captured_stderr_diagnostics_omit_provider_supplied_contents() {
     let captured = Arc::new(Mutex::new(stderr.to_string()));
     log_captured_stderr(&captured, "privacy_test").await;
 
-    let log = output
-        .lock()
-        .expect("captured events lock")
-        .join(" ");
+    let log = output.lock().expect("captured events lock").join(" ");
     assert!(log.contains("bytes omitted for privacy"));
     assert!(!log.contains("secret-token"));
     assert!(!log.contains("private text"));
@@ -65,30 +62,29 @@ async fn captured_stderr_diagnostics_omit_provider_supplied_contents() {
 
 #[test]
 fn parses_thread_turn_ids_and_user_items() {
-    let snapshot = parse_thread_snapshot(&json!({
-        "thread": {
-            "id": "thread-1",
-            "turns": [
-                {
-                    "id": "turn-1",
-                    "status": "completed",
-                    "items": [
-                        {
-                            "type": "userMessage",
-                            "id": "item-1",
-                            "content": [{"type": "text", "text": "first prompt"}]
-                        }
-                    ]
-                },
-                {
-                    "id": "turn-2",
-                    "status": "inProgress",
-                    "items": []
-                }
-            ]
-        }
-    }))
-    .expect("snapshot");
+    let turns = vec![
+        json!({"id":"turn-1", "status":"completed", "itemsView":"notLoaded", "items":[]}),
+        json!({"id":"turn-2", "status":"inProgress", "itemsView":"notLoaded", "items":[]}),
+    ];
+    let items = vec![
+        json!({
+            "turnId":"turn-1",
+            "item":{
+                "type":"userMessage",
+                "id":"item-1",
+                "content":[{"type":"text", "text":"first prompt"}]
+            }
+        }),
+        json!({
+            "turnId":"turn-1",
+            "item":{
+                "type":"userMessage",
+                "id":"item-1",
+                "content":[{"type":"text", "text":"duplicate page entry"}]
+            }
+        }),
+    ];
+    let snapshot = parse_thread_snapshot("thread-1".into(), &turns, &items).expect("snapshot");
 
     assert_eq!(snapshot.id, "thread-1");
     assert_eq!(snapshot.turns[0].user_item_ids, ["item-1"]);
@@ -99,17 +95,12 @@ fn parses_thread_turn_ids_and_user_items() {
 
 #[test]
 fn latest_forkable_turn_keeps_failed_or_interrupted_boundaries() {
-    let snapshot = parse_thread_snapshot(&json!({
-        "thread": {
-            "id": "thread-1",
-            "turns": [
-                {"id": "turn-failed", "status": "failed", "items": []},
-                {"id": "turn-interrupted", "status": "interrupted", "items": []},
-                {"id": "turn-running", "status": "inProgress", "items": []}
-            ]
-        }
-    }))
-    .expect("snapshot");
+    let turns = vec![
+        json!({"id":"turn-failed", "status":"failed"}),
+        json!({"id":"turn-interrupted", "status":"interrupted"}),
+        json!({"id":"turn-running", "status":"inProgress"}),
+    ];
+    let snapshot = parse_thread_snapshot("thread-1".into(), &turns, &[]).expect("snapshot");
 
     assert_eq!(snapshot.latest_forkable_turn_id(), Some("turn-interrupted"));
 }
@@ -123,16 +114,38 @@ async fn performs_initialize_and_read_handshake() {
     std::fs::create_dir_all(&root).expect("temp dir");
     let script = root.join("fake-codex.sh");
     let log = root.join("requests.log");
-    std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nread first\nprintf '%s\\n' \"$first\" >> '{}'\nprintf '%s\\n' '{{\"id\":1,\"result\":{{\"userAgent\":\"test\",\"codexHome\":\"/tmp\",\"platformFamily\":\"unix\",\"platformOs\":\"linux\"}}}}'\nread second\nprintf '%s\\n' \"$second\" >> '{}'\nread third\nprintf '%s\\n' \"$third\" >> '{}'\nprintf '%s\\n' '{{\"id\":2,\"result\":{{\"thread\":{{\"id\":\"thread-1\",\"turns\":[]}}}}}}'\n",
-                log.display(),
-                log.display(),
-                log.display(),
-            ),
-        )
-        .expect("script");
+    let script_contents = r###"#!/bin/sh
+read first
+printf '%s\n' "$first" >> '__LOG__'
+printf '%s\n' '{"id":1,"result":{"userAgent":"test","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}}'
+read second
+printf '%s\n' "$second" >> '__LOG__'
+read request
+printf '%s\n' "$request" >> '__LOG__'
+case "$request" in
+  *thread/read*)
+    result='{"thread":{"id":"thread-1"}}'
+    ;;
+  *thread/turns/list*turn-page-2*)
+    result='{"data":[{"id":"turn-2","status":"inProgress"}],"nextCursor":null}'
+    ;;
+  *thread/turns/list*)
+    result='{"data":[{"id":"turn-1","status":"completed"}],"nextCursor":"turn-page-2"}'
+    ;;
+  *thread/items/list*item-page-2*)
+    result='{"data":[{"turnId":"turn-2","item":{"id":"item-2","type":"userMessage","content":[{"type":"text","text":"second prompt"}]}}],"nextCursor":null}'
+    ;;
+  *thread/items/list*)
+    result='{"data":[{"turnId":"turn-1","item":{"id":"item-1","type":"userMessage","content":[{"type":"text","text":"first prompt"}]}}],"nextCursor":"item-page-2"}'
+    ;;
+  *)
+    result='{}'
+    ;;
+esac
+printf '{"id":2,"result":%s}\n' "$result"
+"###
+    .replace("__LOG__", &log.display().to_string());
+    std::fs::write(&script, script_contents).expect("script");
     let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&script, permissions).expect("permissions");
@@ -140,10 +153,80 @@ async fn performs_initialize_and_read_handshake() {
     let client = CodexAppServerClient::new(script.as_os_str(), Duration::from_secs(2));
     let snapshot = client.read_thread("thread-1").await.expect("read thread");
     assert_eq!(snapshot.id, "thread-1");
+    assert_eq!(snapshot.turns.len(), 2);
+    assert_eq!(snapshot.turns[0].user_item_ids, ["item-1"]);
+    assert_eq!(snapshot.turns[0].user_text, "first prompt");
+    assert_eq!(snapshot.turns[1].user_item_ids, ["item-2"]);
+    assert_eq!(snapshot.turns[1].user_text, "second prompt");
+    assert_eq!(snapshot.latest_forkable_turn_id(), Some("turn-1"));
+    assert_eq!(snapshot.active_turn_id(), Some("turn-2"));
+    assert_eq!(snapshot.turns.len(), 2);
+    assert_eq!(snapshot.turns[0].user_item_ids, ["item-1"]);
+    assert_eq!(snapshot.turns[0].user_text, "first prompt");
+    assert_eq!(snapshot.turns[1].user_item_ids, ["item-2"]);
+    assert_eq!(snapshot.turns[1].user_text, "second prompt");
+    assert_eq!(snapshot.latest_forkable_turn_id(), Some("turn-1"));
+    assert_eq!(snapshot.active_turn_id(), Some("turn-2"));
     let requests = std::fs::read_to_string(log).expect("requests");
     assert!(requests.contains("\"method\":\"initialize\""));
     assert!(requests.contains("\"method\":\"initialized\""));
     assert!(requests.contains("\"method\":\"thread/read\""));
+    assert!(requests.contains("\"method\":\"thread/turns/list\""));
+    assert!(requests.contains("\"method\":\"thread/items/list\""));
+    assert!(requests.contains("\"cursor\":\"turn-page-2\""));
+    assert!(requests.contains("\"cursor\":\"item-page-2\""));
+    assert!(requests.contains("\"method\":\"thread/turns/list\""));
+    assert!(requests.contains("\"method\":\"thread/items/list\""));
+    assert!(requests.contains("\"cursor\":\"turn-page-2\""));
+    assert!(requests.contains("\"cursor\":\"item-page-2\""));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_thread_falls_back_to_embedded_turns_on_older_app_servers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("iowb-app-server-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("temp dir");
+    let script = root.join("codex-legacy-history.sh");
+    std::fs::write(
+        &script,
+        r###"#!/bin/sh
+read first
+printf '%s\n' '{"id":1,"result":{"userAgent":"test","codexHome":"/tmp","platformFamily":"unix","platformOs":"linux"}}'
+read second
+read request
+case "$request" in
+  *thread/turns/list*)
+    printf '%s\n' '{"id":2,"error":{"code":-32601,"message":"list_turns is not supported yet"}}'
+    ;;
+  *includeTurns*)
+    printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread-1","turns":[{"id":"turn-1","status":"completed","items":[{"id":"user-1","type":"userMessage","content":[{"type":"text","text":"prompt"}]},{"id":"assistant-1","type":"agentMessage","text":"answer"}]},{"id":"turn-2","status":"inProgress","items":[{"id":"user-2","type":"userMessage","content":[{"type":"text","text":"next prompt"}]}]}]}}}'
+    ;;
+  *thread/read*)
+    printf '%s\n' '{"id":2,"result":{"thread":{"id":"thread-1"}}}'
+    ;;
+  *)
+    printf '%s\n' '{"id":2,"error":{"code":-32601,"message":"unexpected request"}}'
+    ;;
+esac
+"###,
+    )
+    .expect("write script");
+    let mut permissions = std::fs::metadata(&script).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).expect("permissions");
+
+    let client = CodexAppServerClient::new(script.as_os_str(), Duration::from_secs(2));
+    let snapshot = client.read_thread("thread-1").await.expect("read thread");
+
+    assert_eq!(snapshot.id, "thread-1");
+    assert_eq!(snapshot.turns.len(), 2);
+    assert_eq!(snapshot.turns[0].user_text, "prompt");
+    assert_eq!(snapshot.turns[1].user_text, "next prompt");
+    assert_eq!(snapshot.latest_forkable_turn_id(), Some("turn-1"));
+    assert_eq!(snapshot.active_turn_id(), Some("turn-2"));
     let _ = std::fs::remove_dir_all(root);
 }
 

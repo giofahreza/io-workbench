@@ -8,7 +8,30 @@ fn command_context(
         session_id,
         model: None,
         runtime: ChatRuntime::NativeCli,
+        requested_runtime: None,
     }
+}
+
+#[cfg(unix)]
+fn fake_process_is_running(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+async fn wait_for_fake_process_exit(pid: u64) {
+    // Completion can be observed through the managed runtime's periodic goal poll.
+    tokio::time::timeout(Duration::from_secs(8), async move {
+        while fake_process_is_running(pid) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("fake Codex app-server process exits");
 }
 
 #[tokio::test]
@@ -416,7 +439,11 @@ async fn chat_commands_claude_init_round_trip_makes_the_catalog_authoritative() 
     let (state, root, project) = temporary_app_state("commands-init-round-trip").await;
     let directory = project.join(".claude/skills/check");
     std::fs::create_dir_all(&directory).unwrap();
-    std::fs::write(directory.join("SKILL.md"), "---\ndescription: Check\n---\nCheck").unwrap();
+    std::fs::write(
+        directory.join("SKILL.md"),
+        "---\ndescription: Check\n---\nCheck",
+    )
+    .unwrap();
     let fresh = command_context(&project, None);
     let catalog = state
         .chat_command_catalog(&fresh, "user-1", true)
@@ -428,7 +455,10 @@ async fn chat_commands_claude_init_round_trip_makes_the_catalog_authoritative() 
             .prepare_chat_command(&prepare_request(&fresh, forwarded), "user-1")
             .await
             .unwrap();
-        assert_eq!((prepared.action, prepared.command.is_none()), (Prompt, true));
+        assert_eq!(
+            (prepared.action, prepared.command.is_none()),
+            (Prompt, true)
+        );
         assert_eq!(
             state
                 .resolve_chat_command_prompt(fresh.clone(), forwarded, "user-1")
@@ -488,7 +518,10 @@ async fn chat_commands_claude_init_round_trip_makes_the_catalog_authoritative() 
         )
         .await
         .unwrap();
-    assert_eq!((mcp_prompt.action, mcp_prompt.command.is_none()), (Prompt, true));
+    assert_eq!(
+        (mcp_prompt.action, mcp_prompt.command.is_none()),
+        (Prompt, true)
+    );
     let mcp = state
         .prepare_chat_command(&prepare_request(&context, "/mcp"), "user-1")
         .await
@@ -658,7 +691,10 @@ async fn chat_commands_app_actions_cannot_be_shadowed_by_extension_files() {
     };
     assert_eq!(find("help").source, "workbench");
     assert_eq!(find("clear").action, ChatCommandAction::New);
-    assert_eq!((find("mcp").source.as_str(), find("mcp").action), ("workbench", ChatCommandAction::Mcp));
+    assert_eq!(
+        (find("mcp").source.as_str(), find("mcp").action),
+        ("workbench", ChatCommandAction::Mcp)
+    );
     assert_eq!(find("compact").source, "claude");
     assert_eq!(find("compact").kind, ChatCommandKind::NativeOperation);
     std::fs::remove_dir_all(root).unwrap();
@@ -694,7 +730,7 @@ async fn chat_commands_codex_mcp_reports_runtime_status() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ac_001_codex_goal_runtime_gate_preserves_native_lifecycle() {
+async fn ac_015_codex_gateway_goal_is_discoverable_and_prepared() {
     use std::os::unix::fs::PermissionsExt;
 
     let (mut state, root, project) = temporary_app_state("commands-codex-goal").await;
@@ -706,6 +742,9 @@ const fs = require('fs');
 const readline = require('readline');
 const log = '@LOG@';
 const goalFile = '@GOAL@';
+const gatewayKeyPresent = process.env.IOWB_IO_GATEWAY_API_KEY === 'fixture-gateway-secret';
+fs.appendFileSync(log, JSON.stringify({ launch: { pid: process.pid, args: process.argv.slice(2), gatewayKeyPresent } }) + '\n');
+process.on('exit', () => fs.appendFileSync(log, JSON.stringify({ exit: process.pid }) + '\n'));
 if (process.argv.includes('daemon')) {
   process.stderr.write("unrecognized subcommand 'daemon'\n");
   process.exit(1);
@@ -714,11 +753,13 @@ const input = readline.createInterface({ input: process.stdin });
 const send = (id, result) => process.stdout.write(JSON.stringify({ id, result }) + '\n');
 input.on('line', (line) => {
   const request = JSON.parse(line);
+  request.__pid = process.pid;
   fs.appendFileSync(log, JSON.stringify(request) + '\n');
   if (request.method === 'initialize') return send(request.id, { userAgent: 'goal-fixture' });
   if (request.method === 'initialized') return;
   if (request.method === 'skills/list') return send(request.id, { data: [{ skills: [], errors: [] }] });
-  if (request.method === 'thread/start') return send(request.id, { thread: { id: 'goal-thread' } });
+  if (request.method === 'thread/start') return send(request.id, { thread: { id: gatewayKeyPresent ? 'gateway-goal-thread' : 'goal-thread' } });
+  if (request.method === 'thread/resume') return send(request.id, { thread: { id: request.params.threadId } });
   if (request.method === 'thread/goal/get') {
     let goal = null;
     try { goal = JSON.parse(fs.readFileSync(goalFile, 'utf8')); } catch {}
@@ -738,12 +779,16 @@ input.on('line', (line) => {
       updatedAt: (previous?.updatedAt ?? 1000) + 1,
     };
     fs.writeFileSync(goalFile, JSON.stringify(goal));
-    return send(request.id, { goal });
+    send(request.id, { goal });
+    process.stdout.write(JSON.stringify({ method: 'thread/goal/updated', params: { threadId: goal.threadId, goal } }) + '\n');
+    return;
   }
   if (request.method === 'thread/goal/clear') {
     let cleared = false;
     try { fs.unlinkSync(goalFile); cleared = true; } catch {}
-    return send(request.id, { cleared });
+    send(request.id, { cleared });
+    if (cleared) process.stdout.write(JSON.stringify({ method: 'thread/goal/cleared', params: { threadId: request.params.threadId } }) + '\n');
+    return;
   }
   throw new Error('Unexpected app-server method: ' + request.method);
 });
@@ -814,10 +859,8 @@ input.on('close', () => process.exit(0));
         .iter()
         .find(|command| command.name == "goal")
         .expect("goal availability is explicit for Codex sessions");
-    let runtime_reason =
-        "Codex /goal requires a Native CLI chat. Start a new chat using Native CLI.";
-    assert!(!gateway_goal.available);
-    assert_eq!(gateway_goal.reason.as_deref(), Some(runtime_reason));
+    assert!(gateway_goal.available, "Gateway goals must be selectable");
+    assert_eq!(gateway_goal.reason, None);
 
     let prepared = state
         .prepare_chat_command(
@@ -829,20 +872,26 @@ input.on('close', () => process.exit(0));
             "user-1",
         )
         .await;
-    assert!(matches!(prepared, Err(CoreError::Conflict(message)) if message == runtime_reason));
-    assert!(matches!(
-        state
-            .chat_goal_command(&request(&gateway_context, "/goal task"), "user-1")
-            .await,
-        Err(CoreError::InvalidInput(message)) if message == runtime_reason
-    ));
+    assert_eq!(
+        prepared.unwrap().action,
+        iowb_protocol::ChatCommandAction::Goal
+    );
 
     let created = state
         .chat_goal_command(&request(&context, "/goal review the project"), "user-1")
         .await
         .unwrap();
-    let session_id = created.session_id.clone().expect("created workbench session");
-    assert!(created.message.as_deref().unwrap().contains("review the project"));
+    let session_id = created
+        .session_id
+        .clone()
+        .expect("created workbench session");
+    assert!(
+        created
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("review the project")
+    );
     let session = state.sessions.get(&session_id).await.unwrap();
     assert_eq!(session.native_session_id.as_deref(), Some("goal-thread"));
     assert_eq!(session.runtime, Some(ChatRuntime::NativeCli));
@@ -860,7 +909,10 @@ input.on('close', () => process.exit(0));
     assert_eq!(start_request["params"]["model"], "gpt-5.3-codex");
     assert_eq!(start_request["params"]["sandbox"], "workspace-write");
     assert_eq!(start_request["params"]["serviceTier"], "fast");
-    assert_eq!(start_request["params"]["config"]["model_reasoning_effort"], "high");
+    assert_eq!(
+        start_request["params"]["config"]["model_reasoning_effort"],
+        "high"
+    );
     assert_eq!(
         start_request["params"]["config"]["sandbox_workspace_write"]["network_access"],
         false
@@ -872,14 +924,21 @@ input.on('close', () => process.exit(0));
         .chat_goal_command(&request(&session_context, "/goal"), "user-1")
         .await
         .unwrap();
-    assert!(viewed.message.as_deref().unwrap().contains("review the project"));
+    assert!(
+        viewed
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("review the project")
+    );
     let edit_prompt = state
         .chat_goal_command(&request(&session_context, "/goal edit"), "user-1")
         .await
         .unwrap();
     assert!(edit_prompt.input_required);
     let old_version = edit_prompt.expected_goal_updated_at.unwrap();
-    let mut changed_goal: Value = serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
+    let mut changed_goal: Value =
+        serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
     changed_goal["updatedAt"] = json!(old_version + 10);
     std::fs::write(&goal_file, serde_json::to_vec(&changed_goal).unwrap()).unwrap();
     let mut stale_edit = request(&session_context, "/goal edit");
@@ -900,7 +959,13 @@ input.on('close', () => process.exit(0));
         .chat_goal_command(&successful_edit, "user-1")
         .await
         .unwrap();
-    assert!(edited.message.as_deref().unwrap().contains("edited objective"));
+    assert!(
+        edited
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("edited objective")
+    );
 
     let paused = state
         .chat_goal_command(&request(&session_context, "/goal pause"), "user-1")
@@ -925,14 +990,24 @@ input.on('close', () => process.exit(0));
         .chat_goal_command(&replacement_request, "user-1")
         .await
         .unwrap();
-    assert!(replaced.message.as_deref().unwrap().contains("new objective"));
+    assert!(
+        replaced
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("new objective")
+    );
 
     let stale_replacement = state
-        .chat_goal_command(&request(&session_context, "/goal stale replacement"), "user-1")
+        .chat_goal_command(
+            &request(&session_context, "/goal stale replacement"),
+            "user-1",
+        )
         .await
         .unwrap();
     assert!(stale_replacement.confirmation_required);
-    let mut changed_goal: Value = serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
+    let mut changed_goal: Value =
+        serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
     changed_goal["updatedAt"] = json!(stale_replacement.expected_goal_updated_at.unwrap() + 1);
     std::fs::write(&goal_file, serde_json::to_vec(&changed_goal).unwrap()).unwrap();
     let mut stale_confirmation = request(&session_context, "/goal stale replacement");
@@ -962,9 +1037,10 @@ input.on('close', () => process.exit(0));
 
     let requests = std::fs::read_to_string(&log).unwrap();
     assert!(requests.lines().any(|line| {
-        serde_json::from_str::<Value>(line)
-            .is_ok_and(|request| request["method"] == "thread/goal/set" &&
-                request["params"]["objective"] == "review the project")
+        serde_json::from_str::<Value>(line).is_ok_and(|request| {
+            request["method"] == "thread/goal/set"
+                && request["params"]["objective"] == "review the project"
+        })
     }));
     assert!(requests.lines().any(|line| {
         serde_json::from_str::<Value>(line).is_ok_and(|request| {
@@ -972,5 +1048,277 @@ input.on('close', () => process.exit(0));
                 && request["params"]["capabilities"]["experimentalApi"] == true
         })
     }));
+
+    let mut fresh_gateway_context = context.clone();
+    fresh_gateway_context.runtime = ChatRuntime::IoGateway;
+    fresh_gateway_context.model = Some("cod:gpt-5.3-codex".into());
+    let gateway_request = request(&fresh_gateway_context, "/goal write 1-50");
+    assert!(matches!(
+        state
+            .chat_goal_command_with_gateway_config(&gateway_request, "user-1", None)
+            .await,
+        Err(CoreError::InvalidInput(message)) if message.contains("IO Gateway is not configured")
+    ));
+    let gateway_config = crate::DirectAiRuntimeConfig {
+        base_url: "https://gateway.fixture/codex".into(),
+        api_key: "fixture-gateway-secret".into(),
+        max_tokens: None,
+    };
+    let gateway_created = state
+        .chat_goal_command_with_gateway_config(
+            &gateway_request,
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    let gateway_session_id = gateway_created
+        .session_id
+        .clone()
+        .expect("new Gateway goal session");
+    assert!(
+        gateway_created
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("write 1-50")
+    );
+    assert!(
+        !serde_json::to_string(&gateway_created)
+            .unwrap()
+            .contains(&gateway_config.api_key)
+    );
+    let gateway_initial_pid = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value["method"] == "thread/goal/set"
+                && value["params"]["objective"] == "write 1-50"
+                && value["__pid"].is_u64()
+        })
+        .and_then(|value| value["__pid"].as_u64())
+        .expect("active Gateway goal process");
+    assert!(fake_process_is_running(gateway_initial_pid));
+    let gateway_session = state.sessions.get(&gateway_session_id).await.unwrap();
+    assert_eq!(gateway_session.runtime, Some(ChatRuntime::IoGateway));
+    assert_eq!(gateway_session.model.as_deref(), Some("cod:gpt-5.3-codex"));
+    assert_eq!(
+        gateway_session.native_session_id.as_deref(),
+        Some("gateway-goal-thread")
+    );
+
+    let mut reopened_gateway_context = fresh_gateway_context;
+    reopened_gateway_context.session_id = Some(gateway_session_id);
+    let reopened_goal = state
+        .chat_goal_command_with_gateway_config(
+            &request(&reopened_gateway_context, "/goal"),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        reopened_goal
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("write 1-50")
+    );
+
+    let gateway_paused = state
+        .chat_goal_command_with_gateway_config(
+            &request(&reopened_gateway_context, "/goal pause"),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        gateway_paused
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Goal paused")
+    );
+    wait_for_fake_process_exit(gateway_initial_pid).await;
+
+    let gateway_resumed = state
+        .chat_goal_command_with_gateway_config(
+            &request(&reopened_gateway_context, "/goal resume"),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        gateway_resumed
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Goal active")
+    );
+    let gateway_resumed_pid = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| {
+            value["method"] == "thread/goal/set"
+                && value["params"]["status"] == "active"
+                && value["params"].get("objective").is_none()
+                && value["__pid"].is_u64()
+        })
+        .filter_map(|value| value["__pid"].as_u64())
+        .last()
+        .expect("resumed Gateway goal process");
+    assert!(fake_process_is_running(gateway_resumed_pid));
+
+    let gateway_cleared = state
+        .chat_goal_command_with_gateway_config(
+            &request(&reopened_gateway_context, "/goal clear"),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gateway_cleared.message.as_deref(), Some("Goal cleared."));
+    wait_for_fake_process_exit(gateway_resumed_pid).await;
+    let gateway_empty = state
+        .chat_goal_command_with_gateway_config(
+            &request(&reopened_gateway_context, "/goal"),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(gateway_empty.input_required);
+
+    let gateway_completion_goal = state
+        .chat_goal_command_with_gateway_config(
+            &request(
+                &reopened_gateway_context,
+                "/goal wait for fixture completion",
+            ),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        gateway_completion_goal
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("fixture completion")
+    );
+    let gateway_completion_pid = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value["method"] == "thread/goal/set"
+                && value["params"]["objective"] == "wait for fixture completion"
+                && value["__pid"].is_u64()
+        })
+        .and_then(|value| value["__pid"].as_u64())
+        .expect("Gateway goal completion process");
+    let mut completed_goal: Value =
+        serde_json::from_slice(&std::fs::read(&goal_file).unwrap()).unwrap();
+    completed_goal["status"] = json!("complete");
+    std::fs::write(&goal_file, serde_json::to_vec(&completed_goal).unwrap()).unwrap();
+    wait_for_fake_process_exit(gateway_completion_pid).await;
+    let gateway_completed = state
+        .chat_goal_command_with_gateway_config(
+            &request(&reopened_gateway_context, "/goal"),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        gateway_completed
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Goal complete")
+    );
+
+    let gateway_shutdown_goal = state
+        .chat_goal_command_with_gateway_config(
+            &request(
+                &reopened_gateway_context,
+                "/goal keep active until shutdown",
+            ),
+            "user-1",
+            Some(gateway_config.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        gateway_shutdown_goal
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("keep active until shutdown")
+    );
+    let gateway_shutdown_pid = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value["method"] == "thread/goal/set"
+                && value["params"]["objective"] == "keep active until shutdown"
+                && value["__pid"].is_u64()
+        })
+        .and_then(|value| value["__pid"].as_u64())
+        .expect("Gateway goal shutdown process");
+    assert!(fake_process_is_running(gateway_shutdown_pid));
+
+    let all_log_lines = std::fs::read_to_string(&log).unwrap();
+    assert!(!all_log_lines.contains(&gateway_config.api_key));
+    let gateway_launches = all_log_lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["launch"]["gatewayKeyPresent"] == true)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        gateway_launches.len(),
+        10,
+        "all Gateway goal lifecycle subprocesses use the selected route"
+    );
+    for launch in &gateway_launches {
+        let args = launch["launch"]["args"].as_array().unwrap();
+        assert!(
+            args.windows(2)
+                .any(|pair| { pair[0] == "-c" && pair[1] == "model_provider=iowb_gateway" })
+        );
+        assert!(args.iter().any(|arg| {
+            arg == "model_providers.iowb_gateway.base_url=\"https://gateway.fixture/codex\""
+        }));
+        assert!(args.iter().any(|arg| {
+            arg == "model_providers.iowb_gateway.env_key=\"IOWB_IO_GATEWAY_API_KEY\""
+        }));
+    }
+    let gateway_start = all_log_lines
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|value| {
+            value["method"] == "thread/start" && value["params"]["model"] == "cod:gpt-5.3-codex"
+        })
+        .expect("Gateway thread/start request uses its selected model");
+    assert_eq!(gateway_start["params"]["ephemeral"], false);
+    assert!(
+        all_log_lines
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .all(|value| value["method"] != "turn/start")
+    );
+    drop(state);
+    wait_for_fake_process_exit(gateway_shutdown_pid).await;
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains(&gateway_config.api_key)
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

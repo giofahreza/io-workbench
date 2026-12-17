@@ -193,6 +193,45 @@ fn extract_thread_id(result: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+async fn unsubscribe_completed_shared_thread(
+    stdin: &mut AppServerWriter,
+    lines: &mut AppServerLines,
+    thread_id: &str,
+) -> Result<()> {
+    const REQUEST_ID: i64 = i64::MAX;
+    const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+    write_json_line(
+        stdin,
+        &json!({
+            "method": "thread/unsubscribe",
+            "id": REQUEST_ID,
+            "params": { "threadId": thread_id },
+        }),
+    )
+    .await?;
+    let response = timeout(
+        CLEANUP_TIMEOUT,
+        read_response(lines, REQUEST_ID),
+    )
+    .await
+    .map_err(|_| {
+        CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Codex app-server did not acknowledge thread/unsubscribe",
+        ))
+    })??;
+    match response.get("status").and_then(Value::as_str) {
+        Some("unsubscribed" | "notSubscribed" | "notLoaded") => Ok(()),
+        Some(status) => Err(CoreError::InvalidInput(format!(
+            "Codex app-server returned unexpected thread/unsubscribe status: {status}"
+        ))),
+        None => Err(CoreError::InvalidInput(
+            "Codex app-server thread/unsubscribe response omitted status".into(),
+        )),
+    }
+}
+
 async fn read_response_with_events(
     lines: &mut AppServerLines,
     stdin: &mut AppServerWriter,
@@ -248,6 +287,15 @@ async fn handle_nonmatching_jsonrpc_message(
     };
     if let Some(id) = value.get("id").cloned() {
         let params = value.get("params").cloned().unwrap_or(Value::Null);
+        if shared
+            && baseline_thread_id.is_some_and(|thread_id| {
+                server_request_thread_id(&params).is_some_and(|request_thread_id| {
+                    request_thread_id != thread_id
+                })
+            })
+        {
+            return Ok(());
+        }
         let thread_matches = baseline_thread_id
             .is_some_and(|thread_id| server_request_thread_id(&params) == Some(thread_id));
         if supported_interaction_method(method) && thread_matches {
@@ -295,7 +343,7 @@ async fn handle_live_jsonrpc_line(
     turn_id: &mut Option<String>,
     saw_current_turn_notification: &mut bool,
     events: &mpsc::Sender<CodexAppServerLiveTurnEvent>,
-    _shared: bool,
+    shared: bool,
     pending_steers: &mut HashMap<i64, oneshot::Sender<Result<()>>>,
 ) -> Result<Option<CodexAppServerLiveTurnOutcome>> {
     let value: Value = serde_json::from_str(line)?;
@@ -320,6 +368,12 @@ async fn handle_live_jsonrpc_line(
     };
     if let Some(id) = value.get("id").cloned() {
         let params = value.get("params").cloned().unwrap_or(Value::Null);
+        if shared
+            && server_request_thread_id(&params)
+                .is_some_and(|request_thread_id| request_thread_id != expected_thread_id)
+        {
+            return Ok(None);
+        }
         if supported_interaction_method(method)
             && server_request_matches_turn(&params, expected_thread_id, turn_id.as_deref(), method)
         {

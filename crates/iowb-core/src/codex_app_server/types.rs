@@ -38,6 +38,19 @@ pub(crate) struct CodexThreadTurn {
 pub(crate) struct CodexAppServerClient {
     command: OsString,
     request_timeout: Duration,
+    gateway_goal_runtimes: Arc<Mutex<HashMap<String, GatewayGoalRuntime>>>,
+}
+
+struct GatewayGoalRuntime {
+    requests: mpsc::Sender<GatewayGoalRuntimeRequest>,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct GatewayGoalRuntimeRequest {
+    method: String,
+    params: Value,
+    response: oneshot::Sender<Result<Value>>,
 }
 
 #[derive(Debug, Clone, Default)]

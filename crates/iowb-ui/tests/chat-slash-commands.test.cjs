@@ -6,11 +6,15 @@ const vm = require('node:vm');
 
 function fixture() {
   const context = vm.createContext({ console, URLSearchParams, Event, setTimeout, clearTimeout });
+  vm.runInContext('function chatRuntimeForSession(session) { return session?.runtime ?? null; }', context);
   vm.runInContext(readFileSync(join(__dirname, '../static/app/chat/slash-commands.js'), 'utf8'), context);
   vm.runInContext(`
     const state = { chatSessionId: 'session-1', chatImages: [], preferences: { chatThinking: false } };
     const input = { value: '', selectionStart: 0, selectionEnd: 0, focus() {}, setAttribute() {}, dispatchEvent() {}, setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; } };
     const menu = { hidden: true, replaceChildren() {}, append() {} };
+    const goalCard = { hidden: true, dataset: {} };
+    const goalHeading = { textContent: 'Current goal' };
+    const goalSummary = { textContent: '' };
     const document = { createElement: () => ({ setAttribute() {}, addEventListener() {} }) };
     const promptAnswers = [], confirmationAnswers = [];
     const window = {
@@ -26,7 +30,10 @@ function fixture() {
     let knownSession = null;
     const findChatSession = () => knownSession;
     const qs = (selector) => selector === '#chat-prompt' ? input
-      : selector === '#chat-slash-commands' ? menu : null;
+      : selector === '#chat-slash-commands' ? menu
+      : selector === '#chat-goal-card' ? goalCard
+      : selector === '#chat-goal-heading' ? goalHeading
+      : selector === '#chat-goal-summary' ? goalSummary : null;
     const chatCliValue = () => provider;
     const chatModelValue = () => model;
     const chatEffortValue = () => 'high';
@@ -36,6 +43,7 @@ function fixture() {
     const stagedChatEdit = () => null;
     const api = (url, options) => new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }));
     const showError = (error) => errors.push(error.message);
+    const updateChatEmptyState = () => {};
     const clearChatPromptInput = () => { input.value = ''; actions.push('clear'); };
     const showToast = (message) => actions.push(message);
     const selectedRunningChatSession = () => false;
@@ -347,8 +355,39 @@ test('Codex goal input dispatches to the native endpoint and adopts the created 
   assert.equal(await pending, true);
   assert.equal(run('state.chatSessionId'), 'session-2');
   assert.equal(run('input.value'), '');
-  assert.equal(run(`actions.includes('alert:Goal active')`), true);
+  assert.equal(run('goalCard.hidden'), false);
+  assert.equal(run('goalCard.dataset.sessionId'), 'session-2');
+  assert.equal(run('goalSummary.textContent'), 'Goal active');
   assert.equal(run(`requests.some((request) => request.url === '/api/chat/commands/prepare' && request.options.body.includes('start_session'))`), false);
+});
+
+test('AC-014 restores a session goal into the chat page without creating a turn', async () => {
+  const run = fixture();
+  run(`provider = 'codex'; model = 'gpt-5.3-codex'; knownSession = { id: 'session-1', runtime: 'native_cli' }`);
+  const pending = run(`loadChatGoalForSession('session-1')`);
+  assert.equal(run('requests[0].url'), '/api/chat/commands/goal');
+  assert.equal(run(`JSON.parse(requests[0].options.body).prompt`), '/goal');
+  run(`requests[0].resolve({ message: 'Goal active\\n\\nwrite 1-50\\n\\nTime used: 0s · Tokens: 0' })`);
+  await pending;
+  assert.equal(run('goalCard.hidden'), false);
+  assert.equal(run('goalCard.dataset.sessionId'), 'session-1');
+  assert.equal(run('goalSummary.textContent'), 'Goal active\n\nwrite 1-50\n\nTime used: 0s · Tokens: 0');
+  assert.equal(run('batchPrompts.length'), 0);
+});
+
+test('AC-015 restores an IO Gateway session goal into the chat page', async () => {
+  const run = fixture();
+  run(`state.chatSessionId = 'gateway-session-1'; provider = 'codex'; model = 'cod:gpt-5.3-codex'; knownSession = { id: 'gateway-session-1', runtime: 'io_gateway', model: 'cod:gpt-5.3-codex' }`);
+  const pending = run(`loadChatGoalForSession('gateway-session-1')`);
+  assert.equal(run('requests[0].url'), '/api/chat/commands/goal');
+  const body = run('JSON.parse(requests[0].options.body)');
+  assert.equal(body.sessionId, 'gateway-session-1');
+  assert.equal(body.requestedRuntime, 'io_gateway');
+  run(`requests[0].resolve({ message: ${JSON.stringify('Goal active\n\nwrite 1-50')} })`);
+  await pending;
+  assert.equal(run('goalCard.hidden'), false);
+  assert.equal(run('goalCard.dataset.sessionId'), 'gateway-session-1');
+  assert.equal(run('goalSummary.textContent'), 'Goal active\n\nwrite 1-50');
 });
 
 test('goal input and replacement cancellation preserve the composer draft', async () => {

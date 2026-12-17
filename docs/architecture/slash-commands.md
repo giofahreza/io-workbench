@@ -29,7 +29,7 @@ declined, the current and remaining unsent lines stay in the composer.
 | `/new`, `/clear` | Start an empty chat in the same project; retain the original session and its messages. |
 | `/compact` | Request native context compaction in an idle chat with history; retain visible messages. |
 | `/mcp` | Show MCP server status: Claude's servers as reported by its last turn, Codex's from the app-server. |
-| `/goal [objective]`, `/goal edit`, `/goal pause`, `/goal resume`, `/goal clear` | Manage a Codex thread's native goal through the app-server API. Workbench does not send an ordinary prompt or call `turn/start`; activating a goal may start Codex-owned execution. Claude's `/goal` remains a native CLI command. |
+| `/goal [objective]`, `/goal edit`, `/goal pause`, `/goal resume`, `/goal clear` | Manage a Codex thread's native goal through the app-server API on Native CLI or IO Gateway. Workbench does not send an ordinary prompt or call `turn/start`; activating a goal may start Codex-owned execution. Claude's `/goal` remains a native CLI command on the selected route. |
 | `/skill-name arguments` | Invoke a discovered provider skill or Claude custom command. |
 | `/plugin:command arguments` | Invoke a discovered, enabled Claude plugin command. |
 | `/mcp__server__prompt arguments` | Invoke an MCP prompt; always forwarded to the Claude CLI. |
@@ -112,11 +112,16 @@ confirmation are collected by the client and sent to the dedicated goal
 endpoint. The server validates command identity, provider, project, session,
 runtime, and objective length before using the Codex app-server's
 `thread/start`, `thread/goal/get`, `thread/goal/set`, and
-`thread/goal/clear` methods. A new goal creates and saves an inactive Workbench
-session linked to the native thread. Workbench does not create a chat turn or
-call `turn/start` for goal management. Codex CLI 0.158.0 can begin native goal
-execution when an active goal is set, so that execution may continue after the
-management request returns. Editing and replacement confirmation carry the
+`thread/goal/clear` methods. For IO Gateway, the server resolves the authenticated
+user's URL and credential and supplies them only to the Codex app-server process;
+the client request and response never contain the credential. Missing Gateway
+configuration makes `/goal` unavailable and cannot fall back to Native CLI. A
+new goal creates and saves an inactive Workbench session linked to the native
+thread with its selected route and model. Workbench does not create a chat turn
+or call `turn/start` for goal management. Codex CLI can begin native goal
+execution when an active goal is set, so that execution must retain the selected
+route. Claude `/goal` remains unchanged provider input, including through IO
+Gateway, where the normal server-side Gateway environment is preserved. Editing and replacement confirmation carry the
 goal's `updatedAt` value so stale dialogs cannot overwrite a newer goal.
 Clients keep the composer draft when a dialog is cancelled or the request
 fails. For `mcp` the server fills `message` with status text. Clients handle
@@ -140,7 +145,7 @@ flowchart TD
     G -->|Unknown, unavailable, stale| H[Keep draft and report error]
     G -->|App action| I[Client help, model, status or fresh chat]
     G -->|Codex compact| J[Existing native compaction endpoint]
-    G -->|Codex goal| K[Native thread goal endpoint]
+    G -->|Codex goal| K[Codex thread goal API on selected route]
     K --> L[Read or update goal through the app-server API]
     L --> M[Return goal state; active goals may run in Codex]
     G -->|Native prompt| N[Existing start_session flow]
