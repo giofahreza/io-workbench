@@ -4,6 +4,7 @@ impl AppState {
         session_id: &str,
         request_id: &str,
         prompt: &str,
+        user_id: Option<&str>,
     ) -> Result<()> {
         let _admission = self.lock_agent_admission(Provider::Codex, session_id).await;
         let session = self.sessions.get(session_id).await?;
@@ -46,7 +47,17 @@ impl AppState {
                 "The IO Gateway Codex runtime no longer has a live steering connection; no prompt was sent. Use Queue next instead.".into(),
             ));
         }
-        let launch_options = codex_app_server_launch_options(runtime, None)?.ok_or_else(|| {
+        let native_codex_profile = if runtime == ChatRuntime::NativeCli {
+            stored_codex_profile_for_user(&self.storage, user_id)?
+        } else {
+            None
+        };
+        let launch_options = codex_app_server_launch_options(
+            runtime,
+            None,
+            native_codex_profile.as_deref(),
+        )?
+        .ok_or_else(|| {
             CoreError::InvalidInput("Codex app-server options are unavailable".into())
         })?;
         let lock_wait_started = Instant::now();
@@ -274,6 +285,13 @@ impl AppState {
                 user_id.as_deref().unwrap_or("local"),
             )
             .await?;
+
+        let native_codex_profile = if provider == Provider::Codex && runtime == ChatRuntime::NativeCli
+        {
+            stored_codex_profile_for_user(&self.storage, user_id.as_deref())?
+        } else {
+            None
+        };
 
         let enforce_context_limit = provider == Provider::Codex
             && runtime == ChatRuntime::IoGateway
@@ -556,6 +574,7 @@ impl AppState {
                 thinking,
                 fast,
                 native_resume_session_id,
+                native_codex_profile,
                 native_rollout_owned_by_provider: false,
                 context_rollover_id: None,
                 direct_ai_config,

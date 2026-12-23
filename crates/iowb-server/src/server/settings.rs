@@ -46,6 +46,7 @@ async fn mobile_settings_overview(
                             .get_setting(&user_setting_key(user_id, "gemini-settings"))?
                             .unwrap_or_else(default_gemini_agent_settings),
                     },
+                    "codexProfiles": codex_profile_overview(),
                     "mcp": {
                         "servers": load_mcp_servers(&state, user_id)?,
                         "claude": { "config": claude_mcp_config },
@@ -204,6 +205,7 @@ async fn mobile_settings_overview(
                     .get_setting(&user_setting_key(user_id, "gemini-settings"))?
                     .unwrap_or_else(default_gemini_agent_settings),
             },
+            "codexProfiles": codex_profile_overview(),
             "mcp": {
                 "servers": load_mcp_servers(&state, user_id)?,
                 "claude": {
@@ -352,12 +354,72 @@ async fn set_agent_preferences(
         }
     };
     let key = user_setting_key(&user.0.id, setting_name);
+    let settings = if provider == "codex" {
+        let current = state
+            .storage
+            .get_setting(&key)?
+            .unwrap_or_else(default_codex_agent_settings);
+        codex_agent_settings_for_save(
+            settings,
+            current,
+            effective_codex_home().as_deref(),
+        )?
+    } else {
+        settings
+    };
     state.storage.set_setting(&key, &settings)?;
     Ok(Json(serde_json::json!({
         "success": true,
         "provider": provider,
         "settings": settings,
     })))
+}
+
+fn codex_agent_settings_for_save(
+    incoming: Value,
+    current: Value,
+    codex_home: Option<&Path>,
+) -> Result<Value> {
+    let Some(incoming) = incoming.as_object() else {
+        return Err(ServerError::new(
+            StatusCode::BAD_REQUEST,
+            "agent settings must be a JSON object",
+        ));
+    };
+    let mut merged = current.as_object().cloned().unwrap_or_default();
+    for (name, value) in incoming {
+        merged.insert(name.clone(), value.clone());
+    }
+    if let Some(profile) = incoming.get("nativeCliProfile") {
+        let normalized = match profile {
+            Value::Null => Value::Null,
+            Value::String(name) if name.trim().is_empty() => Value::Null,
+            Value::String(name) if codex_profile_name_is_valid(name.trim()) => {
+                let name = name.trim();
+                if !codex_profile_exists_in_home(codex_home, name) {
+                    return Err(ServerError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Codex profile is not available in the service Codex home",
+                    ));
+                }
+                Value::String(name.to_string())
+            }
+            Value::String(_) => {
+                return Err(ServerError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid Codex profile name",
+                ));
+            }
+            _ => {
+                return Err(ServerError::new(
+                    StatusCode::BAD_REQUEST,
+                    "nativeCliProfile must be a profile name or null",
+                ));
+            }
+        };
+        merged.insert("nativeCliProfile".to_string(), normalized);
+    }
+    Ok(Value::Object(merged))
 }
 
 async fn get_sidebar_active_sessions(

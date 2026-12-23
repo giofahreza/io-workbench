@@ -11,6 +11,7 @@ fn resolve_agent_command(
     native_resume_session_id: Option<&str>,
     runtime: ChatRuntime,
     claude_stream_input_supported: bool,
+    native_codex_profile: Option<&str>,
 ) -> Result<AgentCommandSpec> {
     let command_provider = if runtime == ChatRuntime::IoGateway {
         provider
@@ -61,7 +62,7 @@ fn resolve_agent_command(
         )
     };
     if command_provider == Provider::Codex && args_template.is_none() {
-        apply_codex_profile_args(&mut args, runtime)?;
+        let _ = apply_codex_profile_args(&mut args, runtime, native_codex_profile)?;
     }
 
     let stdin_prompt = claude_stream_input

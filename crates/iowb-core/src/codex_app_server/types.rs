@@ -56,6 +56,7 @@ struct GatewayGoalRuntimeRequest {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CodexAppServerLaunchOptions {
     pub(crate) args: Vec<String>,
+    pub(crate) profile_defaults: Vec<(String, String)>,
     pub(crate) env: Vec<(String, String)>,
     pub(crate) transport: CodexAppServerTransport,
     pub(crate) codex_home: Option<PathBuf>,

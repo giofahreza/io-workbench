@@ -74,6 +74,7 @@ struct AgentStartContext {
     thinking: Option<bool>,
     fast: Option<bool>,
     native_resume_session_id: Option<String>,
+    native_codex_profile: Option<String>,
     native_rollout_owned_by_provider: bool,
     context_rollover_id: Option<String>,
     direct_ai_config: Option<DirectAiRuntimeConfig>,
@@ -93,6 +94,7 @@ struct ManualContextCompactionTask {
     handoff: String,
     compact_run: StoredDurableChatRun,
     runtime: ChatRuntime,
+    native_codex_profile: Option<String>,
     app_server_options: Option<CodexAppServerLaunchOptions>,
 }
 

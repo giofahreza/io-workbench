@@ -171,6 +171,11 @@ impl AppState {
                 thinking: run.thinking,
                 fast: run.fast,
                 native_resume_session_id,
+                native_codex_profile: if runtime == ChatRuntime::NativeCli {
+                    stored_codex_profile_for_user(&self.storage, run.user_id.as_deref())?
+                } else {
+                    None
+                },
                 native_rollout_owned_by_provider: false,
                 context_rollover_id: context_rollover
                     .as_ref()
@@ -432,6 +437,11 @@ impl AppState {
             thinking: compact_run.thinking,
             fast: compact_run.fast,
             native_resume_session_id: None,
+            native_codex_profile: if runtime == ChatRuntime::NativeCli {
+                stored_codex_profile_for_user(&self.storage, compact_run.user_id.as_deref())?
+            } else {
+                None
+            },
             native_rollout_owned_by_provider: false,
             context_rollover_id: Some(rollover_id.clone()),
             direct_ai_config,
@@ -607,8 +617,16 @@ impl AppState {
         compact_run.native_session_id = Some(native_session_id.clone());
         compact_run.auto_resume = false;
         let runtime = session.runtime.unwrap_or(ChatRuntime::NativeCli);
-        let app_server_options =
-            codex_app_server_launch_options(runtime, direct_ai_config.as_ref())?;
+        let native_codex_profile = if runtime == ChatRuntime::NativeCli {
+            stored_codex_profile_for_user(&self.storage, Some(user_id))?
+        } else {
+            None
+        };
+        let app_server_options = codex_app_server_launch_options(
+            runtime,
+            direct_ai_config.as_ref(),
+            native_codex_profile.as_deref(),
+        )?;
 
         self.storage
             .replace_session_messages(session_id, &visible_messages)?;
@@ -675,6 +693,7 @@ impl AppState {
             handoff,
             compact_run,
             runtime,
+            native_codex_profile,
             app_server_options,
         };
         let state = self.clone();

@@ -640,6 +640,121 @@
     }
 
     #[test]
+    fn codex_profile_overview_returns_only_valid_file_names() {
+        let root = std::env::temp_dir().join(format!("iowb-codex-profiles-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create Codex home");
+        std::fs::write(
+            root.join("work.config.toml"),
+            "model = 'private-model'\napi_key = 'private-key'\n",
+        )
+        .expect("write profile fixture");
+        std::fs::write(root.join("local_2.config.toml"), "model = 'other'\n")
+            .expect("write second profile");
+        std::fs::write(root.join("invalid name.config.toml"), "model = 'ignored'\n")
+            .expect("write invalid name fixture");
+        std::fs::write(root.join("not-a-profile.toml"), "model = 'ignored'\n")
+            .expect("write unrelated fixture");
+
+        let overview = codex_profile_overview_at(Some(&root));
+        assert_eq!(overview["baseConfig"], true);
+        assert_eq!(overview["profiles"], serde_json::json!(["local_2", "work"]));
+        let encoded = overview.to_string();
+        assert!(!encoded.contains("private-model"));
+        assert!(!encoded.contains("private-key"));
+
+        std::fs::remove_dir_all(root).expect("remove Codex home");
+    }
+
+    #[test]
+    fn native_codex_profile_settings_validate_and_preserve_permission_mode() {
+        let root = std::env::temp_dir().join(format!("iowb-codex-profile-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create Codex home");
+        std::fs::write(root.join("work.config.toml"), "model = 'gpt-test'\n")
+            .expect("write profile fixture");
+        let current = serde_json::json!({
+            "permissionMode": "read-only",
+            "existingPreference": true,
+        });
+        let saved = codex_agent_settings_for_save(
+            serde_json::json!({"nativeCliProfile": " work "}),
+            current.clone(),
+            Some(&root),
+        )
+        .expect("save selected profile");
+        assert_eq!(saved["nativeCliProfile"], "work");
+        assert_eq!(saved["permissionMode"], "read-only");
+        assert_eq!(saved["existingPreference"], true);
+
+        let cleared = codex_agent_settings_for_save(
+            serde_json::json!({"nativeCliProfile": null}),
+            saved,
+            Some(&root),
+        )
+        .expect("clear selected profile");
+        assert!(cleared["nativeCliProfile"].is_null());
+        assert_eq!(cleared["permissionMode"], "read-only");
+
+        for invalid in [
+            serde_json::json!({"nativeCliProfile": "missing"}),
+            serde_json::json!({"nativeCliProfile": "../work"}),
+            serde_json::json!({"nativeCliProfile": 3}),
+        ] {
+            assert_eq!(
+                codex_agent_settings_for_save(invalid, current.clone(), Some(&root))
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+
+        std::fs::remove_dir_all(root).expect("remove Codex home");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn codex_profile_settings_are_saved_per_authenticated_user() {
+        let (root, state) = test_app_state().await;
+        let user = iowb_protocol::UserProfile {
+            id: "profile-settings-user".to_string(),
+            username: "profile-settings-user".to_string(),
+            email: None,
+            created_at: chrono::Utc::now(),
+        };
+        state
+            .storage
+            .set_setting(
+                &user_setting_key(&user.id, "codex-settings"),
+                &serde_json::json!({"permissionMode": "accept-edits", "nativeCliProfile": "old"}),
+            )
+            .unwrap();
+        let Json(response) = set_agent_preferences(
+            State(state.clone()),
+            Extension(AuthenticatedUser(user.clone())),
+            AxumPath("codex".to_string()),
+            Json(serde_json::json!({"nativeCliProfile": null})),
+        )
+        .await
+        .expect("clear Native CLI profile");
+        assert_eq!(response["settings"]["permissionMode"], "accept-edits");
+        assert!(response["settings"]["nativeCliProfile"].is_null());
+        assert_eq!(
+            state
+                .storage
+                .get_setting(&user_setting_key(&user.id, "codex-settings"))
+                .unwrap()
+                .unwrap()["nativeCliProfile"],
+            Value::Null
+        );
+        assert_eq!(
+            state
+                .storage
+                .get_setting(&user_setting_key("other-profile-user", "codex-settings"))
+                .unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(root).expect("remove server fixture");
+    }
+
+    #[test]
     fn public_direct_ai_config_redacts_stored_secrets() {
         let config = serde_json::json!({
             "mode": "aiproxy",

@@ -54,8 +54,16 @@ base_url = "https://must-not-be-forwarded.invalid"
     )
     .unwrap();
 
-    let overrides =
+    let base_overrides =
         codex_profile_overrides(&root, Some(&root), None, ChatRuntime::NativeCli).unwrap();
+    assert!(base_overrides.is_empty());
+    let overrides = codex_profile_overrides(
+        &root,
+        Some(&root),
+        Some("default"),
+        ChatRuntime::NativeCli,
+    )
+    .unwrap();
     assert!(
         overrides
             .iter()
@@ -155,10 +163,63 @@ fn codex_profile_selection_handles_missing_disabled_relative_and_invalid_profile
     insert_codex_profile_args(&mut app_server_args, custom);
     assert_eq!(app_server_args[1], "-c");
     std::fs::write(root.join("default.config.toml"), "secret = 'not-closed").unwrap();
-    let error = load(None).unwrap_err().to_string();
+    let error = load(Some("default")).unwrap_err().to_string();
     assert!(!error.contains("not-closed"));
     assert!(error.contains("invalid TOML"));
     assert!(load(Some("")).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn codex_profile_selection_is_per_user_only_for_native_cli() {
+    assert_eq!(
+        selected_codex_profile(ChatRuntime::NativeCli, None, Some("work")),
+        None
+    );
+    assert_eq!(
+        selected_codex_profile(ChatRuntime::NativeCli, Some("team"), Some("work")),
+        Some("team".to_string())
+    );
+    assert_eq!(
+        selected_codex_profile(ChatRuntime::NativeCli, Some("  "), Some("work")),
+        None
+    );
+    assert_eq!(
+        selected_codex_profile(ChatRuntime::IoGateway, Some("team"), None),
+        None
+    );
+    assert_eq!(
+        selected_codex_profile(ChatRuntime::IoGateway, Some("team"), Some("gateway")),
+        Some("gateway".to_string())
+    );
+}
+
+#[tokio::test]
+async fn native_codex_profile_selection_is_loaded_from_each_users_settings() {
+    let (state, root, _) = temporary_app_state("codex-profile-user-settings").await;
+    state
+        .storage
+        .set_setting(
+            "user:profile-a:codex-settings",
+            &serde_json::json!({"permissionMode": "default", "nativeCliProfile": "work"}),
+        )
+        .unwrap();
+    state
+        .storage
+        .set_setting(
+            "user:profile-b:codex-settings",
+            &serde_json::json!({"permissionMode": "read-only", "nativeCliProfile": null}),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_codex_profile_for_user(&state.storage, Some("profile-a")).unwrap(),
+        Some("work".to_string())
+    );
+    assert_eq!(
+        stored_codex_profile_for_user(&state.storage, Some("profile-b")).unwrap(),
+        None
+    );
+    assert_eq!(stored_codex_profile_for_user(&state.storage, None).unwrap(), None);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -180,15 +241,13 @@ fn codex_live_profile_defaults_override_saved_settings_below_chat_choices() {
     };
     let mut options = CodexAppServerLaunchOptions::default();
     options.args = vec!["app-server".to_string()];
-    insert_codex_profile_args(
-        &mut options.args,
-        vec![
+    options.profile_defaults = vec![
             ("model".to_string(), "\"profile-model\"".to_string()),
             ("model_provider".to_string(), "iowb_gateway".to_string()),
             ("model_reasoning_effort".to_string(), "\"high\"".to_string()),
             ("service_tier".to_string(), "\"default\"".to_string()),
-        ],
-    );
+        ];
+    insert_codex_profile_args(&mut options.args, options.profile_defaults.clone());
     apply_codex_live_profile_defaults(&mut params, Some(&options));
     assert_eq!(params.model.as_deref(), Some("profile-model"));
     assert_eq!(params.model_provider.as_deref(), Some("iowb_gateway"));
@@ -234,6 +293,40 @@ fn native_codex_resume_does_not_apply_workbench_profile_defaults() {
     assert!(params.model_provider.is_none());
     assert!(params.model.is_none());
     assert!(params.approval_policy.is_none());
+}
+
+#[test]
+fn native_codex_resume_applies_selected_profile_below_chat_choices() {
+    let mut params = CodexAppServerLiveTurnParams {
+        thread_id: Some("native-thread".into()),
+        cwd: PathBuf::from("/tmp"),
+        input: Vec::new(),
+        client_user_message_id: None,
+        model: Some("chat-model".into()),
+        model_provider: None,
+        effort: Some("medium".into()),
+        service_tier: Some("fast".into()),
+        approval_policy: None,
+        sandbox_policy: None,
+        durable_submission: false,
+        recovery: None,
+    };
+    let profile_defaults = vec![
+        ("model".into(), "\"profile-model\"".into()),
+        ("model_provider".into(), "profile-provider".into()),
+        ("model_reasoning_effort".into(), "\"high\"".into()),
+        ("service_tier".into(), "\"default\"".into()),
+    ];
+    let options = CodexAppServerLaunchOptions {
+        transport: CodexAppServerTransport::Stdio,
+        profile_defaults: profile_defaults.clone(),
+        ..Default::default()
+    };
+    apply_codex_live_profile_defaults(&mut params, Some(&options));
+    assert_eq!(params.model.as_deref(), Some("chat-model"));
+    assert_eq!(params.model_provider.as_deref(), Some("profile-provider"));
+    assert_eq!(params.effort.as_deref(), Some("medium"));
+    assert_eq!(params.service_tier.as_deref(), Some("fast"));
 }
 
 #[tokio::test]

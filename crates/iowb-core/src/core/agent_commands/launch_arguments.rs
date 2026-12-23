@@ -305,9 +305,10 @@ fn apply_codex_cli_io_gateway_args(args: &mut Vec<String>, base_url: &str) {
 fn codex_app_server_launch_options(
     runtime: ChatRuntime,
     config: Option<&DirectAiRuntimeConfig>,
+    native_codex_profile: Option<&str>,
 ) -> Result<Option<CodexAppServerLaunchOptions>> {
     let mut args = vec!["app-server".to_string()];
-    apply_codex_profile_args(&mut args, runtime)?;
+    let profile_defaults = apply_codex_profile_args(&mut args, runtime, native_codex_profile)?;
     let mut launch_env = Vec::new();
     if runtime == ChatRuntime::IoGateway {
         let config = config.ok_or_else(|| {
@@ -333,6 +334,7 @@ fn codex_app_server_launch_options(
     };
     Ok(Some(CodexAppServerLaunchOptions {
         args,
+        profile_defaults,
         env: launch_env,
         transport,
         codex_home: None,
@@ -342,8 +344,9 @@ fn codex_app_server_launch_options(
 fn codex_app_server_live_turn_launch_options(
     runtime: ChatRuntime,
     config: Option<&DirectAiRuntimeConfig>,
+    native_codex_profile: Option<&str>,
 ) -> Result<Option<CodexAppServerLaunchOptions>> {
-    let mut options = codex_app_server_launch_options(runtime, config)?;
+    let mut options = codex_app_server_launch_options(runtime, config, native_codex_profile)?;
     if let Some(options) = options.as_mut() {
         let native_socket = env::var_os("IO_WORKBENCH_CODEX_APP_SERVER_SOCKET")
             .filter(|path| !path.is_empty())

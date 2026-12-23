@@ -1,15 +1,25 @@
 # Codex model settings and token accounting
 
-Workbench's built-in Codex launchers load model defaults from an existing
-`$CODEX_HOME/default.config.toml` (`~/.codex` when `CODEX_HOME` is unset).
-This matches the profile-file layout supported by the installed Codex CLI.
-If that file is absent, Codex uses its ordinary configuration.
+Native CLI Codex launches use the service user's base `$CODEX_HOME/config.toml`
+(`~/.codex/config.toml` when `CODEX_HOME` is unset). With no selection, Workbench
+does not load `default.config.toml` or a process-wide profile. An authenticated
+user can select a profile in the mobile Agents settings; the choice is stored in
+that user's `codex-settings` and applies only to Native CLI launches.
 
-Set `IO_WORKBENCH_CODEX_PROFILE=work` in the Workbench server environment to
-select `work.config.toml`. An explicitly selected missing or malformed profile
-fails the launch with a configuration error. Set `IO_WORKBENCH_CODEX_PROFILE=`
-to disable profile loading. Restart the server after changing its environment.
-Profile file changes are read on the next launch.
+Profile files are named `NAME.config.toml` in the effective Codex home. Workbench
+passes only these model settings from a selected profile: `model`,
+`model_provider`, `model_reasoning_effort`, `model_reasoning_summary`,
+`model_verbosity`, `service_tier`, `model_catalog_json`, `model_context_window`,
+and `model_auto_compact_token_limit`. Provider definitions, credentials, MCP
+servers, hooks, permissions, and other settings are not copied. The selected
+provider must already exist in the base config. The profile list exposed to
+mobile contains filenames without contents.
+
+For IO Gateway Codex sessions, provider routing and credentials still come from
+Workbench's gateway configuration. `IO_WORKBENCH_CODEX_PROFILE` remains an
+optional process-wide model-default profile for IO Gateway; when unset, an
+existing `default.config.toml` is used if present. Set it to an empty value to
+disable that profile. Restart the server after changing the environment.
 
 This imports these model defaults through explicit `-c` arguments for both
 `codex exec` and `codex app-server`:
@@ -25,6 +35,19 @@ Native provider definitions must already be available in Codex's base config.
 Gateway authentication and provider routing continue to come from Workbench's
 gateway settings. Custom `*_ARGS_JSON` launch templates retain full control of
 their arguments and do not receive these defaults.
+
+The provider credential referenced by the base config's `env_key` must be
+available to the Workbench service process. For systemd, keep it in a protected
+environment file owned by root, for example `/etc/io-workbench/io-workbench.env`
+with mode `0600`, and add a service drop-in containing:
+
+```ini
+[Service]
+EnvironmentFile=/etc/io-workbench/io-workbench.env
+```
+
+Reload systemd and restart the service after changing the drop-in. Do not put
+the credential in Workbench settings, mobile storage, or the repository.
 
 Chat selections for model, effort, and fast mode take precedence over profile
 defaults. Live turns also pass these defaults through the thread and turn APIs

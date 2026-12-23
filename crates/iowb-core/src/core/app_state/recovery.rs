@@ -71,6 +71,7 @@ impl AppState {
             thinking: task.compact_run.thinking,
             fast: task.compact_run.fast,
             native_resume_session_id: Some(task.native_session_id.clone()),
+            native_codex_profile: task.native_codex_profile.clone(),
             native_rollout_owned_by_provider: false,
             context_rollover_id: Some(task.rollover_id.clone()),
             direct_ai_config: None,

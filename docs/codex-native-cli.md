@@ -1,0 +1,60 @@
+Source: discussion conclusion
+
+# Native Codex config and mobile profile selection
+
+## Goal
+
+Make Codex chats launched through the Native CLI route use the service account's base Codex config unless the authenticated user selects an optional profile in mobile Settings. Keep provider credentials outside profile settings and make the current systemd service able to resolve the credential required by its configured provider.
+
+## Requirements and decisions
+
+- [x] An unset or cleared per-user Codex profile selection uses the running service user's base `$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `CODEX_HOME` is unset. It must not implicitly load `default.config.toml` or a process-wide profile for the Native CLI route.
+- [x] An authenticated user can select an optional named profile from the Codex profile files in the service's Codex home. The selection is stored with that user's existing `codex-settings` and applies to Native CLI Codex launches.
+- [x] A selected profile supplies only the existing allowlisted model settings, including `model` and `model_provider`. Provider definitions, credentials, MCP configuration, and other profile contents are not copied from the profile file; referenced providers must be defined in the base Codex config.
+- [x] Chat-level model, reasoning effort, and fast-mode choices keep precedence over profile defaults, including when a Codex thread is resumed.
+- [x] Android and iOS Settings both expose the Native Codex profile choice. The profile list sent to mobile contains names only, never profile file contents or credentials. iOS currently has no Settings screen, so add the needed navigation and screen there.
+- [x] Native CLI provider authentication remains a machine/service concern. For this machine, the base Codex config selects provider `aiproxy`, whose `env_key` is `IOGW_GATEWAY_KEY`; the live `io-workbench-8100.service` process currently lacks that variable and has no `EnvironmentFile`. Provision the key to that service through a protected systemd environment file (or an equivalent Codex-home provider auth method) without storing it in the app database, mobile app, or repository.
+- [x] The mobile-selected profile affects the Native CLI route only. IO Gateway provider routing and credentials continue to come from Workbench's gateway configuration.
+
+## QA test cases
+
+No ticket or linked QA test-case source was supplied, so there are no source QA cases to transcribe. The planned checks below are derived from the discussion and repository behavior. Their current status is recorded under Validation results.
+
+## Implementation steps
+
+- [x] Add profile-name discovery to the authenticated agents settings overview in [settings.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-server/src/server/settings.rs:13), returning the base-config choice plus names of available `*.config.toml` profiles from the effective Codex home. Align the path resolution in [configuration.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-server/src/server/configuration.rs:225) with the launcher's `CODEX_HOME`-then-`~/.codex` behavior, and return no file contents.
+- [x] Add an optional profile-name field to `default_codex_agent_settings` and validate saved profile names in the existing authenticated `PUT /api/settings/agent/codex` handler in [settings.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-server/src/server/settings.rs:331). Preserve the existing permission setting when mobile saves the profile choice.
+- [x] Thread the authenticated user's selected profile through the start, queued-send, resume, retry, and context-compaction launch paths in [agent_sessions.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-core/src/core/app_state/agent_sessions.rs:170), [types.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-core/src/core/agent_runtime/types.rs:60), and the relevant `AppState` context builders. Reuse the per-user `codex-settings` storage and existing `user_id` passed from the chat routes.
+- [x] Change [codex_profile.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-core/src/core/agent_commands/codex_profile.rs:3) and [command_resolution.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-core/src/core/agent_commands/command_resolution.rs:2) so an empty Native CLI selection leaves Codex to read the base config, while a non-empty selection loads only that named profile's allowlisted model defaults. Keep the existing precedence for explicit chat choices and the app-server live-turn defaults in `apply_codex_live_profile_defaults`.
+- [x] Add the profile selector to the existing Android Codex Agents settings panel in [settings-and-projects.kt](/home/giofahreza/dev/yow/io-workbench/apps/mobile/androidApp/src/main/kotlin/io/workbench/mobile/ui/settings-and-projects.kt:1142). Use the shared settings overview and `saveAgentPreferences` flow in [terminal-and-settings.kt](/home/giofahreza/dev/yow/io-workbench/apps/mobile/shared/src/commonMain/kotlin/io/workbench/mobile/shared/controller/terminal-and-settings.kt:397) and [GitClient.kt](/home/giofahreza/dev/yow/io-workbench/apps/mobile/shared/src/commonMain/kotlin/io/workbench/mobile/shared/git/GitClient.kt:1816), which already transport settings as JSON.
+- [x] Add a Settings entry and Native Codex profile selector to the iOS app in [ContentView.swift](/home/giofahreza/dev/yow/io-workbench/apps/mobile/iosApp/IowbMobile/ContentView.swift:485), using the shared `MobileController` overview and save methods so the Android and iOS screens use the same server-backed per-user setting.
+- [x] Update [codex-configuration.md](/home/giofahreza/dev/yow/io-workbench/docs/codex-configuration.md:1) to document base-config default behavior, per-user profile selection, profile-file limits, and the requirement that the selected provider's authentication be available to the service process. Document a protected systemd `EnvironmentFile` setup without putting a key value in the repository.
+- [x] For this machine, add a systemd drop-in for `/etc/systemd/system/io-workbench-8100.service` that loads a root-managed environment file containing `IOGW_GATEWAY_KEY`; provision the value out of band, reload systemd, and restart the service. Keep the value out of command output and logs.
+
+## Verification
+
+- [x] Add or update core tests in [codex_configuration_and_usage.rs](/home/giofahreza/dev/yow/io-workbench/crates/iowb-core/src/core/tests/codex_configuration_and_usage.rs:57): no Native CLI profile selection produces no profile overrides; a named selection loads `model` and `model_provider`; malformed, missing, or path-traversing names fail safely; profile auth/provider-definition values are not forwarded; chat choices still override profile defaults.
+- [x] Add server tests proving the agents overview lists profile names from the effective Codex home, profile selection is saved per authenticated user, clearing it restores the base-config default, and invalid names cannot be saved.
+- [x] Exercise the Android settings flow: open Agents/Codex/Native CLI, select a listed profile, restart and reload the app, and clear the selection to return to base config. Confirm the UI and profile-list API expose names only.
+- [ ] Exercise the iOS settings flow: open Agents/Codex settings, select a listed profile, save and reload it, and clear the selection to return to base config. This still needs an Xcode-capable macOS environment.
+- [x] Exercise Native CLI Codex with no profile for a new chat and with the `default` profile for a new chat plus continuation after browser reload. Core tests confirm profile model/provider defaults reach CLI arguments and app-server live-turn parameters below explicit chat choices.
+- [x] Verify by core test that IO Gateway ignores the per-user Native CLI profile and keeps the Workbench gateway provider. A live IO Gateway chat remains unverified because the isolated Workbench gateway is disabled and has no API key.
+- [x] Check the installed `aiproxy` profile as a negative configuration case: it is selected and applied, but its `gpt-5.6-sol` model is rejected by this Codex account. The installed `default` profile is compatible and succeeds.
+- [x] On this machine, after systemd configuration, verify only that the service process has `IOGW_GATEWAY_KEY` present (never print its value), then run a Native CLI Codex chat using the base `aiproxy` provider. Confirm the missing-environment-variable error is gone and the turn completes.
+
+## Validation results
+
+- Rust core tests: `cargo test -p iowb-core --lib` passed (264 tests).
+- Rust server tests: `cargo test -p iowb-server --lib` passed (304 tests).
+- Profile routing tests: `cargo test -p iowb-core --lib codex_profile` passed (4 tests), including Native CLI profile selection, IO Gateway routing, profile validation, and per-user settings.
+- Shared KMP profile settings test: `gradle :shared:jvmTest --tests '*CodexNativeProfileSettingsTest*'` passed.
+- Android build: `gradle :androidApp:assembleDebug` passed. The ARM64 APK certificate fingerprint matches the required SHA-256 `813207432b2bf5d20f92c3f20c8f331926cc8ae557bf6f2964abe370da770859`.
+- Android emulator settings flow: on the isolated local server, selected `aiproxy`, force-stopped and reopened the app, confirmed the selection persisted, selected `default`, and cleared back to base config. The settings API preserved the permission mode and listed only `aiproxy`, `deepseek`, `default`, and `minimax`; no profile TOML or credential appeared in the response or UI.
+- iOS manual/build validation: not tested because `xcodebuild`, `swift`, and `xcrun` are unavailable on this machine.
+- Native CLI browser turns: a no-selection new chat returned `BASE-CONFIG-OK`; a `default`-profile new chat returned `PROFILE-DEFAULT-OK`, a same-session follow-up returned `PROFILE-FOLLOWUP-OK`, and a follow-up after browser reload returned `PROFILE-RELOAD-OK`. Persisted sessions and messages reported runtime `native_cli`. The isolated service had `IOGW_GATEWAY_KEY` present without printing its value.
+- Provisional-session race regression: `chat-provisional-session-browser.test.cjs` passed at 390px and 1280px (3 tests); after the release server rebuild, the live new chat's initial snapshot returned 200 and did not reproduce the earlier `local-*` 404. The existing chat-scroll browser suite passed all 29 tests. Chat readiness and Codex/Claude session-switching browser tests passed all 3 tests.
+- Selected `aiproxy` profile: Workbench passed `model=gpt-5.6-sol` from the profile to Codex, which rejected it with `model_not_in_accessible_catalog` because the current Codex ChatGPT account does not support that model. Selecting the installed `default` profile (`cod:gpt-6-luna`, provider `aiproxy`) completed new and resumed turns. This is a local profile/model compatibility issue, not a settings transport failure.
+- IO Gateway live route: not tested because the isolated Workbench gateway reports `configured=false`, `runtimeReady=false`, and `apiKeyConfigured=false`. The profile-isolation and `iowb_gateway` provider behavior passed the core routing test.
+- Native CLI environment: the service is active on the release binary, its process has `IOGW_GATEWAY_KEY`, and a one-turn `codex exec` launched under the service account with the protected EnvironmentFile returned `OK` through `aiproxy`. Codex emitted separate stale refresh-token warnings from the existing local Codex login state, but the provider-backed turn completed.
+- The full KMP suite reported 608 passed and 3 failures in existing chat-state tests: `MobileControllerRecoveryTest.keepsFinalizedLocalOutputAcrossChatSwitchAndStaleSnapshot`, `MobileControllerStateTest.nonCodexStartSessionOmitsFast`, and `MobileControllerStateTest.ordinaryChatSendScopesVisibleSessionOutputBeforeStartCommand`. The targeted rerun reproduced those failures; the profile-settings test passes. The three failing tests cover chat output/session-start behavior outside the changed profile-settings paths.
+- The ARM64 APK was uploaded to Gofile and its reported size and MD5 match the local artifact. Download: https://gofile.io/d/3CldzLDz

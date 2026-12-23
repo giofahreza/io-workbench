@@ -255,6 +255,7 @@ impl AgentRuntimeManager {
                 context.native_resume_session_id.as_deref(),
                 context.runtime,
                 claude_stream_input_supported,
+                context.native_codex_profile.as_deref(),
             ) {
                 Ok(command) => command,
                 Err(error) => {
@@ -961,9 +962,10 @@ impl AgentRuntimeManager {
         )
         .await;
 
-        let mut launch_options = match codex_app_server_live_turn_launch_options(
+        let launch_options = match codex_app_server_live_turn_launch_options(
             context.runtime,
             context.direct_ai_config.as_ref(),
+            context.native_codex_profile.as_deref(),
         ) {
             Ok(options) => options,
             Err(error) => {
@@ -995,12 +997,6 @@ impl AgentRuntimeManager {
                 return Ok(());
             }
         };
-        if context.runtime == ChatRuntime::NativeCli
-            && context.native_resume_session_id.is_some()
-            && let Some(options) = launch_options.as_mut()
-        {
-            options.args = vec!["app-server".into(), "--stdio".into()];
-        }
         let mut turn_params = codex_app_server_live_turn_params(&context);
         if let Some(name) = context
             .prompt
@@ -2045,6 +2041,7 @@ impl AgentRuntimeManager {
             thinking: run.thinking,
             fast: run.fast,
             native_resume_session_id: run.native_session_id.clone(),
+            native_codex_profile: context.native_codex_profile.clone(),
             native_rollout_owned_by_provider: false,
             context_rollover_id: None,
             direct_ai_config: context.direct_ai_config.clone(),

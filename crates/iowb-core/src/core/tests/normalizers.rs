@@ -455,6 +455,7 @@
                 thinking: Some(true),
                 fast: None,
                 native_resume_session_id: resumed.then(|| "thread-runtime".to_string()),
+                native_codex_profile: None,
                 native_rollout_owned_by_provider: false,
                 context_rollover_id: None,
                 direct_ai_config: None,

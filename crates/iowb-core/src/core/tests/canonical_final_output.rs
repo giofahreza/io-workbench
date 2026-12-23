@@ -182,6 +182,7 @@ async fn canonical_final_output_persists_json_while_live_display_remains_sanitiz
         thinking: None,
         fast: None,
         native_resume_session_id: None,
+        native_codex_profile: None,
         native_rollout_owned_by_provider: true,
         context_rollover_id: None,
         direct_ai_config: None,

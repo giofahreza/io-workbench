@@ -1,18 +1,70 @@
 /// App-server has no --profile option. Share the non-secret model defaults
 /// with exec using explicit overrides, below the choices made in chat.
-fn apply_codex_profile_args(args: &mut Vec<String>, runtime: ChatRuntime) -> Result<()> {
+fn apply_codex_profile_args(
+    args: &mut Vec<String>,
+    runtime: ChatRuntime,
+    native_cli_profile: Option<&str>,
+) -> Result<Vec<(String, String)>> {
     let home = dirs::home_dir();
     let codex_home = env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|home| home.join(".codex")));
     let Some(codex_home) = codex_home else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let selected = env::var("IO_WORKBENCH_CODEX_PROFILE").ok();
+    let process_profile = env::var("IO_WORKBENCH_CODEX_PROFILE").ok();
+    let selected = selected_codex_profile(runtime, native_cli_profile, process_profile.as_deref());
     let overrides =
         codex_profile_overrides(&codex_home, home.as_deref(), selected.as_deref(), runtime)?;
-    insert_codex_profile_args(args, overrides);
-    Ok(())
+    insert_codex_profile_args(args, overrides.clone());
+    Ok(overrides)
+}
+
+fn selected_codex_profile(
+    runtime: ChatRuntime,
+    native_cli_profile: Option<&str>,
+    process_profile: Option<&str>,
+) -> Option<String> {
+    match runtime {
+        ChatRuntime::NativeCli => native_cli_profile
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string),
+        ChatRuntime::IoGateway => process_profile.map(str::to_string),
+    }
+}
+
+pub(crate) fn stored_codex_profile_for_user(
+    storage: &iowb_storage::Storage,
+    user_id: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(user_id) = user_id else {
+        return Ok(None);
+    };
+    let key = format!("user:{user_id}:codex-settings");
+    let settings = storage.get_setting(&key)?;
+    let Some(profile) = settings.and_then(|settings| settings.get("nativeCliProfile").cloned())
+    else {
+        return Ok(None);
+    };
+    if profile.is_null() {
+        return Ok(None);
+    }
+    let Some(name) = profile.as_str().map(str::trim).filter(|name| !name.is_empty()) else {
+        return Err(CoreError::InvalidInput(
+            "invalid saved Native CLI Codex profile".to_string(),
+        ));
+    };
+    if !name
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(CoreError::InvalidInput(
+            "invalid saved Native CLI Codex profile".to_string(),
+        ));
+    }
+    Ok(Some(name.to_string()))
 }
 
 fn codex_profile_overrides(
@@ -21,7 +73,12 @@ fn codex_profile_overrides(
     selected: Option<&str>,
     runtime: ChatRuntime,
 ) -> Result<Vec<(String, String)>> {
-    let name = selected.unwrap_or("default").trim();
+    let Some(name) = selected.or_else(|| {
+        (runtime == ChatRuntime::IoGateway).then_some("default")
+    }) else {
+        return Ok(Vec::new());
+    };
+    let name = name.trim();
     if name.is_empty() {
         return Ok(Vec::new());
     }
@@ -36,7 +93,11 @@ fn codex_profile_overrides(
     let path = codex_home.join(format!("{name}.config.toml"));
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
-        Err(error) if selected.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+        Err(error)
+            if selected.is_none()
+                && runtime == ChatRuntime::IoGateway
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
             return Ok(Vec::new());
         }
         Err(error) => {
@@ -115,11 +176,6 @@ fn apply_codex_live_profile_defaults(
     params: &mut CodexAppServerLiveTurnParams,
     options: Option<&CodexAppServerLaunchOptions>,
 ) {
-    if params.thread_id.is_some()
-        && options.is_some_and(|options| options.transport != CodexAppServerTransport::Stdio)
-    {
-        return;
-    }
     let Some(options) = options else {
         return;
     };
@@ -134,13 +190,12 @@ fn apply_codex_live_profile_defaults(
         if target.is_some() {
             continue;
         }
-        let Some(encoded) = options.args.windows(2).rev().find_map(|pair| {
-            (pair[0] == "-c")
-                .then(|| pair[1].split_once('='))
-                .flatten()
-                .filter(|(candidate, _)| *candidate == key)
-                .map(|(_, value)| value)
-        }) else {
+        let Some((_, encoded)) = options
+            .profile_defaults
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+        else {
             continue;
         };
         let parsed = toml::from_str::<toml::Table>(&format!("value={encoded}"));

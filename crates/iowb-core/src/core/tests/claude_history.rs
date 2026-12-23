@@ -352,6 +352,7 @@ async fn claude_history_is_persisted_before_terminal_status_and_survives_restart
             thinking: None,
             fast: None,
             native_resume_session_id: None,
+            native_codex_profile: None,
             native_rollout_owned_by_provider: false,
             context_rollover_id: None,
             direct_ai_config: None,

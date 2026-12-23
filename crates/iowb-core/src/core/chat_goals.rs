@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{
     AppState, CodexAppServerLaunchOptions, CoreError, DirectAiRuntimeConfig, Result,
     agent_cli_model_arg, codex_app_server_launch_options, effective_codex_reasoning_effort,
-    normalize_agent_mode,
+    normalize_agent_mode, stored_codex_profile_for_user,
 };
 
 impl AppState {
@@ -85,11 +85,18 @@ impl AppState {
             .filter(|_| request.context.runtime == iowb_protocol::ChatRuntime::IoGateway)
             .map(|thread_id| gateway_goal_runtime_key(user, thread_id));
 
-        let launch_options =
-            codex_app_server_launch_options(request.context.runtime, gateway_config.as_ref())?
-                .ok_or_else(|| {
-                    CoreError::InvalidInput("Codex app-server is unavailable.".into())
-                })?;
+        let native_codex_profile =
+            if request.context.runtime == iowb_protocol::ChatRuntime::NativeCli {
+                stored_codex_profile_for_user(&self.storage, Some(user))?
+            } else {
+                None
+            };
+        let launch_options = codex_app_server_launch_options(
+            request.context.runtime,
+            gateway_config.as_ref(),
+            native_codex_profile.as_deref(),
+        )?
+        .ok_or_else(|| CoreError::InvalidInput("Codex app-server is unavailable.".into()))?;
 
         if request.edited_objective.is_some() && args != "edit" {
             return Err(CoreError::InvalidInput(

@@ -47,7 +47,8 @@ fn default_claude_agent_settings() -> Value {
 
 fn default_codex_agent_settings() -> Value {
     serde_json::json!({
-        "permissionMode": "default"
+        "permissionMode": "default",
+        "nativeCliProfile": Value::Null
     })
 }
 
@@ -223,10 +224,10 @@ fn mcp_server_record(
 }
 
 async fn codex_config_overview() -> Value {
-    let Some(home) = home_dir() else {
+    let Some(codex_home) = effective_codex_home() else {
         return default_codex_config_overview(Value::Null);
     };
-    let config_path = home.join(".codex").join("config.toml");
+    let config_path = codex_home.join("config.toml");
     let Some(content) = read_text_path(&config_path).await else {
         return default_codex_config_overview(Value::String(config_path.display().to_string()));
     };
@@ -275,14 +276,14 @@ fn default_codex_config_overview(config_path: Value) -> Value {
 }
 
 async fn codex_mcp_config_overview() -> Value {
-    let Some(home) = home_dir() else {
+    let Some(codex_home) = effective_codex_home() else {
         return serde_json::json!({
             "success": false,
             "error": "home directory not found",
             "servers": []
         });
     };
-    let config_path = home.join(".codex").join("config.toml");
+    let config_path = codex_home.join("config.toml");
     let Some(content) = read_text_path(&config_path).await else {
         return serde_json::json!({
             "success": true,
@@ -295,6 +296,60 @@ async fn codex_mcp_config_overview() -> Value {
         "configPath": config_path.display().to_string(),
         "servers": parse_codex_mcp_servers(&content)
     })
+}
+
+fn effective_codex_home() -> Option<PathBuf> {
+    env::var_os("CODEX_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|home| home.join(".codex")))
+}
+
+fn codex_profile_name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn codex_profile_names_in_home(codex_home: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(codex_home) else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let filename = entry.file_name().into_string().ok()?;
+            let name = filename.strip_suffix(".config.toml")?;
+            codex_profile_name_is_valid(name).then(|| name.to_string())
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn codex_profile_overview() -> Value {
+    codex_profile_overview_at(effective_codex_home().as_deref())
+}
+
+fn codex_profile_overview_at(codex_home: Option<&Path>) -> Value {
+    let profiles = codex_home.map(codex_profile_names_in_home).unwrap_or_default();
+    serde_json::json!({
+        "baseConfig": true,
+        "profiles": profiles,
+    })
+}
+
+fn codex_profile_exists_in_home(codex_home: Option<&Path>, name: &str) -> bool {
+    codex_profile_name_is_valid(name)
+        && codex_home.is_some_and(|home| {
+            let path = home.join(format!("{name}.config.toml"));
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+        })
 }
 
 fn parse_top_level_toml_values(content: &str) -> serde_json::Map<String, Value> {

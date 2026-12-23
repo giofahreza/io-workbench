@@ -962,7 +962,7 @@ async fn handle_ws_command(
             let result = match session.provider {
                 Provider::Codex => {
                     state
-                        .steer_codex_session_prompt(session_id, request_id, prompt)
+                        .steer_codex_session_prompt(session_id, request_id, prompt, Some(&user.id))
                         .await
                 }
                 Provider::Claude => {
