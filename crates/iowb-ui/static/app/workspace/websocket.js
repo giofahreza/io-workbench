@@ -156,6 +156,10 @@ function connectWs() {
       })) {
         return;
       }
+      if ((status === "running" || status === "waiting-for-input")
+        && state.chatSetupAttempt?.sessionId === payload.sessionId) {
+        state.chatSetupAttempt = null;
+      }
       const sessionRecovery = state.chatRecoveryBySession[payload.sessionId || ""];
       if (statusRunning && sessionRecovery?.state === "starting") {
         const responseId = chatEventResponseId(payload);
@@ -256,6 +260,9 @@ function connectWs() {
         return;
       }
       rememberOrderedChatResponseEvent(payload, { terminal: payload.done === true });
+      if (state.chatSetupAttempt?.sessionId === payload.sessionId) {
+        state.chatSetupAttempt = null;
+      }
       if (isSuppressedManualCompactionResponse(payload)) {
         if (payload.done && (!payload.sessionId || state.currentSession?.sessionId === payload.sessionId)) {
           state.currentSession = null;

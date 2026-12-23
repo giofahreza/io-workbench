@@ -33,6 +33,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
   const sockets = [];
   const clientMessages = [];
   const gates = new Map();
+  const missingSessions = new Set();
   let authStatusFailuresRemaining = authStatusFailures;
   let deleteStatus = 200;
   const session = {
@@ -94,6 +95,11 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
     else if (url.pathname === '/api/auth/status') body = { enabled: false, isAuthenticated: true, needsSetup: false };
     else if (url.pathname === '/api/projects') body = { projects: [{ name: 'Synthetic project', path: session.projectPath,
       sessions: [...conversations.values()].map(value => ({ ...value.session })) }] };
+    else if (missingSessions.has(requestSessionId)
+      && (url.pathname.endsWith('/snapshot') || url.pathname.endsWith('/messages'))) {
+      body = { error: 'session not found' };
+      responseStatus = 404;
+    }
     else if (url.pathname.endsWith('/snapshot')) {
       const limit = Number(url.searchParams.get('limit')) || 30;
       body = { session: { ...conversation.session }, messages: conversation.messages.slice(-limit), totalCount: conversation.messages.length,
@@ -132,6 +138,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
     const gate = gates.get(`${gateKind}:${requestSessionId}`) || gates.get(gateKind);
     if (gate) await gate.promise;
     entry.completedAt = Date.now();
+    entry.status = responseStatus;
     await route.fulfill({ status: responseStatus, contentType: 'application/json', body: serialized });
   });
   await page.addInitScript(({ autoScroll }) => {
@@ -151,6 +158,7 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
   const fixture = {
     page, context, errors, requests, session, messages, clientMessages,
     addSession(id, count = 6) {
+      missingSessions.delete(id);
       const otherSession = { ...session, id, title: `Synthetic ${id}`, messageCount: count, active: false };
       const otherMessages = Array.from({ length: count }, (_, index) => ({
         ...syntheticMessage(index, id), id: `${id}-m${index}`,
@@ -159,6 +167,8 @@ async function openChatScrollPage(browser, { width = 1280, autoScroll = false, p
       conversations.set(id, conversation);
       return conversation;
     },
+    markSessionMissing(id) { missingSessions.add(id); },
+    sessionSnapshots(id) { return requests.filter(request => request.path === `/api/sessions/${encodeURIComponent(id)}/snapshot`); },
     setDeleteStatus(status) { deleteStatus = status; },
     send(payload) {
       assert.ok(sockets.length > 0, 'application websocket is connected');

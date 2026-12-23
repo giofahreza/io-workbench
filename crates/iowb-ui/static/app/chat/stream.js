@@ -1042,6 +1042,8 @@ function chatSessionEventVersion(sessionId) {
 async function loadChatHistoryForSession(sessionId, opts = {}) {
   if (!sessionId) return false;
   if ((state.chatSessionId || state.pendingChatSessionId) !== sessionId) return false;
+  const setupAttempt = state.chatSetupAttempt;
+  if (sessionId.startsWith("local-") && setupAttempt?.sessionId === sessionId && !setupAttempt.handled) return true;
   if (chatHistoryRequestSessionId !== sessionId) {
     chatHistoryRequestSessionId = sessionId;
     chatHistoryGeneration += 1;
@@ -1344,6 +1346,8 @@ async function performChatHistoryLoad(sessionId, opts = {}) {
 function scheduleChatReconciliation(sessionId = state.chatSessionId, opts = {}) {
   const id = (sessionId || "").trim();
   if (!id || !canLoadProtectedData()) return;
+  const setupAttempt = state.chatSetupAttempt;
+  if (id.startsWith("local-") && setupAttempt?.sessionId === id && !setupAttempt.handled) return;
   if (stagedChatEdit()?.sourceSessionId === id) return;
   if (state.chatReconcileTimers[id]) {
     window.clearTimeout(state.chatReconcileTimers[id]);
