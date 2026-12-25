@@ -140,6 +140,8 @@ impl ClaudeApprovalBroker {
                 "workbench": {
                     "command": executable,
                     "args": ["claude-approval-mcp"],
+                    // Deferred tools are called without their schema, leaving questions empty.
+                    "alwaysLoad": true,
                     "env": {
                         (APPROVAL_PORT_ENV): self.address.port().to_string(),
                         (APPROVAL_TOKEN_ENV): self.token,
@@ -162,6 +164,9 @@ impl ClaudeApprovalBroker {
             CLAUDE_QUESTION_SYSTEM_PROMPT.into(),
             "--disallowedTools".into(),
             "AskUserQuestion".into(),
+            // Asking the user changes nothing, so it must not need approval first.
+            "--allowedTools".into(),
+            "mcp__workbench__ask_user_question".into(),
             "--mcp-config".into(),
             config_path.to_string_lossy().into_owned(),
         ];
@@ -1002,6 +1007,11 @@ mod tests {
         );
         assert!(
             args.windows(2)
+                .any(|pair| pair == ["--allowedTools", "mcp__workbench__ask_user_question"]),
+            "asking the user a question must not need its own permission approval"
+        );
+        assert!(
+            args.windows(2)
                 .any(|pair| pair == ["--append-system-prompt", CLAUDE_QUESTION_SYSTEM_PROMPT])
         );
         let config_index = args
@@ -1016,6 +1026,11 @@ mod tests {
                 .pointer("/mcpServers/workbench/command")
                 .and_then(Value::as_str),
             Some("/opt/io-workbench")
+        );
+        assert_eq!(
+            config.pointer("/mcpServers/workbench/alwaysLoad"),
+            Some(&json!(true)),
+            "a deferred question tool gets called without its input schema"
         );
         assert_eq!(
             config.pointer("/mcpServers/workbench/args"),
