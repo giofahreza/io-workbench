@@ -723,7 +723,6 @@ impl AgentRuntimeManager {
                                 &mut output,
                             ).await;
                             if context.provider == Provider::Claude
-                                && context.runtime == ChatRuntime::NativeCli
                                 && context.context_rollover_id.is_none()
                             {
                                 make_claude_session_resume_visible(&context).await;
@@ -906,7 +905,6 @@ impl AgentRuntimeManager {
                                 &mut output,
                             ).await;
                             if context.provider == Provider::Claude
-                                && context.runtime == ChatRuntime::NativeCli
                                 && context.context_rollover_id.is_none()
                             {
                                 make_claude_session_resume_visible(&context).await;

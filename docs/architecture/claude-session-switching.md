@@ -42,7 +42,7 @@ terminal and keep it open when exact runtime continuity matters.
 
 Claude marks records written by print mode with `entrypoint: sdk-cli`, which
 keeps those sessions out of the native `/resume` picker. Workbench changes that
-metadata to `entrypoint: cli` after native turns and migrates already-mapped
+metadata to `entrypoint: cli` after Native CLI and IO Gateway turns and migrates already-mapped
 Workbench Claude transcripts during startup. The update preserves each JSONL
 record and leaves unrelated CLI sessions untouched, so the session can be
 selected directly with `/resume` without a manual history sync.
@@ -64,6 +64,8 @@ of silently switching to a native route or copying history into another session.
 
 ## Imported route evidence
 
+Being listed in `/resume` does not carry the Gateway route: a plain `claude`
+resume uses the terminal's own configuration.
 Imported Claude sessions keep their provider UUID and transcript. Workbench
 infers Native CLI only from Claude Code's saved `api-request-route` record for
 the `anthropic` provider with a `login` credential, and only when the transcript

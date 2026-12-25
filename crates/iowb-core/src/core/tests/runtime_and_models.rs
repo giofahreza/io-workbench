@@ -1072,6 +1072,17 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"AC-023 fixture rep
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn ac_001_native_claude_turn_and_abort_make_transcripts_resume_visible() {
+    assert_claude_turn_and_abort_make_transcripts_resume_visible(ChatRuntime::NativeCli).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn gateway_claude_turn_and_abort_make_transcripts_resume_visible() {
+    assert_claude_turn_and_abort_make_transcripts_resume_visible(ChatRuntime::IoGateway).await;
+}
+
+#[cfg(unix)]
+async fn assert_claude_turn_and_abort_make_transcripts_resume_visible(runtime: ChatRuntime) {
     let _environment_lock = ENVIRONMENT_LOCK.lock().expect("environment lock");
     use std::os::unix::fs::PermissionsExt;
 
@@ -1129,8 +1140,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"Resume fixture an
             None,
             None,
             None,
-            ChatRuntime::NativeCli,
-            None,
+            runtime,
+            (runtime == ChatRuntime::IoGateway).then(|| DirectAiRuntimeConfig {
+                base_url: "https://gateway.fixture/v1".into(),
+                api_key: "resume-fixture-key".into(),
+                max_tokens: None,
+            }),
             Some("user-1".to_string()),
         )
         .await
@@ -1198,8 +1213,12 @@ printf '%s\n' '{{"type":"result","subtype":"success","result":"Resume fixture an
             None,
             None,
             None,
-            ChatRuntime::NativeCli,
-            None,
+            runtime,
+            (runtime == ChatRuntime::IoGateway).then(|| DirectAiRuntimeConfig {
+                base_url: "https://gateway.fixture/v1".into(),
+                api_key: "resume-fixture-key".into(),
+                max_tokens: None,
+            }),
             Some("user-1".to_string()),
         )
         .await
