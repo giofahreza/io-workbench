@@ -184,6 +184,7 @@ struct CodexAppServerLiveOutputNormalizer {
     file_change_preview_bytes: usize,
     completed_items: HashSet<String>,
     final_assistant_message: Option<String>,
+    final_plan: Option<String>,
     tool_messages: Vec<NormalizedToolMessage>,
     tool_message_bytes: usize,
     last_error: Option<CodexTurnError>,

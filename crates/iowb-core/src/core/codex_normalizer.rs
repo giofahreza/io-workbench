@@ -281,16 +281,20 @@ impl CodexAppServerLiveOutputNormalizer {
                     output
                 }
             }
-            "plan" => item
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| {
-                    let mut output = String::new();
-                    append_live_section(&mut output, &format!("thinking\n{}", text.trim()));
-                    output
-                })
-                .unwrap_or_default(),
+            "plan" => {
+                let Some(text) = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                else {
+                    return String::new();
+                };
+                // Kept apart so an agent message in the same turn cannot replace it.
+                self.final_plan = Some(bound_agent_final_text(text));
+                let mut output = self.take_pending_agent_message(true);
+                append_live_section(&mut output, &format!("codex\n{}", text.trim()));
+                output
+            }
             "commandExecution" => {
                 let formatted = self.format_command_execution(item);
                 self.record_tool_message("command_execution", &formatted);
@@ -592,7 +596,12 @@ impl CodexAppServerLiveOutputNormalizer {
     }
 
     fn take_final_assistant_message(&mut self) -> Option<String> {
-        self.final_assistant_message.take()
+        match (self.final_assistant_message.take(), self.final_plan.take()) {
+            (Some(message), Some(plan)) => {
+                Some(bound_agent_final_text(&format!("{message}\n\n{plan}")))
+            }
+            (message, plan) => message.or(plan),
+        }
     }
 
     fn take_final_usage(&mut self) -> Option<NormalizedRunUsage> {

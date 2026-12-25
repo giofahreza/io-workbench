@@ -76,6 +76,8 @@ fn canonical_final_output_codex_app_server_preserves_completed_and_review_json()
         serde_json::json!({"type": "agentMessage", "phase": "final_answer", "text": raw}),
         serde_json::json!({"type": "agentMessage", "text": raw}),
         serde_json::json!({"type": "exitedReviewMode", "review": raw}),
+        // Plan mode answers with a plan item instead of an agent message.
+        serde_json::json!({"type": "plan", "text": raw}),
     ] {
         let mut normalizer = CodexAppServerLiveOutputNormalizer::default();
         normalizer.push_notification("item/completed", &serde_json::json!({"item": item}));
@@ -232,4 +234,22 @@ async fn canonical_final_output_persists_json_while_live_display_remains_sanitiz
         9_300
     );
     std::fs::remove_dir_all(root).expect("temporary fixture cleanup");
+}
+
+#[test]
+fn codex_plan_is_kept_when_the_same_turn_also_has_an_agent_message() {
+    let plan = serde_json::json!({"item": {"id": "p", "type": "plan", "text": "1. Step"}});
+    let note = serde_json::json!({"item": {
+        "id": "m", "type": "agentMessage", "phase": "final_answer", "text": "Here is the plan."
+    }});
+    for items in [[&plan, &note], [&note, &plan]] {
+        let mut normalizer = CodexAppServerLiveOutputNormalizer::default();
+        for item in items {
+            normalizer.push_notification("item/completed", item);
+        }
+        assert_eq!(
+            normalizer.take_final_assistant_message().as_deref(),
+            Some("Here is the plan.\n\n1. Step")
+        );
+    }
 }

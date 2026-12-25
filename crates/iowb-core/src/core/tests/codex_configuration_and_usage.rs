@@ -236,6 +236,8 @@ fn codex_live_profile_defaults_override_saved_settings_below_chat_choices() {
         service_tier: None,
         approval_policy: None,
         sandbox_policy: None,
+        plan_mode: false,
+        collaboration_mode: None,
         durable_submission: false,
         recovery: None,
     };
@@ -275,6 +277,8 @@ fn native_codex_resume_does_not_apply_workbench_profile_defaults() {
         service_tier: None,
         approval_policy: None,
         sandbox_policy: None,
+        plan_mode: false,
+        collaboration_mode: None,
         durable_submission: false,
         recovery: None,
     };
@@ -308,6 +312,8 @@ fn native_codex_resume_applies_selected_profile_below_chat_choices() {
         service_tier: Some("fast".into()),
         approval_policy: None,
         sandbox_policy: None,
+        plan_mode: false,
+        collaboration_mode: None,
         durable_submission: false,
         recovery: None,
     };

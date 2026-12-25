@@ -120,6 +120,9 @@ async fn start_shared_turn(
     if let Some(policy) = params.sandbox_policy.as_ref() {
         settings["sandboxPolicy"] = policy.clone();
     }
+    if let Some(mode) = params.collaboration_mode.as_ref() {
+        settings["collaborationMode"] = mode.clone();
+    }
     if params.recovery.is_none()
         && settings
             .as_object()

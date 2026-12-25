@@ -1104,6 +1104,8 @@ fn live_turn_params(
         service_tier: None,
         approval_policy: Some(json!("never")),
         sandbox_policy: None,
+        plan_mode: false,
+        collaboration_mode: None,
         durable_submission: false,
         recovery: None,
     }
@@ -1117,4 +1119,66 @@ fn bounded_stderr_keeps_recent_diagnostics_on_utf8_boundary() {
 
     assert!(output.len() <= APP_SERVER_STDERR_MAX_BYTES);
     assert!(output.ends_with("final"));
+}
+
+#[cfg(unix)]
+async fn turn_start_collaboration_mode(
+    thread_id: Option<&str>,
+    plan_mode: bool,
+    current_mode: &str,
+) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!("iowb-plan-mode-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).expect("temp dir");
+    let script = root.join("codex.sh");
+    let log = root.join("turn.json");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             read line\nprintf '%s\\n' '{{\"id\":1,\"result\":{{}}}}'\n\
+             read line\nread line\n\
+             printf '%s\\n' '{{\"id\":2,\"result\":{{\"thread\":{{\"id\":\"thread-1\"}},\"model\":\"thread-model\",\"collaborationMode\":{{\"mode\":\"{current_mode}\"}}}}}}'\n\
+             read line\nprintf '%s\\n' \"$line\" > '{}'\n\
+             printf '%s\\n' '{{\"id\":3,\"result\":{{\"turn\":{{\"id\":\"turn-1\"}}}}}}'\n\
+             printf '%s\\n' '{{\"method\":\"turn/completed\",\"params\":{{\"threadId\":\"thread-1\",\"turn\":{{\"id\":\"turn-1\",\"status\":\"completed\",\"items\":[]}}}}}}'\n",
+            log.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let client = CodexAppServerClient::new(script.as_os_str(), Duration::from_secs(2));
+    let (_abort_tx, abort_rx) = oneshot::channel();
+    let (event_tx, mut event_rx) = mpsc::channel(16);
+    let drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+    let mut params = live_turn_params(&root, thread_id);
+    params.effort = Some("medium".to_string());
+    params.plan_mode = plan_mode;
+    client
+        .run_live_turn_with_options(params, None, abort_rx, event_tx)
+        .await
+        .expect("live turn");
+    drain.await.expect("events");
+    let turn: Value =
+        serde_json::from_str(&std::fs::read_to_string(log).expect("turn")).expect("json");
+    let _ = std::fs::remove_dir_all(root);
+    turn["params"]["collaborationMode"].clone()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_mode_switches_codex_into_and_back_out_of_plan_collaboration() {
+    let mode = |name: &str| {
+        json!({"mode": name, "settings": {"model": "thread-model", "reasoning_effort": "medium", "developer_instructions": null}})
+    };
+    assert_eq!(turn_start_collaboration_mode(None, true, "default").await, mode("plan"));
+    assert_eq!(
+        turn_start_collaboration_mode(Some("thread-1"), false, "plan").await,
+        mode("default")
+    );
+    assert_eq!(
+        turn_start_collaboration_mode(Some("thread-1"), false, "default").await,
+        Value::Null
+    );
 }

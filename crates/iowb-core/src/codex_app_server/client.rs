@@ -764,7 +764,7 @@ impl CodexAppServerClient {
 
     pub(crate) async fn run_live_turn_with_steering(
         &self,
-        params: CodexAppServerLiveTurnParams,
+        mut params: CodexAppServerLiveTurnParams,
         launch_options: Option<&CodexAppServerLaunchOptions>,
         abort_rx: oneshot::Receiver<()>,
         events: mpsc::Sender<CodexAppServerLiveTurnEvent>,
@@ -797,7 +797,7 @@ impl CodexAppServerClient {
             };
             let thread_id = timeout(
                 thread_timeout,
-                start_or_resume_thread(&mut stdin, &mut lines, &params, &events, connection.shared),
+                start_or_resume_thread(&mut stdin, &mut lines, &mut params, &events, connection.shared),
             )
             .await
             .map_err(|_| live_turn_setup_timeout("start or resume thread", thread_timeout))??;

@@ -34,7 +34,7 @@ async fn initialize_app_server(
 async fn start_or_resume_thread(
     stdin: &mut AppServerWriter,
     lines: &mut AppServerLines,
-    params: &CodexAppServerLiveTurnParams,
+    params: &mut CodexAppServerLiveTurnParams,
     events: &mpsc::Sender<CodexAppServerLiveTurnEvent>,
     shared: bool,
 ) -> Result<String> {
@@ -104,11 +104,38 @@ async fn start_or_resume_thread(
     {
         return Err(CoreError::Conflict("Codex is still running a turn in this chat. Wait for it to finish, then retry; your CLI can stay open.".into()));
     }
+    params.collaboration_mode = collaboration_mode(params, &result);
     extract_thread_id(&result)
         .or_else(|| existing_thread_id.map(str::to_string))
         .ok_or_else(|| {
             CoreError::InvalidInput("Codex app-server did not return a thread id".to_string())
         })
+}
+
+/// Codex only offers `request_user_input` in its Plan collaboration mode, which
+/// the sandbox policy does not select. The mode sticks to the thread, so a
+/// thread left in Plan mode is switched back; other turns are left alone.
+fn collaboration_mode(params: &CodexAppServerLiveTurnParams, thread: &Value) -> Option<Value> {
+    let mode = if params.plan_mode {
+        "plan"
+    } else if thread.pointer("/collaborationMode/mode").and_then(Value::as_str) == Some("plan") {
+        "default"
+    } else {
+        return None;
+    };
+    let model = params
+        .model
+        .as_deref()
+        .or_else(|| thread.get("model").and_then(Value::as_str))?;
+    // These settings replace the turn's model and effort, so repeat both.
+    let effort = params
+        .effort
+        .as_deref()
+        .or_else(|| thread.get("reasoningEffort").and_then(Value::as_str));
+    Some(json!({
+        "mode": mode,
+        "settings": {"model": model, "reasoning_effort": effort, "developer_instructions": null},
+    }))
 }
 
 async fn start_turn(
@@ -156,6 +183,9 @@ async fn start_turn(
     );
     if let Some(sandbox_policy) = params.sandbox_policy.clone() {
         request_params["sandboxPolicy"] = sandbox_policy;
+    }
+    if let Some(mode) = params.collaboration_mode.clone() {
+        request_params["collaborationMode"] = mode;
     }
     write_json_line(
         stdin,

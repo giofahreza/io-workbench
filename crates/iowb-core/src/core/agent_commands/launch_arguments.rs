@@ -461,6 +461,8 @@ fn codex_app_server_live_turn_params(context: &AgentStartContext) -> CodexAppSer
             context.mode.as_deref(),
             &context.project_path,
         ),
+        plan_mode: context.mode.as_deref().and_then(normalize_agent_mode) == Some("plan"),
+        collaboration_mode: None,
         durable_submission: context.durable_run_id.is_some(),
         recovery: context
             .durable_run_id

@@ -82,6 +82,9 @@ pub(crate) struct CodexAppServerLiveTurnParams {
     pub(crate) service_tier: Option<String>,
     pub(crate) approval_policy: Option<Value>,
     pub(crate) sandbox_policy: Option<Value>,
+    pub(crate) plan_mode: bool,
+    /// Filled in once the thread is open, which reports its model and mode.
+    pub(crate) collaboration_mode: Option<Value>,
     pub(crate) durable_submission: bool,
     pub(crate) recovery: Option<CodexTurnRecovery>,
 }

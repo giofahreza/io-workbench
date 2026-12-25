@@ -613,11 +613,12 @@ async fn handle_ws_command(
                 // transcript, but an explicitly selected setting must still
                 // reach the attached-session guard. Clearing these options
                 // here would silently turn a rejected override into a sent
-                // prompt. Keep Codex's existing native inheritance behavior.
+                // prompt. Codex otherwise inherits, but keeps an explicit plan
+                // choice: only its Plan mode can ask the user questions.
                 if provider == Provider::Claude {
                     (None, None, mode, thinking)
                 } else {
-                    (None, None, None, None)
+                    (None, None, mode.filter(|mode| mode == "plan"), None)
                 }
             } else {
                 (model, effort, mode, thinking)
