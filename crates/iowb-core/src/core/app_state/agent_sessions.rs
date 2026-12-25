@@ -368,7 +368,7 @@ impl AppState {
                 &resolved_project_path,
                 native_resume_session_id.as_deref(),
             ) {
-                return Err(CoreError::Conflict("A separate Claude CLI still owns this project. Exit that chat, or reopen it with `io-workbench claude --resume <native-session-id>` to keep the CLI open; no message was sent.".into()));
+                return Err(CoreError::Conflict("A separate Claude CLI still has this chat open, or one in this project cannot be identified. Exit that chat, or reopen it with `io-workbench claude --resume <native-session-id>` to keep the CLI open; no message was sent.".into()));
             }
         }
 

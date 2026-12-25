@@ -235,3 +235,55 @@ async fn receipt_cache_is_bounded_without_losing_delivery_deduplication() {
     assert_eq!(duplicate["turnId"], "turn-0");
     assert!(fixture.0.lock().await.pending.is_none());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn separate_cli_owns_only_the_session_it_has_open() {
+    use std::os::unix::process::CommandExt;
+    let root = std::env::temp_dir().join(format!("iowb-claude-owner-{}", uuid::Uuid::new_v4()));
+    let (project, elsewhere) = (root.join("project"), root.join("elsewhere"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(root.join("sessions")).unwrap();
+    let mut cli = std::process::Command::new("sleep")
+        .arg0("claude")
+        .arg("30")
+        .current_dir(&project)
+        .spawn()
+        .unwrap();
+    let pid = cli.id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let open = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let owns = |cwd: &Path, id: Option<&str>| client::private_owner_in(&root, cwd, id);
+    let record = |kind: &str, start: &str| {
+        let value =
+            serde_json::json!({"pid": pid, "sessionId": open, "procStart": start, "kind": kind});
+        std::fs::write(root.join(format!("sessions/{pid}.json")), value.to_string()).unwrap();
+    };
+
+    // Without a usable record the whole project stays blocked.
+    assert!(owns(&project, Some(&other)));
+    assert!(owns(&project, None));
+    for (kind, recorded_start) in [("interactive", "1"), ("bg", start)] {
+        record(kind, recorded_start);
+        assert!(owns(&project, Some(&other)), "{kind} {recorded_start}");
+    }
+
+    record("interactive", start);
+    assert!(owns(&project, Some(&open)));
+    assert!(owns(&elsewhere, Some(&open)));
+    assert!(!owns(&project, Some(&other)));
+    assert!(!owns(&project, None));
+
+    cli.kill().unwrap();
+    cli.wait().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

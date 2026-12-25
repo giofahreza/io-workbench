@@ -31,6 +31,9 @@ The embedded plugin is extracted into Workbench's configuration directory.
 An already-running plain `claude` process cannot acquire this mod retroactively.
 Finish its current turn, exit it, and reopen the same UUID with this launcher.
 Workbench refuses an observed separate owner instead of launching another writer.
+A plain process owns the session named in its `sessions/<pid>.json` record, so
+other chats in the same project stay usable. Without a usable record, it blocks
+every Native CLI send in that project.
 
 ## Ordinary continuation
 
@@ -61,11 +64,11 @@ Gateway endpoint and local credentials. A matching UUID alone does not prove
 cross-route continuity. If the CLI cannot use that configuration, keep the
 Workbench conversation pinned to IO Gateway and explain the limitation instead
 of silently switching to a native route or copying history into another session.
+Being listed in `/resume` does not carry the Gateway route: a plain `claude`
+resume uses the terminal's own configuration.
 
 ## Imported route evidence
 
-Being listed in `/resume` does not carry the Gateway route: a plain `claude`
-resume uses the terminal's own configuration.
 Imported Claude sessions keep their provider UUID and transcript. Workbench
 infers Native CLI only from Claude Code's saved `api-request-route` record for
 the `anthropic` provider with a `login` credential, and only when the transcript

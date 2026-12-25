@@ -146,9 +146,34 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// The session an interactive Claude process has open right now, from the record
+/// Claude keeps per process and updates on `/resume`, `/clear` and `/branch`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_session(config_dir: &Path, pid: u32) -> Option<String> {
+    let record = std::fs::read(config_dir.join(format!("sessions/{pid}.json"))).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
+    // The start time rejects a stale record left behind under a reused PID.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    if record["kind"] != "interactive" || record["procStart"].as_str() != Some(started) {
+        return None;
+    }
+    let id = record["sessionId"].as_str()?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some(id.to_string())
+}
+
 /// Plain Claude terminals have no shared-runtime lock. Conservatively refuse
-/// a separate resume while an unbridged Claude process owns this project.
+/// a separate resume while an unbridged Claude process has this session open, or,
+/// when its session is unknown, while it owns this project.
 pub fn private_owner(cwd: &Path, session_id: Option<&str>) -> bool {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".claude"));
+    private_owner_in(&config_dir, cwd, session_id)
+}
+
+pub(super) fn private_owner_in(config_dir: &Path, cwd: &Path, session_id: Option<&str>) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -183,6 +208,12 @@ pub fn private_owner(cwd: &Path, session_id: Option<&str>) -> bool {
             if !is_claude || args.iter().any(|a| matches!(*a, "--version" | "--help")) {
                 continue;
             }
+            if let Some(open) = open_session(config_dir, pid) {
+                if session_id == Some(open.as_str()) {
+                    return true;
+                }
+                continue;
+            }
             let explicit = args
                 .windows(2)
                 .find(|pair| matches!(pair[0], "--resume" | "-r" | "--session-id"))
@@ -212,7 +243,7 @@ pub fn private_owner(cwd: &Path, session_id: Option<&str>) -> bool {
     // safely be resumed in a second runtime. A live bridge still works.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let _ = cwd;
+        let _ = (config_dir, cwd);
         session_id.is_some()
     }
 }
