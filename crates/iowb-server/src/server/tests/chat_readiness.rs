@@ -547,3 +547,44 @@ async fn rejected_send_is_durable_idempotent_and_preserves_existing_route_and_ne
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn claude_gateway_catalog_lists_usable_claude_models_first() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let gateway = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/{*path}", get(|| async {
+            Json(serde_json::json!({ "data": [
+                {"id": "agw:gemini-test"}, {"id": "cld:claude-fable-5"}, {"id": "cld:claude-sonnet-5"},
+                {"id": "cld:claude-sonnet-5-6"}, {"id": "cod:gpt-test"}, {"id": "ctm:alias"}
+            ] }))
+        }))).await.unwrap();
+    });
+    let (root, state) = test_app_state().await;
+    state.storage.set_setting(&user_setting_key("alice", "direct-ai"), &serde_json::json!({
+        "mode": "aiproxy", "gatewayUrl": format!("http://{address}"), "gatewayApiKey": "fake-key"
+    })).unwrap();
+    for (provider, expected) in [
+        (Provider::Claude, ["cld:claude-sonnet-5-6", "cld:claude-fable-5", "cld:claude-sonnet-5", "cod:gpt-test", "agw:gemini-test", "ctm:alias"]),
+        (Provider::Codex, ["agw:gemini-test", "cld:claude-fable-5", "cld:claude-sonnet-5", "cld:claude-sonnet-5-6", "cod:gpt-test", "ctm:alias"]),
+    ] {
+        let body = chat_route_catalog_with_status(
+            &state,
+            "alice",
+            provider,
+            ChatRuntime::IoGateway,
+            serde_json::json!({"installed": true, "nativeReady": false}),
+        )
+        .await;
+        let values = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["value"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected, "{provider:?}");
+    }
+    gateway.abort();
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}

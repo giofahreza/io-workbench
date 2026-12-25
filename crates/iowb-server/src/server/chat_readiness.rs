@@ -254,6 +254,33 @@ fn valid_chat_model_id(model: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.' | '_' | ':' | '/'))
 }
 
+/// Clients preselect the first model, so put the ones Claude can use first and
+/// keep those the Gateway's Claude Messages endpoint rejects at the end.
+fn order_claude_gateway_models(models: &mut Vec<String>) {
+    models.sort_by_key(|id| {
+        let id = id.to_ascii_lowercase();
+        if id.starts_with("cld:") || id.starts_with("claude") {
+            0
+        } else if ["agw:", "gem:", "qwn:", "dsk:", "grk:", "ctm:", "gemini", "qwen", "deepseek", "grok"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
+        {
+            2
+        } else {
+            1
+        }
+    });
+    // As with the Native CLI aliases, default to Sonnet. The catalog is sorted
+    // ascending, so the last one listed is the newest.
+    if let Some(index) = models.iter().rposition(|id| {
+        let id = id.to_ascii_lowercase();
+        id.starts_with("cld:claude-sonnet") || id.starts_with("claude-sonnet")
+    }) {
+        let sonnet = models.remove(index);
+        models.insert(0, sonnet);
+    }
+}
+
 fn checked_route_model(
     runtime: ChatRuntime,
     requested: Option<&str>,
@@ -379,6 +406,9 @@ async fn chat_route_catalog_with_status(
                         {
                             push_chat_model(&mut models, &mut seen, id);
                         }
+                    }
+                    if provider == Provider::Claude {
+                        order_claude_gateway_models(&mut models);
                     }
                     if models.is_empty() {
                         problem = Some(chat_setup_problem(
