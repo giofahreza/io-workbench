@@ -66,7 +66,8 @@ of silently switching to a native route or copying history into another session.
 
 Imported Claude sessions keep their provider UUID and transcript. Workbench
 infers Native CLI only from Claude Code's saved `api-request-route` record for
-the `firstParty` provider. It infers IO Gateway from a recognized Gateway
+the `anthropic` provider with a `login` credential, and only when the transcript
+has no `customEndpoint` record. It infers IO Gateway from a recognized Gateway
 namespace in an assistant transcript model ID. An unprefixed `claude-*` model,
 `customEndpoint` route, missing evidence, unsupported evidence, or conflicting
 evidence does not establish a route; the session remains unknown until the user

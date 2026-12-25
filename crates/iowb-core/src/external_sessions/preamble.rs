@@ -22,7 +22,7 @@ use std::os::unix::fs::MetadataExt;
 
 const MAX_EXTERNAL_TOOL_CONTENT_BYTES: usize = 128 * 1024;
 const EXTERNAL_TOOL_CONTENT_TAIL_BYTES: usize = 32 * 1024;
-pub(crate) const EXTERNAL_HISTORY_PARSER_VERSION: u32 = 4;
+pub(crate) const EXTERNAL_HISTORY_PARSER_VERSION: u32 = 5;
 pub(crate) const EXTERNAL_MESSAGE_PARSER_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
@@ -73,6 +73,8 @@ enum ClaudeRouteEvidence {
     #[default]
     Unknown,
     Native,
+    /// Ambiguous on its own, and contradicts a direct Anthropic turn.
+    CustomEndpoint,
     IoGateway,
     Conflict,
 }
@@ -84,6 +86,9 @@ impl ClaudeRouteEvidence {
             (Self::Unknown, evidence) => evidence,
             (evidence, Self::Unknown) => evidence,
             (left, right) if left == right => left,
+            (Self::CustomEndpoint, Self::IoGateway) | (Self::IoGateway, Self::CustomEndpoint) => {
+                Self::IoGateway
+            }
             _ => Self::Conflict,
         }
     }
@@ -99,7 +104,7 @@ impl ClaudeRouteEvidence {
         match self {
             Self::Native => Some(ChatRuntime::NativeCli),
             Self::IoGateway => Some(ChatRuntime::IoGateway),
-            Self::Unknown | Self::Conflict => None,
+            Self::Unknown | Self::CustomEndpoint | Self::Conflict => None,
         }
     }
 }

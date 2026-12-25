@@ -1292,7 +1292,7 @@ async fn ac_022_attached_native_claude_accepts_defaults_and_rejects_overrides_wi
         .expect("transcript directory");
     let entries = [
         serde_json::json!({"type":"user","sessionId":native_id,"cwd":project,"message":{"role":"user","content":"before Workbench"}}),
-        serde_json::json!({"type":"api-request-route","sessionId":native_id,"provider":"firstParty"}),
+        serde_json::json!({"type":"api-request-route","sessionId":native_id,"provider":"anthropic","credential":"login"}),
         serde_json::json!({"type":"assistant","sessionId":native_id,"cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"previous reply"}}),
     ];
     std::fs::write(

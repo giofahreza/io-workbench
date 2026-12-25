@@ -788,7 +788,7 @@ fn ac_018_claude_gateway_model_namespace_sets_gateway_route_evidence() {
 }
 
 #[test]
-fn ac_018_claude_first_party_route_evidence_sets_native_route() {
+fn ac_018_claude_anthropic_login_route_evidence_sets_native_route() {
     let root = std::env::temp_dir().join(format!("iowb-claude-route-{}", Uuid::new_v4()));
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
@@ -800,7 +800,7 @@ fn ac_018_claude_first_party_route_evidence_sets_native_route() {
         &path,
         &[
             json!({"type":"user","sessionId":session_id,"cwd":project,"message":{"role":"user","content":"first"}}),
-            json!({"type":"api-request-route","sessionId":session_id,"provider":"firstParty","credential":"key"}),
+            json!({"type":"api-request-route","sessionId":session_id,"provider":"anthropic","credential":"login"}),
             json!({"type":"assistant","sessionId":session_id,"cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"reply"}}),
         ],
     );
@@ -838,8 +838,24 @@ fn ac_018_claude_missing_or_conflicting_route_evidence_stays_unknown() {
         (
             "a7777777-7777-4777-8777-777777777777",
             vec![
-                json!({"type":"api-request-route","sessionId":"a7777777-7777-4777-8777-777777777777","provider":"firstParty"}),
+                json!({"type":"api-request-route","sessionId":"a7777777-7777-4777-8777-777777777777","provider":"anthropic","credential":"login"}),
                 json!({"type":"assistant","sessionId":"a7777777-7777-4777-8777-777777777777","cwd":project,"message":{"role":"assistant","model":"agw:claude-sonnet-4-5","content":"conflicting Gateway namespace"}}),
+            ],
+        ),
+        (
+            "a8888888-8888-4888-8888-888888888888",
+            vec![
+                json!({"type":"api-request-route","sessionId":"a8888888-8888-4888-8888-888888888888","provider":"anthropic","credential":"login"}),
+                json!({"type":"api-request-route","sessionId":"a8888888-8888-4888-8888-888888888888","provider":"customEndpoint","credential":"token"}),
+                json!({"type":"assistant","sessionId":"a8888888-8888-4888-8888-888888888888","cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"reply"}}),
+            ],
+        ),
+        (
+            "a9999999-9999-4999-8999-999999999999",
+            vec![
+                json!({"type":"api-request-route","sessionId":"a9999999-9999-4999-8999-999999999999","provider":"customEndpoint","credential":"token"}),
+                json!({"type":"api-request-route","sessionId":"a9999999-9999-4999-8999-999999999999","provider":"anthropic","credential":"login"}),
+                json!({"type":"assistant","sessionId":"a9999999-9999-4999-8999-999999999999","cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"reply"}}),
             ],
         ),
     ];
@@ -853,7 +869,7 @@ fn ac_018_claude_missing_or_conflicting_route_evidence_stays_unknown() {
     }
 
     let records = discover_external_sessions(&root);
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 6);
     for record in records {
         assert_eq!(record.summary.runtime, None, "{}", record.summary.id);
     }
@@ -914,6 +930,67 @@ fn ac_018_cached_claude_route_metadata_is_reparsed_after_parser_version_change()
         .find(|record| record.summary.id == session_id)
         .expect("imported Claude session");
     assert_eq!(record.summary.runtime, Some(ChatRuntime::IoGateway));
+
+    drop(storage);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn claude_route_cached_as_unknown_by_version_4_is_reparsed() {
+    let root = std::env::temp_dir().join(format!("iowb-claude-route-v4-{}", Uuid::new_v4()));
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    let session_id = "b1111111-1111-4111-8111-111111111111";
+    let history = root
+        .join(".claude/projects/test")
+        .join(format!("{session_id}.jsonl"));
+    write_jsonl(
+        &history,
+        &[
+            json!({"type":"user","sessionId":session_id,"cwd":project,"message":{"role":"user","content":"first"}}),
+            json!({"type":"api-request-route","sessionId":session_id,"provider":"anthropic","credential":"login"}),
+            json!({"type":"assistant","sessionId":session_id,"cwd":project,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":"reply"}}),
+        ],
+    );
+    let fingerprint = external_file_fingerprint(&history).expect("history fingerprint");
+    let storage = Storage::open(root.join("index.db")).expect("storage");
+    storage
+        .upsert_external_history_source(&StoredExternalHistorySource {
+            provider: Provider::Claude,
+            source_path: history.display().to_string(),
+            file_identity: fingerprint.file_identity.clone(),
+            file_size: fingerprint.file_size,
+            modified_nanos: fingerprint.modified_nanos,
+            scan_offset: fingerprint.file_size,
+            parser_version: 4,
+            records: vec![StoredExternalSessionRecord {
+                summary: SessionSummary {
+                    id: session_id.to_string(),
+                    provider: Provider::Claude,
+                    external: true,
+                    project_path: project.display().to_string(),
+                    title: "first".to_string(),
+                    message_count: 2,
+                    last_activity: chrono::Utc::now(),
+                    ..Default::default()
+                },
+                file_path: history.display().to_string(),
+            }],
+        })
+        .expect("seed version 4 cache");
+
+    let records = sync_external_sessions(&root, &storage).expect("re-parse cached transcript");
+    assert_eq!(records[0].summary.runtime, Some(ChatRuntime::NativeCli));
+
+    // A later turn through a custom endpoint makes the history ambiguous.
+    let mut content = fs::read_to_string(&history).unwrap();
+    content.push_str(&format!(
+        "{}\n",
+        json!({"type":"api-request-route","sessionId":session_id,"provider":"customEndpoint","credential":"token"})
+    ));
+    fs::write(&history, content).unwrap();
+    let records = sync_external_sessions(&root, &storage).expect("incremental scan");
+    assert_eq!(records[0].summary.runtime, None);
 
     drop(storage);
     fs::remove_dir_all(root).unwrap();

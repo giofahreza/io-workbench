@@ -65,6 +65,7 @@ fn update_claude_builder(sessions: &mut HashMap<String, SessionBuilder>, entry: 
             .claude_route_evidence
             .merge(claude_api_route_evidence(
                 entry.get("provider").and_then(Value::as_str),
+                entry.get("credential").and_then(Value::as_str),
             ));
     }
 
@@ -110,12 +111,16 @@ fn claude_model_route_evidence(model: &str) -> ClaudeRouteEvidence {
     ClaudeRouteEvidence::Unknown
 }
 
-fn claude_api_route_evidence(provider: Option<&str>) -> ClaudeRouteEvidence {
-    // Claude Code 2.1.346 records `firstParty` for its direct Anthropic route.
-    // A configured custom endpoint is ambiguous: it may be Gateway, a local
-    // proxy, or another provider, so only model namespace evidence can resolve it.
-    match provider {
-        Some("firstParty") => ClaudeRouteEvidence::Native,
+fn claude_api_route_evidence(
+    provider: Option<&str>,
+    credential: Option<&str>,
+) -> ClaudeRouteEvidence {
+    // Claude Code records its direct Anthropic route as `anthropic` with a
+    // `login` credential. A configured custom endpoint may be Gateway, a local
+    // proxy, or another provider, so only a model namespace can resolve it.
+    match (provider, credential) {
+        (Some("anthropic"), Some("login")) => ClaudeRouteEvidence::Native,
+        (Some("customEndpoint"), _) => ClaudeRouteEvidence::CustomEndpoint,
         _ => ClaudeRouteEvidence::Unknown,
     }
 }
