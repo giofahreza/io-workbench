@@ -205,7 +205,12 @@ pub(super) fn private_owner_in(config_dir: &Path, cwd: &Path, session_id: Option
                     .iter()
                     .take(3)
                     .any(|arg| arg.ends_with("/claude-code/cli.js"));
-            if !is_claude || args.iter().any(|a| matches!(*a, "--version" | "--help")) {
+            // A run that saves no session, such as a scheduled job, cannot own one.
+            if !is_claude
+                || args.iter().any(|a| {
+                    matches!(*a, "--version" | "--help" | "--no-session-persistence")
+                })
+            {
                 continue;
             }
             if let Some(open) = open_session(config_dir, pid) {

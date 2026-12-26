@@ -8,4 +8,5 @@ include!("usage.rs");
 include!("codex_usage.rs");
 include!("process_ownership.rs");
 include!("process_control.rs");
+include!("unattended.rs");
 include!("defaults.rs");

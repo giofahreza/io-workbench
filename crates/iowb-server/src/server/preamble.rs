@@ -156,11 +156,12 @@ pub async fn serve(config: AppConfig) -> anyhow::Result<()> {
     let state = AppState::initialize(config).await?;
     recover_interrupted_chat_runs(&state).await?;
     recover_queued_prompt_workers(&state).await?;
+    let listener = TcpListener::bind(addr).await?;
     spawn_process_event_bridge(state.clone());
     spawn_project_watch_bridge(state.clone());
     spawn_fcm_notification_bridge(state.clone());
+    spawn_schedule_loop(state.clone());
 
-    let listener = TcpListener::bind(addr).await?;
     info!(%addr, "starting io-workbench server");
 
     axum::serve(listener, build_router(state)).await?;

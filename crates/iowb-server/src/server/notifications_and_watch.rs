@@ -111,53 +111,90 @@ async fn fcm_access_token(
     Ok(token.access_token)
 }
 
-async fn send_fcm_notification_to_token(
+struct FcmPush<'a> {
+    title: &'a str,
+    body: &'a str,
+    data: Value,
+    tap_action: &'a str,
+    /// Quiet pushes use a silent channel.
+    quiet: bool,
+}
+
+/// Sends to every device of a list, dropping tokens Firebase says are gone.
+async fn send_fcm_push(
+    state: &AppState,
     client: &reqwest::Client,
     config: &FcmConfig,
-    access_token: &str,
-    token: &str,
-    title: &str,
-    body: &str,
-    data: Value,
+    tokens: Vec<iowb_storage::StoredFcmToken>,
+    push: &FcmPush<'_>,
 ) -> anyhow::Result<()> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let service_account =
+        serde_json::from_str::<FirebaseServiceAccount>(&config.service_account_json)?;
+    let access_token = fcm_access_token(client, &service_account).await?;
     let url = format!(
         "https://fcm.googleapis.com/v1/projects/{}/messages:send",
         config.project_id
     );
-    let response = client
-        .post(url)
-        .bearer_auth(access_token)
-        .json(&fcm_notification_message(token, title, body, data))
-        .send()
-        .await?;
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        anyhow::bail!("FCM send failed: {status} {text}");
+    for stored in tokens {
+        let sent = client
+            .post(&url)
+            .bearer_auth(&access_token)
+            .json(&fcm_notification_message(&stored.token, push))
+            .send()
+            .await;
+        let error = match sent {
+            Ok(response) if response.status().is_success() => continue,
+            Ok(response) => {
+                let status = response.status();
+                let text = response.text().await.unwrap_or_default();
+                if fcm_token_is_gone(status, &text) {
+                    state
+                        .storage
+                        .delete_fcm_token(&stored.user_id, &stored.token)?;
+                    info!(user_id = %stored.user_id, "removed an unregistered FCM token");
+                    continue;
+                }
+                format!("FCM send failed: {status} {text}")
+            }
+            Err(error) => error.to_string(),
+        };
+        warn!(
+            error = %error,
+            user_id = %stored.user_id,
+            platform = ?stored.platform,
+            "failed to send FCM notification to token"
+        );
     }
     Ok(())
 }
 
-fn fcm_notification_message(token: &str, title: &str, body: &str, data: Value) -> Value {
+fn fcm_token_is_gone(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::NOT_FOUND && body.contains("UNREGISTERED")
+}
+
+fn fcm_notification_message(token: &str, push: &FcmPush<'_>) -> Value {
     serde_json::json!({
-            "message": {
-                "token": token,
+        "message": {
+            "token": token,
+            "notification": {
+                "title": push.title,
+                "body": push.body,
+            },
+            "data": push.data,
+            "android": {
+                "priority": if push.quiet { "NORMAL" } else { "HIGH" },
                 "notification": {
-                    "title": title,
-                    "body": body,
-                },
-                "data": data,
-                "android": {
-                    "priority": "HIGH",
-                    "notification": {
-                        "channel_id": "io_workbench_activity",
-                        "click_action": FCM_ANDROID_OPEN_CHAT_ACTION,
-                        "default_sound": true,
-                        "default_vibrate_timings": true,
-                    }
+                    "channel_id": if push.quiet { "io_workbench_quiet" } else { "io_workbench_activity" },
+                    "click_action": push.tap_action,
+                    "default_sound": !push.quiet,
+                    "default_vibrate_timings": !push.quiet,
                 }
             }
-        })
+        }
+    })
 }
 
 fn spawn_fcm_notification_bridge(state: AppState) {
@@ -231,9 +268,6 @@ async fn send_fcm_chat_completed(
         return Ok(());
     }
 
-    let service_account =
-        serde_json::from_str::<FirebaseServiceAccount>(&config.service_account_json)?;
-    let access_token = fcm_access_token(client, &service_account).await?;
     let project_folder = session
         .as_ref()
         .and_then(|session| Path::new(&session.project_path).file_name())
@@ -257,27 +291,20 @@ async fn send_fcm_chat_completed(
         "provider": provider.as_str(),
         "serverId": state.config.server_id(),
     });
-    for stored in tokens {
-        if let Err(error) = send_fcm_notification_to_token(
-            client,
-            config,
-            &access_token,
-            &stored.token,
-            &title,
-            &body,
-            data.clone(),
-        )
-        .await
-        {
-            warn!(
-                error = %error,
-                user_id = %stored.user_id,
-                platform = ?stored.platform,
-                "failed to send FCM notification to token"
-            );
-        }
-    }
-    Ok(())
+    send_fcm_push(
+        state,
+        client,
+        config,
+        tokens,
+        &FcmPush {
+            title: &title,
+            body: &body,
+            data,
+            tap_action: FCM_ANDROID_OPEN_CHAT_ACTION,
+            quiet: false,
+        },
+    )
+    .await
 }
 
 fn truncate_notification_text(value: &str, max_chars: usize) -> String {
@@ -300,14 +327,18 @@ mod notification_payload_tests {
     fn chat_completion_message_routes_notification_taps_to_the_chat_action() {
         let payload = fcm_notification_message(
             "device-token",
-            "Project | codex",
-            "finished: test",
-            serde_json::json!({
-                "event": "chat_completed",
-                "sessionId": "session-123",
-                "provider": "codex",
-                "serverId": "iowb_test",
-            }),
+            &FcmPush {
+                title: "Project | codex",
+                body: "finished: test",
+                data: serde_json::json!({
+                    "event": "chat_completed",
+                    "sessionId": "session-123",
+                    "provider": "codex",
+                    "serverId": "iowb_test",
+                }),
+                tap_action: FCM_ANDROID_OPEN_CHAT_ACTION,
+                quiet: false,
+            },
         );
 
         assert_eq!(
@@ -316,6 +347,23 @@ mod notification_payload_tests {
         );
         assert_eq!(payload["message"]["data"]["sessionId"], "session-123");
         assert_eq!(payload["message"]["data"]["serverId"], "iowb_test");
+        assert_eq!(
+            payload["message"]["android"]["notification"]["channel_id"],
+            "io_workbench_activity"
+        );
+    }
+
+    #[test]
+    fn only_unregistered_tokens_are_treated_as_gone() {
+        assert!(fcm_token_is_gone(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"details":[{"errorCode":"UNREGISTERED"}]}}"#
+        ));
+        assert!(!fcm_token_is_gone(StatusCode::NOT_FOUND, "no such project"));
+        assert!(!fcm_token_is_gone(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNREGISTERED"
+        ));
     }
 }
 

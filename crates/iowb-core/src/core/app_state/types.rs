@@ -12,6 +12,7 @@ pub struct AppState {
     pub path_validator: WorkspacePathValidator,
     pub watch: WatchManager,
     pub ws_hub: WsHub,
+    pub schedule_runtime: ScheduleRuntime,
     codex_app_server: CodexAppServerClient,
     codex_app_server_mutations: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     queued_prompt_workers: Arc<Mutex<HashSet<String>>>,
@@ -49,5 +50,22 @@ impl AppState {
             }
         };
         lock.lock_owned().await
+    }
+}
+
+/// Limits and cancels unattended runs in this server process.
+#[derive(Clone)]
+pub struct ScheduleRuntime {
+    pub slots: Arc<tokio::sync::Semaphore>,
+    /// Run id to its schedule id and cancel signal.
+    pub cancels: Arc<std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>>,
+}
+
+impl Default for ScheduleRuntime {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            cancels: Arc::default(),
+        }
     }
 }

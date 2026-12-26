@@ -27,6 +27,7 @@ impl AppState {
             path_validator,
             watch: WatchManager::new(),
             ws_hub: WsHub::with_storage(storage),
+            schedule_runtime: ScheduleRuntime::default(),
             codex_app_server: default_codex_app_server_client(),
             codex_app_server_mutations: Arc::new(Mutex::new(HashMap::new())),
             queued_prompt_workers: Arc::new(Mutex::new(HashSet::new())),

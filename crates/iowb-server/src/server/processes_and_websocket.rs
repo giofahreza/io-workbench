@@ -84,6 +84,7 @@ async fn handle_socket(
         mpsc::channel::<WsServerEvent>(iowb_protocol::WS_EVENT_CHANNEL_CAPACITY);
     let mut hub_rx = state.ws_hub.subscribe();
     let mut chat_session_subscriptions: Option<HashSet<String>> = None;
+    let mut inbox_subscribed = false;
     let mut auth_recheck = tokio::time::interval(Duration::from_secs(30));
     auth_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -163,6 +164,9 @@ async fn handle_socket(
                     }).await;
                     break;
                 }
+                if let WsClientCommand::Subscribe { topics, .. } = &command {
+                    inbox_subscribed = topics.iter().any(|topic| topic == "inbox");
+                }
                 handle_ws_command(
                     &state,
                     &direct_tx,
@@ -212,7 +216,8 @@ async fn handle_socket(
             event = hub_rx.recv() => {
                 match event {
                     Ok(event) => {
-                        if ws_event_visible_to_user(
+                        if (inbox_subscribed || !matches!(event, WsServerEvent::InboxChanged { .. }))
+                            && ws_event_visible_to_user(
                             &event,
                             &chat_session_subscriptions,
                             &user.id,
@@ -1151,6 +1156,7 @@ fn ws_event_visible_to_user(
     user_id: &str,
 ) -> bool {
     let owner = match event {
+        WsServerEvent::InboxChanged { owner_user_id } => Some(owner_user_id.as_str()),
         WsServerEvent::InteractionRequired { owner_user_id, .. }
         | WsServerEvent::InteractionUpdated { owner_user_id, .. }
         | WsServerEvent::InteractionDecisionRejected { owner_user_id, .. }

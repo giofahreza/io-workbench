@@ -287,3 +287,28 @@ fn separate_cli_owns_only_the_session_it_has_open() {
     cli.wait().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_saves_no_session_does_not_own_the_project() {
+    use std::os::unix::process::CommandExt;
+    let root = std::env::temp_dir().join(format!("iowb-unsaved-run-{}", uuid::Uuid::new_v4()));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let start = |script: &str| {
+        std::process::Command::new("sh")
+            .arg0("claude")
+            .args(["-c", "sleep 30; :", script])
+            .current_dir(&project)
+            .spawn()
+            .unwrap()
+    };
+    for (flag, owns) in [("--print", true), ("--no-session-persistence", false)] {
+        let mut cli = start(flag);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(client::private_owner_in(&root, &project, None), owns, "{flag}");
+        cli.kill().unwrap();
+        cli.wait().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

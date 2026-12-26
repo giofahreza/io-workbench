@@ -287,6 +287,12 @@ pub enum WsServerEvent {
         process_id: String,
         code: Option<i32>,
     },
+    /// Schedules or notifications changed. Older mobile clients fail on event
+    /// types they do not know, so only `inbox` subscribers receive this.
+    InboxChanged {
+        #[serde(skip)]
+        owner_user_id: String,
+    },
 }
 
 fn default_prompt_action() -> String {

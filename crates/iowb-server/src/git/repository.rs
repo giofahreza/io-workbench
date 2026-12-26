@@ -4,7 +4,7 @@ struct ResolvedRepositoryFile {
     repository_relative_file: String,
 }
 
-async fn resolve_project_path(state: &AppState, project_ref: &str) -> Result<PathBuf> {
+pub(crate) async fn resolve_project_path(state: &AppState, project_ref: &str) -> Result<PathBuf> {
     if project_ref.contains('\0') {
         return Err(ServerError::new(
             StatusCode::BAD_REQUEST,

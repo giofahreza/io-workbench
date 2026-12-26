@@ -16,6 +16,8 @@ include!("server/session_api.rs");
 include!("server/chat_commands.rs");
 include!("server/processes_and_websocket.rs");
 include!("server/notifications_and_watch.rs");
+include!("server/notification_inbox.rs");
+include!("server/schedules.rs");
 include!("server/configuration.rs");
 include!("server/direct_ai.rs");
 include!("server/provider_runtime.rs");
@@ -33,4 +35,5 @@ mod tests {
     include!("server/tests/streaming_and_workspace.rs");
     include!("server/tests/models_and_configuration.rs");
     include!("server/tests/recovery.rs");
+    include!("server/tests/schedules.rs");
 }

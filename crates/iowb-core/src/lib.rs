@@ -37,4 +37,5 @@ mod tests {
     include!("core/tests/session_recovery.rs");
     include!("core/tests/runtime_and_models.rs");
     include!("core/tests/codex_configuration_and_usage.rs");
+    include!("core/tests/unattended.rs");
 }

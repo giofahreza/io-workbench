@@ -372,6 +372,27 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/notifications/push", post(send_push_notification))
         .route("/api/notifications/test", post(test_push_notification))
+        .route("/api/notifications", get(list_notifications))
+        .route("/api/notifications/read-all", post(read_all_notifications))
+        .route(
+            "/api/notifications/{notification_id}",
+            get(get_notification).delete(delete_notification),
+        )
+        .route(
+            "/api/notifications/{notification_id}/read",
+            post(read_notification),
+        )
+        .route("/api/schedules", get(list_schedules).post(create_schedule))
+        .route(
+            "/api/schedules/{schedule_id}",
+            put(update_schedule).delete(delete_schedule),
+        )
+        .route("/api/schedules/{schedule_id}/run", post(run_schedule_now))
+        .route("/api/schedules/{schedule_id}/runs", get(list_schedule_runs))
+        .route(
+            "/api/schedules/{schedule_id}/allow-tool",
+            post(allow_schedule_tool),
+        )
         .route("/api/tool-runs/{namespace}", get(list_tool_runs))
         .route("/api/agent", any(agent_compat))
         .route("/api/agent/{*path}", any(agent_compat))
