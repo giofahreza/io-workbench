@@ -388,6 +388,73 @@ impl Storage {
 
                 CREATE INDEX IF NOT EXISTS idx_fcm_device_tokens_device
                     ON fcm_device_tokens(user_id, device_id);
+
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    project_path TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    days INTEGER NOT NULL,
+                    time_of_day TEXT NOT NULL,
+                    access TEXT NOT NULL,
+                    allowed_tools TEXT NOT NULL DEFAULT '[]',
+                    notify TEXT NOT NULL,
+                    time_limit_minutes INTEGER NOT NULL,
+                    if_missed TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    next_run_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_schedules_due
+                    ON schedules(enabled, next_run_at);
+
+                CREATE TABLE IF NOT EXISTS schedule_runs (
+                    id TEXT PRIMARY KEY,
+                    schedule_id TEXT NOT NULL,
+                    trigger TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    due_at INTEGER NOT NULL,
+                    started_at INTEGER,
+                    finished_at INTEGER,
+                    summary TEXT,
+                    output TEXT,
+                    blocked_tools TEXT NOT NULL DEFAULT '[]',
+                    error TEXT,
+                    cost_usd REAL,
+                    FOREIGN KEY(schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_schedule_runs_schedule
+                    ON schedule_runs(schedule_id);
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_schedule_runs_active
+                    ON schedule_runs(schedule_id) WHERE status IN ('waiting', 'running');
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    source_id TEXT,
+                    run_id TEXT,
+                    key TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    read_at INTEGER,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notifications_user
+                    ON notifications(user_id, created_at DESC);
                 "#,
             )?;
 
@@ -896,63 +963,3 @@ impl Storage {
         })
     }
 }
-
-                CREATE TABLE IF NOT EXISTS schedules (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    prompt TEXT NOT NULL,
-                    project_path TEXT NOT NULL,
-                    provider TEXT NOT NULL,
-                    model TEXT,
-                    effort TEXT,
-                    days INTEGER NOT NULL,
-                    time_of_day TEXT NOT NULL,
-                    access TEXT NOT NULL,
-                    allowed_tools TEXT NOT NULL DEFAULT '[]',
-                    notify TEXT NOT NULL,
-                    time_limit_minutes INTEGER NOT NULL,
-                    if_missed TEXT NOT NULL,
-                    enabled INTEGER NOT NULL,
-                    next_run_at INTEGER,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_schedules_due
-                    ON schedules(enabled, next_run_at);
-
-                CREATE TABLE IF NOT EXISTS schedule_runs (
-                    id TEXT PRIMARY KEY,
-                    schedule_id TEXT NOT NULL,
-                    trigger TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    due_at INTEGER NOT NULL,
-                    started_at INTEGER,
-                    finished_at INTEGER,
-                    summary TEXT,
-                    output TEXT,
-                    blocked_tools TEXT NOT NULL DEFAULT '[]',
-                    error TEXT,
-                    cost_usd REAL,
-                    FOREIGN KEY(schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_schedule_runs_schedule
-                    ON schedule_runs(schedule_id);
-
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_schedule_runs_active
-                    ON schedule_runs(schedule_id) WHERE status IN ('waiting', 'running');
-
-                CREATE TABLE IF NOT EXISTS notifications (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    source_id TEXT,
-                    run_id TEXT,
-                    key TEXT NOT NULL,
-                    level TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    summary TEXT NOT NULL,
-                    body TEXT NOT NULL,
