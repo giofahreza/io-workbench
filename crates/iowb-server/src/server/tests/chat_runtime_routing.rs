@@ -448,6 +448,7 @@ async fn ac_022_ws_attached_native_claude_accepts_defaults_and_rejects_all_expli
     };
     let (direct_tx, mut direct_rx) = tokio::sync::mpsc::channel(4);
     let mut chat_session_subscriptions = None;
+    let mut terminal_process_subscriptions = None;
     handle_ws_command(
         &state,
         &direct_tx,
@@ -468,6 +469,7 @@ async fn ac_022_ws_attached_native_claude_accepts_defaults_and_rejects_all_expli
             fast: None,
         },
         &mut chat_session_subscriptions,
+        &mut terminal_process_subscriptions,
     )
     .await;
 
@@ -540,6 +542,7 @@ async fn ac_022_ws_attached_native_claude_accepts_defaults_and_rejects_all_expli
                 fast,
             },
             &mut chat_session_subscriptions,
+            &mut terminal_process_subscriptions,
         )
         .await;
         let event = tokio::time::timeout(std::time::Duration::from_secs(2), direct_rx.recv())

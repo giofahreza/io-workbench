@@ -8,6 +8,7 @@ pub struct AppState {
     pub agents: AgentRuntimeManager,
     pub tasks: TaskManager,
     pub processes: ProcessManager,
+    pub terminal_workspaces: TerminalWorkspaceManager,
     pub files: FileService,
     pub path_validator: WorkspacePathValidator,
     pub watch: WatchManager,

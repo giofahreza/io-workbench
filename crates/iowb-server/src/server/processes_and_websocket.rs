@@ -29,7 +29,7 @@ async fn write_process_input(
 ) -> Result<Json<PlaceholderResponse>> {
     state
         .processes
-        .write_input(&process_id, request.data.into_bytes())
+        .write_input(&process_id, terminal_input_bytes(request)?)
         .await?;
     Ok(Json(PlaceholderResponse {
         implemented: true,
@@ -84,6 +84,7 @@ async fn handle_socket(
         mpsc::channel::<WsServerEvent>(iowb_protocol::WS_EVENT_CHANNEL_CAPACITY);
     let mut hub_rx = state.ws_hub.subscribe();
     let mut chat_session_subscriptions: Option<HashSet<String>> = None;
+    let mut terminal_process_subscriptions: Option<HashSet<String>> = None;
     let mut inbox_subscribed = false;
     let mut auth_recheck = tokio::time::interval(Duration::from_secs(30));
     auth_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -174,6 +175,7 @@ async fn handle_socket(
                     auth_token.as_deref(),
                     command,
                     &mut chat_session_subscriptions,
+                    &mut terminal_process_subscriptions,
                 ).await;
                 let mut socket_closed = false;
                 for event in drain_ready_direct_events(&mut direct_rx) {
@@ -192,7 +194,10 @@ async fn handle_socket(
                         &event,
                         &chat_session_subscriptions,
                         &user.id,
-                    )) && send_ws_event(&mut sender, event).await.is_err() {
+                    )) && terminal_event_visible_to_connection(
+                        &event,
+                        &terminal_process_subscriptions,
+                    ) && send_ws_event(&mut sender, event).await.is_err() {
                         socket_closed = true;
                         break;
                     }
@@ -209,7 +214,10 @@ async fn handle_socket(
                     &event,
                     &chat_session_subscriptions,
                     &user.id,
-                )) && send_ws_event(&mut sender, event).await.is_err() {
+                )) && terminal_event_visible_to_connection(
+                    &event,
+                    &terminal_process_subscriptions,
+                ) && send_ws_event(&mut sender, event).await.is_err() {
                     break;
                 }
             }
@@ -221,6 +229,9 @@ async fn handle_socket(
                             &event,
                             &chat_session_subscriptions,
                             &user.id,
+                        ) && terminal_event_visible_to_connection(
+                            &event,
+                            &terminal_process_subscriptions,
                         ) && send_ws_event(&mut sender, event).await.is_err() {
                             break;
                         }
@@ -289,6 +300,7 @@ async fn handle_ws_command(
     auth_token: Option<&str>,
     command: WsClientCommand,
     chat_session_subscriptions: &mut Option<HashSet<String>>,
+    terminal_process_subscriptions: &mut Option<HashSet<String>>,
 ) {
     match command {
         WsClientCommand::Ping { nonce } => {
@@ -317,6 +329,13 @@ async fn handle_ws_command(
                 return;
             }
             *chat_session_subscriptions = validated_chat_session_subscriptions(chat_session_ids);
+            *terminal_process_subscriptions = process_ids.as_ref().map(|process_ids| {
+                process_ids
+                    .iter()
+                    .map(|id| id.trim().to_string())
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            });
             if let Some(session_ids) = chat_session_subscriptions.as_ref() {
                 let session_ids = session_ids.iter().cloned().collect::<Vec<_>>();
                 let interactions = state
@@ -387,12 +406,23 @@ async fn handle_ws_command(
             // the regular hub subscription below.
             let mut replayed_processes = HashSet::new();
             for process_id in process_ids
+                .unwrap_or_default()
                 .into_iter()
                 .map(|id| id.trim().to_string())
                 .filter(|id| !id.is_empty())
                 .filter(|id| replayed_processes.insert(id.clone()))
                 .take(TERMINAL_REPLAY_MAX_PROCESSES)
             {
+                let owner_user_id = state
+                    .terminal_workspaces
+                    .owner_for_process(&process_id)
+                    .await;
+                if owner_user_id
+                    .as_deref()
+                    .is_some_and(|owner| owner != user.id)
+                {
+                    continue;
+                }
                 let Ok(chunks) = state.processes.output_snapshot(&process_id).await else {
                     continue;
                 };
@@ -402,7 +432,10 @@ async fn handle_ws_command(
                             process_id: process_id.clone(),
                             stream: chunk.stream,
                             data: chunk.data,
+                            data_base64: chunk.data_base64,
                             sequence: Some(chunk.sequence),
+                            cwd: None,
+                            owner_user_id: owner_user_id.clone(),
                         })
                         .is_err()
                     {
@@ -1045,10 +1078,31 @@ async fn handle_ws_command(
                     .await;
             }
         },
-        WsClientCommand::ProcessInput { process_id, data } => {
+        WsClientCommand::ProcessInput {
+            process_id,
+            data,
+            data_base64,
+        } => {
+            let bytes = match data_base64 {
+                Some(encoded) => match STANDARD.decode(encoded) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = direct_tx
+                            .send(WsServerEvent::Error {
+                                history_message: None,
+                                message: "terminal input bytes are invalid".into(),
+                                details: Some(error.to_string()),
+                                session_id: None,
+                            })
+                            .await;
+                        return;
+                    }
+                },
+                None => data.into_bytes(),
+            };
             if let Err(error) = state
                 .processes
-                .write_input(&process_id, data.into_bytes())
+                .write_input(&process_id, bytes)
                 .await
             {
                 let _ = direct_tx
@@ -1157,6 +1211,14 @@ fn ws_event_visible_to_user(
 ) -> bool {
     let owner = match event {
         WsServerEvent::InboxChanged { owner_user_id } => Some(owner_user_id.as_str()),
+        WsServerEvent::ProcessOutput {
+            owner_user_id: Some(owner_user_id),
+            ..
+        }
+        | WsServerEvent::ProcessExited {
+            owner_user_id: Some(owner_user_id),
+            ..
+        } => Some(owner_user_id.as_str()),
         WsServerEvent::InteractionRequired { owner_user_id, .. }
         | WsServerEvent::InteractionUpdated { owner_user_id, .. }
         | WsServerEvent::InteractionDecisionRejected { owner_user_id, .. }
@@ -1166,6 +1228,66 @@ fn ws_event_visible_to_user(
         _ => return ws_event_visible_to_connection(event, chat_session_subscriptions),
     };
     owner == Some(user_id) && ws_event_visible_to_connection(event, chat_session_subscriptions)
+}
+
+fn terminal_event_visible_to_connection(
+    event: &WsServerEvent,
+    process_subscriptions: &Option<HashSet<String>>,
+) -> bool {
+    let process_id = match event {
+        WsServerEvent::ProcessOutput { process_id, .. }
+        | WsServerEvent::ProcessExited { process_id, .. } => process_id,
+        _ => return true,
+    };
+    process_subscriptions
+        .as_ref()
+        .is_none_or(|process_ids| process_ids.contains(process_id))
+}
+
+#[cfg(test)]
+mod terminal_subscription_tests {
+    use super::*;
+    use iowb_protocol::ProcessStream;
+
+    #[test]
+    fn ac_004_terminal_input_decodes_original_pty_bytes() {
+        let bytes = terminal_input_bytes(iowb_protocol::ProcessInputRequest {
+            data: "�".into(),
+            data_base64: Some("AP8=".into()),
+        })
+        .expect("decode Base64 PTY input");
+        assert_eq!(bytes, [0, 0xff]);
+    }
+
+    #[test]
+    fn terminal_events_follow_the_explicit_process_subscription() {
+        let output = WsServerEvent::ProcessOutput {
+            process_id: "pane-process-a".into(),
+            stream: ProcessStream::Stdout,
+            data: "hello".into(),
+            data_base64: None,
+            sequence: Some(1),
+            cwd: None,
+            owner_user_id: Some("owner".into()),
+        };
+        let exited = WsServerEvent::ProcessExited {
+            process_id: "pane-process-b".into(),
+            code: Some(0),
+            owner_user_id: Some("owner".into()),
+        };
+        let mut subscribed = HashSet::new();
+        subscribed.insert("pane-process-a".to_string());
+
+        assert!(terminal_event_visible_to_connection(
+            &output,
+            &Some(subscribed.clone())
+        ));
+        assert!(!terminal_event_visible_to_connection(
+            &exited,
+            &Some(subscribed)
+        ));
+        assert!(terminal_event_visible_to_connection(&exited, &None));
+    }
 }
 
 fn resolve_session_chat_runtime(

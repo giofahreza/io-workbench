@@ -370,22 +370,51 @@ mod notification_payload_tests {
 fn spawn_process_event_bridge(state: AppState) {
     let mut rx = state.processes.subscribe();
     let hub = state.ws_hub.clone();
+    let terminal_workspaces = state.terminal_workspaces.clone();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(ProcessEvent::Output {
                     process_id,
+                    owner_user_id: event_owner,
                     stream,
                     data,
+                    data_base64,
                     sequence,
-                }) => hub.publish(WsServerEvent::ProcessOutput {
-                    process_id,
-                    stream,
-                    data,
-                    sequence: Some(sequence),
-                }),
+                }) => {
+                    let owner_user_id = match event_owner {
+                        Some(owner) => Some(owner),
+                        None => terminal_workspaces.owner_for_process(&process_id).await,
+                    };
+                    let cwd = if owner_user_id.is_some() {
+                        match terminal_workspaces.observe_process_cwd(&process_id).await {
+                            Ok(cwd) => cwd,
+                            Err(error) => {
+                                warn!(process_id = %process_id, %error, "could not persist terminal pane folder");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    hub.publish(WsServerEvent::ProcessOutput {
+                        process_id,
+                        stream,
+                        data,
+                        data_base64,
+                        sequence: Some(sequence),
+                        cwd,
+                        owner_user_id,
+                    });
+                }
                 Ok(ProcessEvent::Exited { process_id, code }) => {
-                    hub.publish(WsServerEvent::ProcessExited { process_id, code });
+                    let owner_user_id = terminal_workspaces.owner_for_process(&process_id).await;
+                    hub.publish(WsServerEvent::ProcessExited {
+                        process_id: process_id.clone(),
+                        code,
+                        owner_user_id,
+                    });
+                    terminal_workspaces.forget_process(&process_id).await;
                 }
                 Ok(ProcessEvent::Failed {
                     process_id,

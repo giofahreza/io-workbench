@@ -12,6 +12,7 @@ include!("storage/history_windows.rs");
 include!("storage/settings_and_credentials.rs");
 include!("storage/database_connections_and_jobs.rs");
 include!("storage/schedules_and_notifications.rs");
+include!("storage/terminal_workspace.rs");
 include!("storage/row_mapping_and_usage.rs");
 include!("storage/metadata_and_values.rs");
 
@@ -24,4 +25,5 @@ mod tests {
     include!("storage/tests/credentials_and_runs.rs");
     include!("storage/tests/history_windows.rs");
     include!("storage/tests/schedules_and_notifications.rs");
+    include!("storage/tests/terminal_workspace.rs");
 }

@@ -36,4 +36,5 @@ mod tests {
     include!("server/tests/models_and_configuration.rs");
     include!("server/tests/recovery.rs");
     include!("server/tests/schedules.rs");
+    include!("server/tests/terminals.rs");
 }

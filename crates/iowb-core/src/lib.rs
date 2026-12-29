@@ -11,6 +11,7 @@ mod external_sessions;
 include!("core/preamble.rs");
 include!("core/session_lifecycle.rs");
 include!("core/app_state/mod.rs");
+include!("core/terminal_workspace.rs");
 include!("core/auth.rs");
 include!("core/sessions/mod.rs");
 include!("core/session_helpers.rs");
@@ -38,4 +39,5 @@ mod tests {
     include!("core/tests/runtime_and_models.rs");
     include!("core/tests/codex_configuration_and_usage.rs");
     include!("core/tests/unattended.rs");
+    include!("core/tests/terminal_workspace.rs");
 }

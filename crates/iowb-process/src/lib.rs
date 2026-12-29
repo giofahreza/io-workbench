@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use iowb_protocol::{ProcessInfo, ProcessStartRequest, ProcessStartResponse, ProcessStream};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -26,7 +27,7 @@ const PROCESS_INPUT_CAPACITY: usize = 256;
 const PROCESS_OUTPUT_CHUNK_BYTES: usize = 8192;
 // Keep enough recent output for a client that reconnects to an active PTY,
 // without letting a long-running terminal consume unbounded server memory.
-const PROCESS_OUTPUT_REPLAY_BYTES: usize = 64 * 1024;
+const PROCESS_OUTPUT_REPLAY_BYTES: usize = 1024 * 1024;
 // A shell can leave an inherited pipe open after its own process exits. Drain
 // ordinary process output briefly, then stop its readers so a terminal exit
 // cannot be delayed indefinitely or followed by stale output events.
@@ -58,8 +59,10 @@ pub type Result<T> = std::result::Result<T, ProcessError>;
 pub enum ProcessEvent {
     Output {
         process_id: String,
+        owner_user_id: Option<String>,
         stream: ProcessStream,
         data: String,
+        data_base64: Option<String>,
         sequence: u64,
     },
     Exited {
@@ -87,6 +90,7 @@ pub struct ProcessManager {
 
 struct ProcessRecord {
     info: ProcessInfo,
+    terminal_process_id: Option<u32>,
     control_tx: ProcessControlSender,
     output: Arc<StdMutex<ProcessOutputBuffer>>,
 }
@@ -99,12 +103,19 @@ struct ProcessOutputBuffer {
 }
 
 impl ProcessOutputBuffer {
-    fn push(&mut self, stream: ProcessStream, data: String) -> u64 {
+    fn push(
+        &mut self,
+        stream: ProcessStream,
+        data: String,
+        data_base64: String,
+        raw_byte_len: usize,
+    ) -> u64 {
         self.sequence += 1;
-        self.byte_len = self.byte_len.saturating_add(data.len());
+        self.byte_len = self.byte_len.saturating_add(raw_byte_len);
         self.chunks.push_back(ProcessOutputChunk {
             stream,
             data,
+            data_base64: Some(data_base64),
             sequence: self.sequence,
         });
         while self.byte_len > PROCESS_OUTPUT_REPLAY_BYTES {
@@ -158,13 +169,14 @@ impl ProcessManager {
     }
 
     pub async fn start(&self, request: ProcessStartRequest) -> Result<ProcessStartResponse> {
-        self.start_with_options(request, false).await
+        self.start_with_options(request, false, None).await
     }
 
     async fn start_with_options(
         &self,
         mut request: ProcessStartRequest,
         safe: bool,
+        owner_user_id: Option<String>,
     ) -> Result<ProcessStartResponse> {
         if request.command.trim().is_empty() {
             return Err(ProcessError::EmptyCommand);
@@ -178,7 +190,7 @@ impl ProcessManager {
         }
 
         if request.pty {
-            return self.start_pty(request, safe).await;
+            return self.start_pty(request, safe, owner_user_id).await;
         }
 
         let id = format!("proc_{}", Uuid::new_v4().simple());
@@ -221,6 +233,7 @@ impl ProcessManager {
             id.clone(),
             Arc::new(ProcessRecord {
                 info,
+                terminal_process_id: None,
                 control_tx: ProcessControlSender::Async {
                     input_tx,
                     kill_tx: Mutex::new(Some(kill_tx)),
@@ -240,6 +253,7 @@ impl ProcessManager {
                 ProcessStream::Stdout,
                 stdout,
                 Arc::clone(&output),
+                owner_user_id.clone(),
             )
         });
 
@@ -250,6 +264,7 @@ impl ProcessManager {
                 ProcessStream::Stderr,
                 stderr,
                 Arc::clone(&output),
+                owner_user_id.clone(),
             )
         });
 
@@ -321,6 +336,7 @@ impl ProcessManager {
         &self,
         request: ProcessStartRequest,
         safe: bool,
+        owner_user_id: Option<String>,
     ) -> Result<ProcessStartResponse> {
         let id = format!("proc_{}", Uuid::new_v4().simple());
         let started_at = Utc::now();
@@ -350,6 +366,7 @@ impl ProcessManager {
         }
 
         let mut child = pair.slave.spawn_command(command)?;
+        let terminal_process_id = child.process_id();
         let killer = child.clone_killer();
         drop(pair.slave);
 
@@ -371,6 +388,7 @@ impl ProcessManager {
             id.clone(),
             Arc::new(ProcessRecord {
                 info,
+                terminal_process_id,
                 control_tx: ProcessControlSender::Blocking(control_tx),
                 output: Arc::clone(&output),
             }),
@@ -383,6 +401,7 @@ impl ProcessManager {
             reader,
             Arc::clone(&output_gate),
             Arc::clone(&output),
+            owner_user_id,
         );
         spawn_pty_control(
             self.events.clone(),
@@ -502,6 +521,36 @@ impl ProcessManager {
             .snapshot())
     }
 
+    /// Returns the current directory of a live PTY shell when the host OS
+    /// exposes it through `/proc`. Non-PTY processes and unsupported hosts
+    /// return `None`.
+    pub async fn terminal_working_directory(&self, process_id: &str) -> Option<String> {
+        let terminal_process_id = {
+            let processes = self.processes.read().await;
+            let record = processes.get(process_id)?;
+            if !record.info.pty {
+                return None;
+            }
+            record.terminal_process_id?
+        };
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            tokio::fs::read_link(format!("/proc/{terminal_process_id}/cwd"))
+                .await
+                .ok()?
+                .into_os_string()
+                .into_string()
+                .ok()
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = terminal_process_id;
+            None
+        }
+    }
+
     pub async fn abort(&self, process_id: &str) -> Result<()> {
         self.send_control(process_id, ProcessControl::Kill).await
     }
@@ -557,6 +606,7 @@ fn spawn_output_reader<R>(
     stream: ProcessStream,
     reader: R,
     output: Arc<StdMutex<ProcessOutputBuffer>>,
+    owner_user_id: Option<String>,
 ) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -568,15 +618,19 @@ where
             match reader.read(&mut buffer).await {
                 Ok(0) => break,
                 Ok(read) => {
-                    let data = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                    let raw = &buffer[..read];
+                    let data = String::from_utf8_lossy(raw).into_owned();
+                    let data_base64 = STANDARD.encode(raw);
                     let sequence = output
                         .lock()
                         .expect("process output buffer lock must not be poisoned")
-                        .push(stream, data.clone());
+                        .push(stream, data.clone(), data_base64.clone(), read);
                     let _ = events.send(ProcessEvent::Output {
                         process_id: process_id.clone(),
+                        owner_user_id: owner_user_id.clone(),
                         stream,
                         data,
+                        data_base64: Some(data_base64),
                         sequence,
                     });
                 }
@@ -598,6 +652,7 @@ fn spawn_pty_reader(
     mut reader: Box<dyn Read + Send>,
     output_gate: Arc<StdMutex<bool>>,
     output: Arc<StdMutex<ProcessOutputBuffer>>,
+    owner_user_id: Option<String>,
 ) -> oneshot::Receiver<()> {
     let (done_tx, done_rx) = oneshot::channel();
     std::thread::spawn(move || {
@@ -610,15 +665,24 @@ fn spawn_pty_reader(
                         .lock()
                         .expect("PTY output gate lock must not be poisoned");
                     if *output_open {
-                        let data = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                        let raw = &buffer[..read];
+                        let data = String::from_utf8_lossy(raw).into_owned();
+                        let data_base64 = STANDARD.encode(raw);
                         let sequence = output
                             .lock()
                             .expect("process output buffer lock must not be poisoned")
-                            .push(ProcessStream::Stdout, data.clone());
+                            .push(
+                                ProcessStream::Stdout,
+                                data.clone(),
+                                data_base64.clone(),
+                                read,
+                            );
                         let _ = events.send(ProcessEvent::Output {
                             process_id: process_id.clone(),
+                            owner_user_id: owner_user_id.clone(),
                             stream: ProcessStream::Stdout,
                             data,
+                            data_base64: Some(data_base64),
                             sequence,
                         });
                     }
@@ -883,6 +947,75 @@ mod tests {
         }
 
         assert!(saw_output);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn pty_working_directory_tracks_interactive_shell_changes() {
+        let root = std::env::temp_dir().join(format!("iowb-pty-cwd-{}", Uuid::new_v4()));
+        let start = root.join("start");
+        let next = root.join("next");
+        std::fs::create_dir_all(&start).expect("create starting folder");
+        std::fs::create_dir_all(&next).expect("create next folder");
+        let start = start.canonicalize().expect("resolve starting folder");
+        let next = next.canonicalize().expect("resolve next folder");
+
+        let manager = ProcessManager::new();
+        let started = manager
+            .start(ProcessStartRequest {
+                command: "/bin/sh".into(),
+                args: Vec::new(),
+                cwd: Some(start.display().to_string()),
+                pty: true,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .expect("start interactive PTY shell");
+        assert_eq!(
+            manager
+                .terminal_working_directory(&started.id)
+                .await
+                .as_deref(),
+            start.to_str(),
+        );
+
+        manager
+            .write_input(&started.id, format!("cd {}\n", next.display()).into_bytes())
+            .await
+            .expect("send cd to PTY shell");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if manager
+                    .terminal_working_directory(&started.id)
+                    .await
+                    .as_deref()
+                    == next.to_str()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("PTY working directory changes after cd");
+
+        manager.abort(&started.id).await.expect("stop PTY shell");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if manager
+                    .terminal_snapshot(&started.id, 0)
+                    .await
+                    .is_ok_and(|snapshot| !snapshot.running)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("PTY shell stops");
+        std::fs::remove_dir_all(root).expect("remove test folders");
     }
 
     #[tokio::test]
@@ -1162,11 +1295,17 @@ mod tests {
     #[test]
     fn process_output_replay_keeps_a_bounded_tail() {
         let mut output = ProcessOutputBuffer::default();
+        let large = "a".repeat(PROCESS_OUTPUT_REPLAY_BYTES);
+        let large_bytes = large.as_bytes();
+        let large_base64 = STANDARD.encode(large_bytes);
+        let large_len = large_bytes.len();
+        output.push(ProcessStream::Stdout, large, large_base64, large_len);
         output.push(
-            ProcessStream::Stdout,
-            "a".repeat(PROCESS_OUTPUT_REPLAY_BYTES),
+            ProcessStream::Stderr,
+            "b".to_string(),
+            STANDARD.encode(b"b"),
+            1,
         );
-        output.push(ProcessStream::Stderr, "b".to_string());
 
         let replay = output.snapshot();
         assert_eq!(replay.len(), 1);
@@ -1176,7 +1315,30 @@ mod tests {
             replay[0].sequence, 2,
             "trimming must not reset chunk identity"
         );
-        assert_eq!(output.push(ProcessStream::Stdout, "c".into()), 3);
+        assert_eq!(
+            output.push(ProcessStream::Stdout, "c".into(), STANDARD.encode(b"c"), 1),
+            3
+        );
         assert_eq!(output.snapshot()[0].sequence, 2);
+    }
+
+    #[test]
+    fn ac_004_process_output_replay_preserves_non_utf8_pty_bytes() {
+        let raw = [0xff, 0x1b, b'[', b'3', b'1', b'm'];
+        let mut output = ProcessOutputBuffer::default();
+        output.push(
+            ProcessStream::Stdout,
+            String::from_utf8_lossy(&raw).into_owned(),
+            STANDARD.encode(raw),
+            raw.len(),
+        );
+
+        let replay = output.snapshot();
+        assert_eq!(
+            STANDARD
+                .decode(replay[0].data_base64.as_deref().unwrap())
+                .unwrap(),
+            raw
+        );
     }
 }

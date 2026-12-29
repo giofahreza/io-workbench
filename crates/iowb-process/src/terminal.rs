@@ -150,6 +150,23 @@ impl ProcessManager {
         &self,
         request: TerminalStartRequest,
     ) -> Result<TerminalStartResponse> {
+        self.start_terminal_with_owner(request, None).await
+    }
+
+    pub async fn start_terminal_for_owner(
+        &self,
+        request: TerminalStartRequest,
+        owner_user_id: String,
+    ) -> Result<TerminalStartResponse> {
+        self.start_terminal_with_owner(request, Some(owner_user_id))
+            .await
+    }
+
+    async fn start_terminal_with_owner(
+        &self,
+        request: TerminalStartRequest,
+        owner_user_id: Option<String>,
+    ) -> Result<TerminalStartResponse> {
         let configured = env::var("IO_WORKBENCH_TERMINAL_SHELL")
             .ok()
             .filter(|value| !value.is_empty());
@@ -191,6 +208,7 @@ impl ProcessManager {
                     rows: request.rows,
                 },
                 request.safe,
+                owner_user_id,
             )
             .await?;
         Ok(TerminalStartResponse { process, shell })

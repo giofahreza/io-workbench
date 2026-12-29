@@ -352,6 +352,44 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/process/{process_id}/resize", post(resize_process))
         .route("/api/terminal", post(start_terminal))
         .route("/api/terminal/{process_id}", get(terminal_snapshot))
+        .route("/api/terminal/workspace", get(terminal_workspace))
+        .route("/api/terminal/tabs", post(create_terminal_tab))
+        .route(
+            "/api/terminal/tabs/{tab_id}",
+            patch(rename_terminal_tab).delete(close_terminal_tab),
+        )
+        .route(
+            "/api/terminal/tabs/{tab_id}/panes",
+            post(split_terminal_pane),
+        )
+        .route(
+            "/api/terminal/tabs/{tab_id}/layout",
+            put(update_terminal_layout),
+        )
+        .route(
+            "/api/terminal/tabs/{tab_id}/panes/{pane_id}",
+            delete(close_terminal_pane),
+        )
+        .route(
+            "/api/terminal/panes/{pane_id}/restart",
+            post(restart_terminal_pane),
+        )
+        .route(
+            "/api/terminal/panes/{pane_id}/cwd",
+            put(set_terminal_pane_cwd),
+        )
+        .route(
+            "/api/terminal/panes/{pane_id}/snapshot",
+            get(terminal_pane_snapshot),
+        )
+        .route(
+            "/api/terminal/panes/{pane_id}/input",
+            post(terminal_pane_input),
+        )
+        .route(
+            "/api/terminal/panes/{pane_id}/resize",
+            post(terminal_pane_resize),
+        )
         .merge(database::router())
         .route(
             "/api/mcp/servers",

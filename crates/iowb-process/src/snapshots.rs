@@ -110,6 +110,7 @@ impl ProcessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
 
     #[tokio::test]
     #[cfg(unix)]
@@ -206,15 +207,20 @@ mod tests {
         let empty = snapshot(&info, &output, None, 0);
         assert_eq!((empty.first_sequence, empty.last_sequence), (1, 0));
         assert!(empty.running);
-        for _ in 0..20 {
+        let chunk_count = PROCESS_OUTPUT_REPLAY_BYTES / PROCESS_OUTPUT_CHUNK_BYTES + 2;
+        for _ in 0..chunk_count {
+            let data = "x".repeat(PROCESS_OUTPUT_CHUNK_BYTES);
+            let data_base64 = STANDARD.encode(data.as_bytes());
             output.push(
                 ProcessStream::Stdout,
-                "x".repeat(PROCESS_OUTPUT_CHUNK_BYTES),
+                data,
+                data_base64,
+                PROCESS_OUTPUT_CHUNK_BYTES,
             );
         }
         let retained = snapshot(&info, &output, None, 0);
         assert!(retained.first_sequence > 1);
-        assert_eq!(retained.last_sequence, 20);
+        assert_eq!(retained.last_sequence, chunk_count as u64);
         assert_eq!(
             retained.chunks.first().unwrap().sequence,
             retained.first_sequence

@@ -29,6 +29,8 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("terminal workspace changed while it was being updated")]
+    Conflict,
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;

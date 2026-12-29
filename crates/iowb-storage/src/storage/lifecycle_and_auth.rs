@@ -455,6 +455,15 @@ impl Storage {
 
                 CREATE INDEX IF NOT EXISTS idx_notifications_user
                     ON notifications(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS terminal_workspaces (
+                    user_id TEXT PRIMARY KEY NOT NULL,
+                    revision INTEGER NOT NULL,
+                    workspace_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
                 "#,
             )?;
 

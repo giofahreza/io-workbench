@@ -8,6 +8,12 @@ impl AppState {
         let config = Arc::new(config);
 
         let sessions = SessionManager::load(storage.clone(), config.max_sessions)?;
+        let processes = ProcessManager::with_working_directory(config.workspace_root.clone());
+        let terminal_workspaces = TerminalWorkspaceManager::new(
+            storage.clone(),
+            processes.clone(),
+            path_validator.clone(),
+        );
         if let Err(error) = sessions
             .ensure_internal_claude_transcripts_resume_visible()
             .await
@@ -22,7 +28,8 @@ impl AppState {
             projects: ProjectIndex::new(storage.clone()),
             agents: AgentRuntimeManager::new(config.max_sessions),
             tasks: TaskManager::new(),
-            processes: ProcessManager::with_working_directory(config.workspace_root.clone()),
+            processes,
+            terminal_workspaces,
             files,
             path_validator,
             watch: WatchManager::new(),

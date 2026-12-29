@@ -20,8 +20,12 @@ pub enum WsClientCommand {
         /// Active terminal process ids whose bounded transcript should be
         /// replayed after this websocket reconnects. Older clients omit it
         /// and continue to receive live process events unchanged.
-        #[serde(default, rename = "processIds", skip_serializing_if = "Vec::is_empty")]
-        process_ids: Vec<String>,
+        #[serde(
+            default,
+            rename = "processIds",
+            skip_serializing_if = "Option::is_none"
+        )]
+        process_ids: Option<Vec<String>>,
     },
     StartSession {
         provider: Provider,
@@ -38,7 +42,11 @@ pub enum WsClientCommand {
         model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
-        #[serde(default, rename = "effortOverride", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "effortOverride",
+            skip_serializing_if = "Option::is_none"
+        )]
         effort_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
@@ -65,6 +73,8 @@ pub enum WsClientCommand {
         #[serde(rename = "processId")]
         process_id: String,
         data: String,
+        #[serde(default, rename = "dataBase64", skip_serializing_if = "Option::is_none")]
+        data_base64: Option<String>,
     },
     ResizeTerminal {
         #[serde(rename = "processId")]
@@ -89,7 +99,11 @@ pub enum WsServerEvent {
     Error {
         message: String,
         /// The durable, user-visible error entry. Absent for connection errors.
-        #[serde(default, rename = "historyMessage", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "historyMessage",
+            skip_serializing_if = "Option::is_none"
+        )]
         history_message: Option<ChatMessage>,
         #[serde(skip_serializing_if = "Option::is_none")]
         details: Option<String>,
@@ -109,7 +123,11 @@ pub enum WsServerEvent {
     /// from arbitrary provider stderr. Older clients can ignore this event.
     ChatSetupRequired {
         provider: Provider,
-        #[serde(default, rename = "historyMessage", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "historyMessage",
+            skip_serializing_if = "Option::is_none"
+        )]
         history_message: Option<ChatMessage>,
         #[serde(rename = "sessionId")]
         session_id: String,
@@ -279,13 +297,25 @@ pub enum WsServerEvent {
         process_id: String,
         stream: ProcessStream,
         data: String,
+        #[serde(
+            default,
+            rename = "dataBase64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        data_base64: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(skip)]
+        owner_user_id: Option<String>,
     },
     ProcessExited {
         #[serde(rename = "processId")]
         process_id: String,
         code: Option<i32>,
+        #[serde(skip)]
+        owner_user_id: Option<String>,
     },
     /// Schedules or notifications changed. Older mobile clients fail on event
     /// types they do not know, so only `inbox` subscribers receive this.
