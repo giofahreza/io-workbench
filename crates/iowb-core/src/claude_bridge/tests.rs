@@ -306,7 +306,11 @@ fn a_run_that_saves_no_session_does_not_own_the_project() {
     for (flag, owns) in [("--print", true), ("--no-session-persistence", false)] {
         let mut cli = start(flag);
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(client::private_owner_in(&root, &project, None), owns, "{flag}");
+        assert_eq!(
+            client::private_owner_in(&root, &project, None),
+            owns,
+            "{flag}"
+        );
         cli.kill().unwrap();
         cli.wait().unwrap();
     }
