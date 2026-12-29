@@ -265,7 +265,7 @@ mod tests {
             .send(WsClientCommand::Subscribe {
                 topics: vec!["sessions".into()],
                 chat_session_ids: Some(vec!["abc".into()]),
-                process_ids: Vec::new(),
+                process_ids: None,
             })
             .unwrap();
 

@@ -19,6 +19,50 @@ pub struct Config {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_id: Option<String>,
+    /// IO-Gateway is a separate service. Only its non-secret base URL is saved;
+    /// admin cookies and API keys stay in memory for the current TUI process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_gateway_url: Option<String>,
+    /// Saved endpoints are local to the TUI and keep their own bearer token and
+    /// proxy headers. The file is created with mode 0600 on Unix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_profiles: Vec<ServerProfile>,
+    #[serde(default)]
+    pub appearance: TuiAppearance,
+    #[serde(default)]
+    pub desktop_notifications: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerProfile {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<Header>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TuiAppearance {
+    /// One of cyan, blue, green, yellow, or magenta.
+    pub accent: String,
+    /// When enabled, navigation labels use short names to fit smaller terminals.
+    pub compact_navigation: bool,
+}
+
+impl Default for TuiAppearance {
+    fn default() -> Self {
+        Self {
+            accent: "cyan".into(),
+            compact_navigation: false,
+        }
+    }
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -77,6 +121,20 @@ mod tests {
             }],
             token: Some("secret".into()),
             last_session_id: None,
+            io_gateway_url: None,
+            server_profiles: vec![ServerProfile {
+                name: "Private test server".into(),
+                url: "https://server.example".into(),
+                username: "test-user".into(),
+                token: Some("profile-token".into()),
+                headers: Vec::new(),
+                last_session_id: Some("session-1".into()),
+            }],
+            appearance: TuiAppearance {
+                accent: "green".into(),
+                compact_navigation: true,
+            },
+            desktop_notifications: true,
         };
         save_to(&path, &config).unwrap();
         let loaded: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -97,6 +155,10 @@ mod tests {
         let loaded: Config = serde_json::from_str(r#"{"token":"t","extra":1}"#).unwrap();
         assert_eq!(loaded.token.as_deref(), Some("t"));
         assert_eq!(loaded.server_url, None);
+        assert_eq!(loaded.io_gateway_url, None);
         assert!(loaded.headers.is_empty());
+        assert!(loaded.server_profiles.is_empty());
+        assert_eq!(loaded.appearance, TuiAppearance::default());
+        assert!(!loaded.desktop_notifications);
     }
 }

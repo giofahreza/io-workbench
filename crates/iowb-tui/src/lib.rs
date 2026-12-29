@@ -2,14 +2,18 @@ mod activity;
 mod api;
 mod app;
 mod config;
+mod gateway;
 mod headers;
 mod icons;
 mod input;
 mod markdown;
+mod sections;
 mod switcher;
+mod terminal;
 mod text;
 mod toolview;
 mod ui;
+mod workspace;
 mod ws;
 
 use std::{io::stdout, thread, time::Duration};
@@ -87,8 +91,7 @@ fn spawn_input_reader(tx: UnboundedSender<Msg>) {
                             MouseEventKind::ScrollDown => Msg::Wheel { up: false },
                             _ => continue,
                         },
-                        // A resize needs a redraw; a tick triggers one.
-                        Ok(Event::Resize(..)) => Msg::Tick,
+                        Ok(Event::Resize(cols, rows)) => Msg::Resize { cols, rows },
                         Ok(_) => continue,
                         Err(_) => return,
                     };
@@ -108,6 +111,11 @@ async fn event_loop(terminal: &mut DefaultTerminal, cli: Cli) -> anyhow::Result<
     let (tx, mut rx) = unbounded_channel::<Msg>();
     spawn_input_reader(tx.clone());
     let mut app = App::new(tx, config::load(), cli.server, true);
+    let area = terminal.size()?;
+    app.update(Msg::Resize {
+        cols: area.width,
+        rows: area.height,
+    });
     app.start();
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     while !app.quit {

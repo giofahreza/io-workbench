@@ -36,6 +36,25 @@ impl Input {
         self.cursor = self.text.len();
     }
 
+    /// Moves to the first character of a one-based line number.
+    pub fn goto_line(&mut self, line: usize) -> bool {
+        if line == 0 {
+            return false;
+        }
+        let mut starts = vec![0];
+        starts.extend(
+            self.text
+                .bytes()
+                .enumerate()
+                .filter_map(|(index, byte)| (byte == b'\n').then_some(index + 1)),
+        );
+        let Some(offset) = starts.get(line - 1).copied() else {
+            return false;
+        };
+        self.cursor = offset;
+        true
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;

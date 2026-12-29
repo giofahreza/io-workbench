@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use iowb_protocol::{
     ChatMessage, InteractionAction, InteractionFieldKind, InteractionRequest, InteractionStatus,
-    MessageRole,
+    MessageRole, TerminalPaneLayout, TerminalSplitDirection, TerminalWorkspaceTab,
 };
 use ratatui::{
     Frame,
@@ -16,9 +16,11 @@ use crate::{
     activity::{self, Part, Tool},
     app::{App, Chat, HeadersEditor, LoginForm, QueuedPromptInfo, Rewind, Screen},
     icons, markdown,
+    sections::Section,
     switcher::{Load, Row, Switcher},
     text::{truncate, wrap},
     toolview::{self, View},
+    workspace::{safe_json_text, workspace_items},
 };
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -34,7 +36,12 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 draw_headers_editor(frame, editor);
             }
         }
-        Screen::Chat => draw_chat(frame, app),
+        Screen::Chat if app.section == Section::Projects && app.projects_panel_open => {
+            draw_workspace(frame, app)
+        }
+        Screen::Chat if app.section == Section::Projects => draw_chat(frame, app),
+        Screen::Chat if app.section == Section::Terminal => draw_terminal(frame, app),
+        Screen::Chat => draw_workspace(frame, app),
     }
     if let Some(switcher) = &app.switcher {
         draw_switcher(frame, app, switcher);
@@ -42,6 +49,913 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if let Some(rewind) = &app.rewind {
         draw_rewind(frame, rewind);
     }
+    if app.help_open {
+        draw_help(frame, app);
+    }
+    if let Some(prompt) = &app.workspace_prompt {
+        draw_workspace_prompt(frame, prompt);
+    }
+    if let Some(confirm) = &app.workspace_confirm {
+        draw_workspace_confirm(frame, &confirm.label);
+    } else if let Some(confirm) = &app.gateway_confirm {
+        draw_workspace_confirm(frame, &confirm.label);
+    }
+}
+
+fn draw_terminal(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let [header_area, tabs_area, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let header = Line::from(vec![
+        Span::styled(
+            " Alt+2 Terminal ",
+            Style::new().bold().fg(Color::Black).bg(Color::Cyan),
+        ),
+        Span::raw("  Ctrl+Shift+F1 Help · Alt+1..7 Sections"),
+    ]);
+    frame.render_widget(Paragraph::new(header), header_area);
+
+    let tabs = app.terminal.all_tabs();
+    let tab_line = if tabs.is_empty() {
+        Line::from(" No terminal tabs · Ctrl+Shift+F2 create a tab ").dim()
+    } else {
+        let mut spans = Vec::new();
+        for (index, tab) in tabs.iter().enumerate() {
+            let active = index == app.terminal.selected_tab;
+            let text = format!(" {} {} ", index + 1, tab.title);
+            spans.push(if active {
+                Span::styled(text, Style::new().bold().fg(Color::Black).bg(Color::Yellow))
+            } else {
+                Span::styled(text, Style::new().dim())
+            });
+        }
+        Line::from(spans)
+    };
+    frame.render_widget(Paragraph::new(tab_line), tabs_area);
+
+    if app.terminal.loading && tabs.is_empty() {
+        frame.render_widget(Paragraph::new("Loading terminal workspace…"), body);
+    } else if let Some(error) = &app.terminal.error {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("Terminal request failed").bold().red(),
+                Line::from(error.clone()),
+            ])
+            .wrap(Wrap { trim: true }),
+            body,
+        );
+    } else if let Some(tab) = app.terminal.active_tab() {
+        draw_terminal_layout(frame, body, tab, app, &tab.layout);
+    } else {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("No saved terminal tabs").bold(),
+                Line::from(
+                    "Press Ctrl+Shift+F2 to create a tab. Its shell starts in the selected project's folder.",
+                ),
+                Line::from("Use Alt+1–Alt+7 to switch sections without losing this workspace."),
+            ])
+            .alignment(Alignment::Center)
+            .block(Block::bordered().title(" Terminal ")),
+            body,
+        );
+    }
+    let terminal_help = "Ctrl+Shift+Fn controls · Ctrl+Shift+F1 Help · Alt+1..7 Sections";
+    frame.render_widget(Paragraph::new(terminal_help).dim(), footer);
+
+    if let Some(prompt) = &app.terminal.prompt {
+        let prompt_area = centered(area, 72, 7);
+        frame.render_widget(Clear, prompt_area);
+        let inner = Block::bordered()
+            .title(format!(" {} ", prompt.label()))
+            .inner(prompt_area);
+        frame.render_widget(
+            Block::bordered().title(format!(" {} ", prompt.label())),
+            prompt_area,
+        );
+        frame.render_widget(
+            Paragraph::new(prompt.input.text())
+                .block(Block::bordered().title(" Value "))
+                .wrap(Wrap { trim: false }),
+            inner,
+        );
+        let layout = prompt.input.layout(inner.width.saturating_sub(2) as usize);
+        frame.set_cursor_position((inner.x + 1 + layout.cursor_col as u16, inner.y));
+    }
+}
+
+fn draw_terminal_layout(
+    frame: &mut Frame,
+    area: Rect,
+    tab: &TerminalWorkspaceTab,
+    app: &App,
+    layout: &TerminalPaneLayout,
+) {
+    match layout {
+        TerminalPaneLayout::Pane { pane_id } => {
+            let Some(pane) = tab.panes.iter().find(|pane| pane.id == *pane_id) else {
+                frame.render_widget(Paragraph::new("Pane metadata is missing").red(), area);
+                return;
+            };
+            let focused = app
+                .terminal
+                .active_pane()
+                .is_some_and(|active| active.id == pane.id);
+            let view = app.terminal.view(&pane.id);
+            let status = if view.is_some_and(|view| view.gap) {
+                "Needs attention · output gap"
+            } else if !app.ws_connected {
+                "Disconnected"
+            } else if view.is_some_and(|view| view.attach_pending) {
+                "Reconnecting"
+            } else if pane.running {
+                "Running"
+            } else {
+                "Stopped"
+            };
+            let pane_number = tab
+                .panes
+                .iter()
+                .position(|candidate| candidate.id == pane.id)
+                .map_or(1, |index| index + 1);
+            let cwd_label = std::path::Path::new(&pane.cwd)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| pane.cwd.clone());
+            let title = format!(
+                " P{pane_number} · {status} · {} ",
+                truncate(&cwd_label, area.width.saturating_sub(28) as usize),
+            );
+            let block = Block::bordered()
+                .title(truncate(&title, area.width as usize))
+                .border_style(if focused {
+                    Style::new().fg(Color::Cyan).bold()
+                } else {
+                    Style::default()
+                });
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if let Some(view) = view {
+                let screen = view.parser.screen();
+                let (rows, cols) = screen.size();
+                for row in 0..rows.get().min(inner.height) {
+                    for col in 0..cols.get().min(inner.width) {
+                        let Some(cell) = screen.cell(row, col) else {
+                            continue;
+                        };
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        let mut fg = terminal_color(cell.fgcolor());
+                        let mut bg = terminal_color(cell.bgcolor());
+                        if cell.inverse() {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        let mut style = Style::default().fg(fg).bg(bg);
+                        let mut modifiers = Modifier::empty();
+                        if cell.bold() {
+                            modifiers |= Modifier::BOLD;
+                        }
+                        if cell.dim() {
+                            modifiers |= Modifier::DIM;
+                        }
+                        if cell.italic() {
+                            modifiers |= Modifier::ITALIC;
+                        }
+                        if cell.underline() {
+                            modifiers |= Modifier::UNDERLINED;
+                        }
+                        style = style.add_modifier(modifiers);
+                        let text = if cell.contents().is_empty() {
+                            " "
+                        } else {
+                            cell.contents()
+                        };
+                        frame.buffer_mut().set_stringn(
+                            inner.x + col,
+                            inner.y + row,
+                            text,
+                            inner.width.saturating_sub(col) as usize,
+                            style,
+                        );
+                    }
+                }
+                if focused && !screen.hide_cursor() {
+                    let (row, col) = screen.cursor_position();
+                    if row < inner.height && col < inner.width {
+                        frame.set_cursor_position((inner.x + col, inner.y + row));
+                    }
+                }
+                if let Some(error) = &view.error {
+                    let line = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+                    frame.render_widget(
+                        Paragraph::new(truncate(error, line.width as usize)).red(),
+                        line,
+                    );
+                }
+            } else {
+                let message = if pane.running {
+                    "Attaching to terminal…"
+                } else {
+                    "Stopped · Ctrl+Shift+F8 restart"
+                };
+                frame.render_widget(Paragraph::new(message).dim(), inner);
+            }
+        }
+        TerminalPaneLayout::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            let percent = (ratio.clamp(0.15, 0.85) * 100.0).round() as u16;
+            let constraints = [
+                Constraint::Percentage(percent),
+                Constraint::Percentage(100 - percent),
+            ];
+            let areas = match direction {
+                TerminalSplitDirection::Vertical => {
+                    Layout::horizontal(constraints).areas::<2>(area)
+                }
+                TerminalSplitDirection::Horizontal => {
+                    Layout::vertical(constraints).areas::<2>(area)
+                }
+            };
+            draw_terminal_layout(frame, areas[0], tab, app, first);
+            draw_terminal_layout(frame, areas[1], tab, app, second);
+        }
+    }
+}
+
+fn terminal_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
+}
+
+fn draw_workspace(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(2),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let compact = app.appearance.compact_navigation || header.width < 128;
+    let unread = app
+        .workspace
+        .page(Section::Notifications)
+        .data
+        .as_ref()
+        .and_then(|data| data.get("unread"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let nav = Section::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, section)| {
+            let short = match section {
+                Section::Projects => "Proj",
+                Section::Terminal => "Term",
+                Section::Database => "DB",
+                Section::IoGateway => "Gateway",
+                Section::Settings => "Settings",
+                Section::Schedule => "Sched",
+                Section::Notifications => "Inbox",
+            };
+            let label = if compact {
+                if *section == Section::Notifications && unread > 0 {
+                    format!("{}{}({unread})", index + 1, short)
+                } else {
+                    format!("{}{short}", index + 1)
+                }
+            } else if *section == Section::Notifications && unread > 0 {
+                format!("{} {} ({unread})", section.shortcut(), section.title())
+            } else {
+                format!("{} {}", section.shortcut(), section.title())
+            };
+            if *section == app.section {
+                Span::styled(
+                    format!(" {label} "),
+                    Style::new()
+                        .bold()
+                        .fg(Color::Black)
+                        .bg(appearance_accent(app)),
+                )
+            } else {
+                Span::styled(format!(" {label} "), Style::new().dim())
+            }
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(Line::from(nav)), header);
+    let [list_area, detail_area] =
+        Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)]).areas(body);
+    let page = app.workspace.page(app.section);
+    let documentation_detail = app.section == Section::Settings
+        && page.detail_title.as_deref().is_some_and(|title| {
+            crate::workspace::documentation_topics()
+                .iter()
+                .any(|topic| topic.get("title").and_then(serde_json::Value::as_str) == Some(title))
+        });
+    let active_data = if documentation_detail || app.section == Section::IoGateway {
+        page.data.as_ref()
+    } else {
+        page.detail.as_ref().or(page.data.as_ref())
+    };
+    let rows = workspace_items(app.section, active_data);
+    let list_items = rows
+        .iter()
+        .map(|(title, detail)| {
+            let text = if detail.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}\n  {detail}")
+            };
+            ListItem::new(text)
+        })
+        .collect::<Vec<_>>();
+    let mut list_state = ListState::default();
+    if !list_items.is_empty() {
+        list_state.select(Some(page.selected.min(list_items.len() - 1)));
+    }
+    frame.render_stateful_widget(
+        List::new(list_items)
+            .highlight_style(
+                Style::new()
+                    .bold()
+                    .fg(Color::Black)
+                    .bg(appearance_accent(app)),
+            )
+            .block(Block::bordered().title(format!(" {} ", app.section.title()))),
+        list_area,
+        &mut list_state,
+    );
+    let detail = if page.loading {
+        vec![Line::from("Loading…")]
+    } else if let Some(error) = &page.error {
+        vec![
+            Line::from("Request failed").bold().red(),
+            Line::from(error.clone()),
+        ]
+    } else if let Some(data) = &page.detail {
+        let body = if page.detail_title.as_deref() == Some("New API key · copy now") {
+            data.get("apiKey")
+                .and_then(|key| key.get("api_key"))
+                .and_then(serde_json::Value::as_str)
+                .map(|key| {
+                    format!("Copy this key now. The server will not show it again.\n\n{key}")
+                })
+                .unwrap_or_else(|| safe_json_text(data))
+        } else if page.detail_title.as_deref() == Some("Row view") {
+            data.get("data")
+                .and_then(|table| table.get("rows"))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|rows| rows.get(page.selected))
+                .map(safe_json_text)
+                .unwrap_or_else(|| "No row is selected.".into())
+        } else if page.detail_title.as_deref() == Some("Query result")
+            || page
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("Table data"))
+        {
+            database_result_text(
+                data,
+                detail_area.width.saturating_sub(4) as usize,
+                page.selected,
+            )
+        } else if page
+            .detail_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("File ·"))
+        {
+            data.get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("This file has no UTF-8 text preview.")
+                .to_string()
+        } else if matches!(
+            page.detail_title.as_deref(),
+            Some("New API key · copy now" | "New IO-Gateway API key · copy now")
+        ) {
+            serde_json::to_string_pretty(data).unwrap_or_else(|_| "{}".into())
+        } else {
+            safe_json_text(data)
+        };
+        let mut lines = vec![Line::from(page.detail_title.as_deref().unwrap_or("Details")).bold()];
+        lines.extend(body.lines().map(|line| Line::from(line.to_string())));
+        lines
+    } else if let Some((title, summary)) = rows.get(page.selected) {
+        vec![
+            Line::from(title.clone()).bold(),
+            Line::from(summary.clone()),
+            Line::from(""),
+            Line::from(if app.section == Section::IoGateway {
+                "This request uses the separate IO-Gateway client and session."
+            } else {
+                "This list is connected to the Workbench API."
+            }),
+            Line::from("Use ↑/↓ to select · r to refresh · Alt+1–Alt+7 to switch."),
+        ]
+    } else if !page.loaded {
+        vec![Line::from("Loading section data…")]
+    } else if app.section == Section::IoGateway {
+        vec![
+            Line::from("IO-Gateway is a separate admin service.").bold(),
+            Line::from("Its session and credentials are not sent to Workbench."),
+            Line::from("Configure the service endpoint before connecting."),
+        ]
+    } else {
+        vec![
+            Line::from("Nothing here yet").bold(),
+            Line::from("No items were returned by the server."),
+            Line::from("Press r to refresh or F1 for shortcut help."),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(detail)
+            .wrap(Wrap { trim: true })
+            .scroll((page.detail_scroll.min(u16::MAX as usize) as u16, 0))
+            .block(Block::bordered().title(" Details ")),
+        detail_area,
+    );
+    let help = match app.section {
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("Files")) =>
+        {
+            "Enter open · / filter · n new · m move · c copy · e edit · u upload · v download · d delete"
+        }
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("File ·")) =>
+        {
+            "e edit · Ctrl+F replace · Ctrl+G go to line · Esc back"
+        }
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                == Some("Branches") =>
+        {
+            "c check out · n create and check out · e rename · d delete · r refresh"
+        }
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                == Some("Git status") =>
+        {
+            "s stage · u unstage · x discard · c commit · b branches · h history · T tags · S stashes · R remotes · o conflicts · O operation state · a Git operation"
+        }
+        Section::Projects => {
+            "Enter sessions · f files · g Git · n add · c clone · e rename · d remove · Ctrl+P chat"
+        }
+        Section::Database if page.detail_title.as_deref() == Some("Query result") => {
+            "PgUp/PgDn scroll results · q new query · Esc back"
+        }
+        Section::Database
+            if page
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("Table data")) =>
+        {
+            "Enter row · n add · e edit · d delete · f filter/sort · PgUp/PgDn page"
+        }
+        Section::Database => {
+            "Enter explorer · q SQL · n connection · t test/open table data · j jobs · e edit · d delete"
+        }
+        Section::IoGateway => {
+            "Enter inspect/action · n URL · l sign in · a API request · x sign out · r refresh"
+        }
+        Section::Settings => match app
+            .workspace
+            .page(Section::Settings)
+            .detail_title
+            .as_deref()
+        {
+            Some("Server status") => "p profiles · l local runtime · r refresh status",
+            Some("Server profiles") => "Enter switch · n add · e edit · d remove · p status",
+            Some("Local runtime") => "s start · x stop managed process · r status",
+            Some("Appearance · local TUI settings") => {
+                "a accent · c compact navigation · saved locally"
+            }
+            Some("Documentation") => "/ or e search · Enter read topic",
+            Some(title) if title.starts_with("Agent accounts") => {
+                "p cycle provider · e edit permissions/settings"
+            }
+            _ => "Enter page · e edit · r refresh",
+        },
+        Section::Schedule => "Enter runs · n new · e edit · Space pause · r run · d delete",
+        Section::Notifications => {
+            "Enter report/read · m read · R read-all · d delete · p desktop alerts"
+        }
+        Section::Terminal => "Ctrl+Shift+Fn controls · Ctrl+Shift+F1 help",
+    };
+    let footer_text = if footer.width < 112 {
+        if footer.width < 60 {
+            "↑↓ select · Enter · F1 help · Alt+1..7 · Esc".to_string()
+        } else {
+            "↑/↓ select · Enter open · F1 [?] help · Alt+1..7 switch · Esc back · Ctrl+Q quit"
+                .to_string()
+        }
+    } else {
+        format!("↑/↓ select · {help} · Esc back · F1 [?] Help · Ctrl+Q Quit")
+    };
+    frame.render_widget(Paragraph::new(footer_text).dim(), footer);
+}
+
+fn database_result_text(data: &serde_json::Value, width: usize, selected: usize) -> String {
+    let result = data
+        .get("result")
+        .or_else(|| data.get("data"))
+        .unwrap_or(data);
+    let Some(columns) = result.get("columns").and_then(serde_json::Value::as_array) else {
+        return safe_json_text(data);
+    };
+    let rows = result
+        .get("rows")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let names = columns
+        .iter()
+        .filter_map(|column| column.get("name").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return if rows.is_empty() {
+            "Query completed with no rows.".into()
+        } else {
+            format!(
+                "{} row(s) returned; no column metadata was provided.",
+                rows.len()
+            )
+        };
+    }
+
+    let reported_count = result
+        .get("totalRowCount")
+        .or_else(|| result.get("rowCount"))
+        .or_else(|| result.get("returnedRowCount"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(rows.len() as u64);
+    let mut output = vec![format!(
+        "{} shown · {} reported · {} ms",
+        rows.len(),
+        reported_count,
+        result
+            .get("durationMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    )];
+    if result
+        .get("resultTruncated")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        output.push("Result was truncated by the server.".into());
+    }
+
+    let width = width.max(12);
+    let cell_text = |row: &serde_json::Value, name: &str| {
+        row.get(name)
+            .map(|value| match value {
+                serde_json::Value::Null => "NULL".into(),
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| "∅".into())
+    };
+    if width < 50 || names.len() > width / 10 {
+        for (index, row) in rows.iter().enumerate() {
+            output.push(format!(
+                "{}Row {}{}",
+                if index == selected { "› " } else { "  " },
+                index + 1,
+                if index == selected {
+                    " · selected"
+                } else {
+                    ""
+                }
+            ));
+            for name in &names {
+                let entry = format!("  {name}: {}", cell_text(row, name));
+                output.extend(crate::text::wrap(&entry, width));
+            }
+        }
+    } else {
+        let separator = " │ ";
+        let total_separator_width = separator
+            .width()
+            .saturating_mul(names.len().saturating_sub(1));
+        let content_width = width.saturating_sub(2);
+        let cell_width = content_width
+            .saturating_sub(total_separator_width)
+            .checked_div(names.len())
+            .unwrap_or(1)
+            .max(1);
+        let header = names
+            .iter()
+            .map(|name| crate::text::truncate(name, cell_width))
+            .map(|name| {
+                format!(
+                    "{name}{}",
+                    " ".repeat(cell_width.saturating_sub(name.width()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(separator);
+        output.push(header);
+        output.push("─".repeat(width.min(cell_width * names.len() + total_separator_width)));
+        for (index, row) in rows.iter().enumerate() {
+            let values = names
+                .iter()
+                .map(|name| crate::text::truncate(&cell_text(row, name), cell_width))
+                .map(|value| {
+                    format!(
+                        "{value}{}",
+                        " ".repeat(cell_width.saturating_sub(value.width()))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(separator);
+            output.push(format!(
+                "{}{}",
+                if index == selected { "› " } else { "  " },
+                values
+            ));
+        }
+    }
+
+    if let Some(notices) = result.get("notices").and_then(serde_json::Value::as_array)
+        && !notices.is_empty()
+    {
+        output.push(String::new());
+        output.push("Notices".into());
+        output.extend(
+            notices
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string),
+        );
+    }
+    output.join("\n")
+}
+
+fn appearance_accent(app: &App) -> Color {
+    match app.appearance.accent.as_str() {
+        "blue" => Color::Blue,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "magenta" => Color::Magenta,
+        _ => Color::Cyan,
+    }
+}
+
+fn draw_workspace_prompt(frame: &mut Frame, prompt: &crate::app::WorkspacePrompt) {
+    let area = centered(frame.area(), 88, 14);
+    frame.render_widget(Clear, area);
+    let [help, input_area, footer] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(
+        Block::bordered()
+            .title(format!(" {} ", prompt.title))
+            .inner(area),
+    );
+    frame.render_widget(
+        Paragraph::new(prompt.help.clone())
+            .wrap(Wrap { trim: true })
+            .dim(),
+        help,
+    );
+    frame.render_widget(
+        Paragraph::new(prompt.input.text())
+            .block(Block::bordered().title(" Input "))
+            .wrap(Wrap { trim: false }),
+        input_area,
+    );
+    let layout = prompt
+        .input
+        .layout(input_area.width.saturating_sub(2) as usize);
+    frame.set_cursor_position((
+        input_area.x + 1 + layout.cursor_col as u16,
+        input_area.y + layout.cursor_row as u16,
+    ));
+    let footer_text = if prompt.title.starts_with("Edit ") {
+        "Enter save · Ctrl+J newline · Ctrl+F replace · Ctrl+G go to line · Esc cancel · F1 help"
+    } else {
+        "Enter submit · Ctrl+J newline · Ctrl+U clear · Esc cancel · F1 help"
+    };
+    frame.render_widget(Paragraph::new(footer_text).dim(), footer);
+    frame.render_widget(Block::bordered().title(format!(" {} ", prompt.title)), area);
+}
+
+fn draw_workspace_confirm(frame: &mut Frame, label: &str) {
+    let area = centered(frame.area(), 68, 7);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(label).bold(),
+            Line::from("This can’t be undone. Press y to continue, n or Esc to cancel."),
+        ])
+        .wrap(Wrap { trim: true })
+        .block(Block::bordered().title(" Confirm mutation ")),
+        area,
+    );
+}
+
+fn draw_help(frame: &mut Frame, app: &App) {
+    let area = centered(frame.area(), 78, 24);
+    frame.render_widget(Clear, area);
+    let mut lines = vec![
+        Line::from("Global navigation").bold(),
+        Line::from("Alt+1  Projects (Chat, Files, Git, project management)"),
+        Line::from("Alt+2  Terminal"),
+        Line::from("Alt+3  Database"),
+        Line::from("Alt+4  IO-Gateway"),
+        Line::from("Alt+5  Settings"),
+        Line::from("Alt+6  Schedule"),
+        Line::from("Alt+7  Notifications"),
+        Line::from(""),
+        Line::from(format!("{} section", app.section.title())).bold(),
+    ];
+    match app.section {
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("Files")) =>
+        {
+            lines.extend([
+                Line::from("Enter open folder/file · / filter names · n create"),
+                Line::from("m rename/move · c copy · e edit · u upload · v download · d delete"),
+                Line::from("r refresh this folder · Esc back to projects"),
+            ])
+        }
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("File ·")) =>
+        {
+            lines.extend([
+                Line::from("e edit the text file"),
+                Line::from("In the editor: Ctrl+F search/replace · Ctrl+G go to line"),
+                Line::from("Enter saves · Esc leaves the buffer without saving"),
+            ])
+        }
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                == Some("Branches") =>
+        {
+            lines.extend([
+                Line::from("↑/↓ select a local or remote branch"),
+                Line::from("c check out · n create and check out · e rename local · d delete local"),
+                Line::from("Remote checkout creates or switches to a local tracking branch."),
+                Line::from("r refresh · Esc back to projects"),
+            ])
+        }
+        Section::Projects
+            if app
+                .workspace
+                .page(Section::Projects)
+                .detail_title
+                .as_deref()
+                == Some("Git status") =>
+        {
+            lines.extend([
+                Line::from("s stage · u unstage · x discard selected file · c commit"),
+                Line::from("b branches · h history · T tags · S stashes · R remotes · o conflicts · O operation state"),
+                Line::from("a    Run any server Git route as a reviewed JSON request"),
+                Line::from("Enter inspect diff · r refresh status"),
+            ])
+        }
+        Section::Projects => lines.extend([
+            Line::from("Ctrl+K  Project and session switcher"),
+            Line::from("f      Browse Files · g open Git status"),
+            Line::from("n      Add project · c clone workspace · e rename · d remove"),
+            Line::from("Esc    Close menus · F1 / ? close this help"),
+            Line::from("Question marks remain ordinary chat text; F1 opens help here."),
+        ]),
+        Section::Database
+            if app
+                .workspace
+                .page(Section::Database)
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("Table data")) =>
+        {
+            lines.extend([
+                Line::from("↑/↓ select row · Enter inspect row · PgUp/PgDn or [/] page"),
+                Line::from("f filter/sort · n add · e edit · d delete · p paste rows"),
+                Line::from("x export · T transfer · r reload · Esc back to explorer"),
+                Line::from("In an editor: Ctrl+J newline · Enter submit · Esc cancel"),
+                Line::from("F1 opens help; `?` stays literal while an editor owns input."),
+            ])
+        }
+        Section::Database
+            if app
+                .workspace
+                .page(Section::Database)
+                .detail_title
+                .as_deref()
+                == Some("Row view") =>
+        {
+            lines.extend([
+                Line::from("PgUp/PgDn scroll the row details · Esc returns to table data"),
+                Line::from("F1 opens help; `?` stays literal while an editor owns input."),
+            ])
+        }
+        Section::Database => lines.extend([
+            Line::from("↑/↓ select · Enter explore connection/schema/table or open result"),
+            Line::from("n new connection · e edit · d delete · t test connection or open selected table data"),
+            Line::from("q SQL query · j transfer jobs · i import portable table"),
+            Line::from("a edit an advanced database API request · r refresh"),
+            Line::from("In the SQL editor: Ctrl+J newline · Enter run · Esc cancel"),
+            Line::from("F1 opens help; `?` stays literal while an editor owns input."),
+        ]),
+        Section::Terminal => lines.extend([
+            Line::from("Terminal controls use direct chords with no prefix. Bare shell keys pass through."),
+            Line::from("Ctrl+Shift+F2       Create tab · enter a name and working directory"),
+            Line::from("Ctrl+Shift+F3/F4    Next / previous tab"),
+            Line::from("Ctrl+Shift+F5/F6    Split side by side / top and bottom"),
+            Line::from("Ctrl+Shift+F7       Close focused pane (asks for confirmation)"),
+            Line::from("Ctrl+Shift+F8       Restart focused shell in its saved directory"),
+            Line::from("Ctrl+Shift+F9/F10   Rename tab / close tab (asks for confirmation)"),
+            Line::from("Ctrl+Shift+←/→      Focus previous / next pane"),
+            Line::from("Ctrl+Shift+↑/↓      Previous / next tab"),
+            Line::from("Ctrl+Shift+F12      Change focused pane working directory"),
+            Line::from("Ctrl+Shift+PgUp/PgDn or mouse wheel  Scroll terminal history"),
+            Line::from("Ctrl+Shift+F1 opens help. Bare F1–F12, `?`, Alt+D, and PgUp/PgDn go to the shell."),
+        ]),
+        Section::IoGateway => lines.extend([
+            Line::from("Enter  Open a dashboard endpoint or an editable management request"),
+            Line::from("n      Configure the gateway base URL (saved locally)"),
+            Line::from("l      Sign in with an OTP and optional admin API key"),
+            Line::from("a      Edit any same-host request; writes require confirmation"),
+            Line::from("Provider sign-in, credentials, routing, filtered usage, reset policies, and key/model actions are listed."),
+            Line::from("x      Clear the in-memory cookie and admin API key"),
+            Line::from("Gateway credentials stay separate from the Workbench bearer token."),
+        ]),
+        Section::Schedule => lines.extend([
+            Line::from("Enter  Open recent runs · Esc returns to schedule list"),
+            Line::from("n      Create schedule · e edit · Space pause/resume"),
+            Line::from("r      Run now after confirmation · d delete after confirmation"),
+            Line::from("a      Allow a blocked tool from the selected recent run"),
+        ]),
+        Section::Notifications => lines.extend([
+            Line::from("Enter  Open the report and mark it read"),
+            Line::from("m      Mark selected read · R mark all read · d delete"),
+            Line::from("p      Toggle OS desktop alerts when an adapter is available"),
+            Line::from("Inbox changes refresh live from the Workbench WebSocket."),
+        ]),
+        Section::Settings => lines.extend([
+            Line::from("Enter  Open a settings page · e edit its settings"),
+            Line::from("Server status: p saved profiles · l local runtime (loopback only)"),
+            Line::from("Profiles: Enter switch · n add · e edit · d remove"),
+            Line::from("Appearance: a change accent · c toggle compact navigation"),
+            Line::from("Agents: p cycle provider · e edit provider settings"),
+            Line::from("Documentation: / or e search · Enter read a topic"),
+        ]),
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .scroll((app.help_scroll, 0))
+            .block(Block::bordered().title(" ? Shortcuts · ↑↓/PgUpDn scroll · Esc/F1 ")),
+        area,
+    );
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -1035,9 +1949,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Some((text, _)) => Line::from(truncate(text, room)).yellow(),
         None => {
             let hints = if app.chat.running {
-                "Esc stop · Ctrl+O tools · Ctrl+K chats · PgUp/PgDn scroll"
+                "F1 [?] Help · Alt+1..7 Sections · Esc stop · Ctrl+O tools · Ctrl+K chats"
             } else {
-                "Esc Esc rewind · Ctrl+O tools · Ctrl+K chats · PgUp/PgDn scroll"
+                "F1 [?] Help · Alt+1..7 Sections · Esc Esc rewind · Ctrl+O tools · Ctrl+K chats"
             };
             Line::from(truncate(hints, room)).dim()
         }
@@ -1246,7 +2160,8 @@ mod tests {
     use chrono::Duration;
     use iowb_protocol::{
         InteractionKind, InteractionRequest, ProjectSessionsPage, ProjectSummary, Provider,
-        SessionSummary, WsServerEvent,
+        SessionSummary, TerminalWorkspacePane, TerminalWorkspaceResponse, TerminalWorkspaceTab,
+        WsServerEvent,
     };
     use ratatui::{
         Terminal,
@@ -1293,6 +2208,215 @@ mod tests {
             Some("http://127.0.0.1:8100".into()),
             false,
         )
+    }
+
+    #[test]
+    fn workspace_lists_are_keyboard_readable_at_narrow_and_normal_widths() {
+        let mut app = open_chat();
+        app.section = Section::Database;
+        app.workspace.page_mut(Section::Database).loaded = true;
+        app.workspace.page_mut(Section::Database).data = Some(serde_json::json!({
+            "connections": [{
+                "id": 9,
+                "name": "fixture-db",
+                "type": "sqlite",
+                "filePath": "/tmp/workbench fixture.sqlite",
+                "hasPassword": true
+            }]
+        }));
+        for (width, height) in [(36, 12), (80, 24), (120, 40)] {
+            let screen = render(&app, width, height);
+            assert!(screen.contains("fixture-db"), "{width}x{height}: {screen}");
+            assert!(screen.contains("sqlite"), "{width}x{height}: {screen}");
+            assert!(
+                screen
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "workspace content overflows {width} columns: {screen}"
+            );
+            assert!(
+                !screen.contains("password"),
+                "connection secret metadata leaked"
+            );
+        }
+    }
+
+    #[test]
+    fn gateway_dashboard_catalog_stays_visible_when_a_response_is_open() {
+        let mut app = open_chat();
+        app.section = Section::IoGateway;
+        let page = app.workspace.page_mut(Section::IoGateway);
+        page.loaded = true;
+        page.data = Some(serde_json::json!({
+            "items": [
+                {"name": "Usage overview", "path": "/usage/mobile.json"},
+                {"name": "Filtered usage", "path": "/usage/filter-summary.json"}
+            ]
+        }));
+        page.detail_title = Some("Usage overview".into());
+        page.detail = Some(serde_json::json!({"total_requests": 1234}));
+
+        let screen = render(&app, 100, 24);
+        assert!(screen.contains("Usage overview"), "{screen}");
+        assert!(screen.contains("Filtered usage"), "{screen}");
+        assert!(screen.contains("1234"), "{screen}");
+    }
+
+    #[test]
+    fn database_query_results_render_as_rows_at_wide_and_narrow_sizes() {
+        let mut app = app();
+        app.screen = Screen::Chat;
+        app.section = Section::Database;
+        let page = app.workspace.page_mut(Section::Database);
+        page.loaded = true;
+        page.detail_title = Some("Query result".into());
+        page.detail = Some(serde_json::json!({
+            "result": {
+                "rowCount": 2,
+                "returnedRowCount": 2,
+                "durationMs": 3,
+                "columns": [{"name":"id"}, {"name":"label"}],
+                "rows": [{"id":1,"label":"alpha"}, {"id":2,"label":"beta"}]
+            }
+        }));
+        for (width, height) in [(36, 12), (80, 24), (120, 40)] {
+            let screen = render(&app, width, height);
+            assert!(screen.contains("alpha"), "{width}x{height}: {screen}");
+            if width >= 80 {
+                assert!(screen.contains("beta"), "{width}x{height}: {screen}");
+            }
+            assert!(!screen.contains("\"columns\""), "{screen}");
+            assert!(
+                screen
+                    .lines()
+                    .all(|line| line.chars().count() <= width as usize),
+                "database result overflows {width} columns: {screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn database_help_lists_connection_and_table_shortcuts_for_the_current_view() {
+        let mut app = app();
+        app.screen = Screen::Chat;
+        app.section = Section::Database;
+        app.help_open = true;
+
+        let connections = render(&app, 80, 24);
+        assert!(connections.contains("n new connection"), "{connections}");
+        assert!(connections.contains("q SQL query"), "{connections}");
+        assert!(connections.contains("j transfer jobs"), "{connections}");
+
+        app.workspace.page_mut(Section::Database).detail_title =
+            Some("Table data · fixture.items".into());
+        let table = render(&app, 80, 24);
+        assert!(table.contains("f filter/sort"), "{table}");
+        assert!(table.contains("p paste rows"), "{table}");
+        assert!(table.contains("T transfer"), "{table}");
+        assert!(!table.contains("n new connection"), "{table}");
+    }
+
+    #[test]
+    fn git_help_lists_branch_actions_and_operation_state_shortcut() {
+        let mut app = app();
+        app.screen = Screen::Chat;
+        app.section = Section::Projects;
+        app.help_open = true;
+        app.workspace.page_mut(Section::Projects).detail_title = Some("Branches".into());
+
+        let branches = render(&app, 80, 24);
+        assert!(branches.contains("c check out"), "{branches}");
+        assert!(branches.contains("n create and check out"), "{branches}");
+        assert!(branches.contains("e rename local"), "{branches}");
+
+        app.workspace.page_mut(Section::Projects).detail_title = Some("Git status".into());
+        let status = render(&app, 80, 24);
+        assert!(
+            status.contains("O   ") || status.contains("· O"),
+            "{status}"
+        );
+        assert!(status.contains("operation state"), "{status}");
+    }
+
+    #[test]
+    fn narrow_help_overlay_can_scroll_to_terminal_shortcuts() {
+        let mut app = app();
+        app.screen = Screen::Chat;
+        app.section = Section::Terminal;
+        app.help_open = true;
+
+        let top = render(&app, 50, 16);
+        assert!(top.contains("Global navigation"), "{top}");
+        assert!(!top.contains("F1 opens or closes help"), "{top}");
+
+        app.help_scroll = 17;
+        let bottom = render(&app, 50, 16);
+        assert!(bottom.contains("Ctrl+Shift+F1 opens help"), "{bottom}");
+    }
+
+    #[test]
+    fn terminal_pane_header_shows_a_short_name_and_status_instead_of_runtime_ids() {
+        let mut app = app();
+        app.screen = Screen::Chat;
+        app.section = Section::Terminal;
+        app.ws_connected = true;
+        app.terminal.workspace = Some(TerminalWorkspaceResponse {
+            revision: 1,
+            tabs: vec![TerminalWorkspaceTab {
+                id: "tab-runtime-id".into(),
+                title: "fixture".into(),
+                order: 0,
+                layout: TerminalPaneLayout::Pane {
+                    pane_id: "pane-runtime-id".into(),
+                },
+                panes: vec![TerminalWorkspacePane {
+                    id: "pane-runtime-id".into(),
+                    cwd: "/tmp/work/demo".into(),
+                    cols: 80,
+                    rows: 24,
+                    process_id: None,
+                    running: false,
+                }],
+            }],
+        });
+        let screen = render(&app, 80, 24);
+        assert!(screen.contains("P1 · Stopped · demo"), "{screen}");
+        assert!(!screen.contains("pane-runtime-id"), "{screen}");
+    }
+
+    #[test]
+    fn compact_navigation_keeps_all_seven_sections_visible_with_unread_count() {
+        let mut app = open_chat();
+        app.section = Section::Settings;
+        app.workspace.page_mut(Section::Notifications).data =
+            Some(serde_json::json!({"notifications":[],"unread":2}));
+        let screen = render(&app, 80, 16);
+        for label in [
+            "1Proj",
+            "2Term",
+            "3DB",
+            "4Gateway",
+            "5Settings",
+            "6Sched",
+            "7Inbox(2)",
+        ] {
+            assert!(screen.contains(label), "missing {label} from:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn a_new_workbench_api_key_is_shown_once_without_unmasking_other_fields() {
+        let mut app = open_chat();
+        app.section = Section::Settings;
+        let page = app.workspace.page_mut(Section::Settings);
+        page.detail_title = Some("New API key · copy now".into());
+        page.detail = Some(serde_json::json!({
+            "apiKey": {"api_key":"iowb_key_fixture_once","keyName":"fixture"},
+            "privateCredential":"must-not-be-shown"
+        }));
+        let screen = render(&app, 80, 20);
+        assert!(screen.contains("iowb_key_fixture_once"), "{screen}");
+        assert!(!screen.contains("must-not-be-shown"), "{screen}");
     }
 
     fn message(id: &str, role: MessageRole, content: &str) -> ChatMessage {
@@ -1836,6 +2960,7 @@ mod tests {
     fn the_footer_and_the_prompt_box_say_which_keys_do_what() {
         let mut app = open_chat();
         let idle = render(&app, 100, 14);
+        assert!(idle.contains("F1 [?] Help") && idle.contains("Alt+1..7 Sections"));
         assert!(idle.contains("Enter send · Alt+Enter newline"));
         assert!(idle.contains("Esc Esc rewind") && idle.contains("Ctrl+O tools"));
         assert!(idle.contains("Write a message…"));

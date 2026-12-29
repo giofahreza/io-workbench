@@ -193,7 +193,7 @@ impl App {
                     self.send_ws(WsClientCommand::Subscribe {
                         topics: vec!["sessions".into()],
                         chat_session_ids: Some(vec![session.id]),
-                        process_ids: Vec::new(),
+                        process_ids: None,
                     });
                     self.notify("Fresh chat. Previous history is unchanged.");
                 }

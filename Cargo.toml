@@ -41,7 +41,7 @@ libc = "0.2"
 mime_guess = "2"
 notify = "8"
 portable-pty = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart"] }
 rusqlite = { version = "0.31", features = ["bundled", "chrono", "serde_json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -57,6 +57,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 toml = "0.8"
 tower-http = { version = "0.6", features = ["compression-full", "cors", "trace"] }
 unicode-width = "0.2"
+vt100 = "0.18"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -1,24 +1,31 @@
 use std::cell::Cell;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use iowb_protocol::{
-    ChatCommandAction, ChatMessage, ForkSessionResponse, InteractionAction, InteractionRequest,
+    ChatCommandAction, ChatMessage, DatabaseConnectionInput, DatabaseQueryRequest,
+    DatabaseTransferRequest, ForkSessionResponse, InteractionAction, InteractionRequest,
     InteractionStatus, MessageRole, MessagesResponse, ProjectSessionsPage, ProjectSummary,
     QueueSessionPromptRequest, ResolveInteractionRequest, SessionRuntimeStatus,
     SessionSnapshotResponse, SessionSummary, SteerSessionPromptRequest, WsClientCommand,
     WsServerEvent,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use reqwest::Method;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     api::{
         Api, ApiError, DEFAULT_SERVER_URL, MESSAGES_PAGE_SIZE, PinnedSession, normalize_base_url,
     },
-    config::{self, Config},
+    config::{self, Config, ServerProfile, TuiAppearance},
+    gateway::{GatewayApi, GatewayError, GatewayReply},
     headers::{self, CLOUDFLARE_ACCESS, Header},
     input::Input,
+    sections::Section,
     switcher::{Load, ProjectNode, Row, Switcher},
+    terminal::{TerminalPrompt, TerminalPromptKind, TerminalUi},
+    workspace::{WorkspaceState, initial_route, workspace_items},
     ws,
 };
 
@@ -39,6 +46,10 @@ pub enum Msg {
         up: bool,
     },
     Tick,
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     Ws(WsServerEvent),
     WsConnection {
         connected: bool,
@@ -80,6 +91,153 @@ pub enum Msg {
         scope: String,
         result: Result<Vec<String>, ApiError>,
     },
+    WorkspaceData {
+        section: Section,
+        generation: u64,
+        result: Result<serde_json::Value, ApiError>,
+    },
+    WorkspaceAction {
+        section: Section,
+        effect: WorkspaceActionEffect,
+        result: Result<serde_json::Value, ApiError>,
+    },
+    GatewayAction {
+        effect: GatewayEffect,
+        result: Result<GatewayReply, GatewayError>,
+    },
+    GatewayLogin {
+        admin_api_key: Option<String>,
+        result: Result<GatewayReply, GatewayError>,
+    },
+    FileTransfer(Result<String, String>),
+    DatabaseImportReady {
+        connection_id: i64,
+        scope: serde_json::Value,
+        result: Result<serde_json::Value, String>,
+    },
+    TerminalWorkspace(Result<iowb_protocol::TerminalWorkspaceResponse, ApiError>),
+    TerminalSnapshot {
+        pane_id: String,
+        result: Result<iowb_protocol::TerminalSnapshotResponse, ApiError>,
+    },
+    TerminalPaneResized {
+        pane_id: String,
+        result: Result<serde_json::Value, ApiError>,
+    },
+    LocalRuntimeProbe {
+        server_url: String,
+        result: Result<String, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkspaceActionEffect {
+    Refresh,
+    ReloadGit,
+    ReloadDatabaseTable,
+    Detail(String),
+    ReloadFiles,
+    ReloadSettings { endpoint: String, title: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum GatewayEffect {
+    Status { generation: u64 },
+    Detail { title: String, generation: u64 },
+}
+
+#[derive(Debug, Clone)]
+enum WorkspacePromptKind {
+    JsonRequest {
+        method: Method,
+        segments: Vec<String>,
+        query: Vec<(String, String)>,
+        effect: WorkspaceActionEffect,
+    },
+    Sql {
+        connection_id: i64,
+    },
+    WriteFile {
+        project_ref: String,
+        path: String,
+    },
+    GitCommit {
+        project_ref: String,
+        files: Vec<String>,
+        expected_head: String,
+        expected_target_ref: String,
+        expected_index_tree: String,
+    },
+    GatewayConfigure,
+    GatewayLogin,
+    GatewayRequest,
+    ProjectFileSearch,
+    ProjectFileUpload {
+        project_ref: String,
+        target_path: String,
+    },
+    ProjectFileDownload {
+        project_ref: String,
+        source_path: String,
+    },
+    GitApiRequest,
+    GitBranchCreate {
+        project_ref: String,
+    },
+    GitBranchRename {
+        project_ref: String,
+        old_branch: String,
+    },
+    DatabaseTableOptions,
+    DatabasePaste,
+    DatabaseApiRequest,
+    DatabaseExport {
+        connection_id: i64,
+        scope: serde_json::Value,
+    },
+    DatabaseImport {
+        connection_id: i64,
+        scope: serde_json::Value,
+    },
+    DocumentationSearch,
+    ServerProfileCreate,
+    ServerProfileEdit {
+        original_url: String,
+    },
+    EditorReplace {
+        original: Box<WorkspacePrompt>,
+    },
+    EditorGotoLine {
+        original: Box<WorkspacePrompt>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct GatewayConfirm {
+    pub label: String,
+    method: Method,
+    path: String,
+    query: Vec<(String, String)>,
+    body: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspacePrompt {
+    pub title: String,
+    pub help: String,
+    pub input: Input,
+    kind: WorkspacePromptKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceConfirm {
+    pub label: String,
+    section: Section,
+    method: Method,
+    segments: Vec<String>,
+    query: Vec<(String, String)>,
+    body: Option<serde_json::Value>,
+    effect: WorkspaceActionEffect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +480,20 @@ const ESC_TICKS: usize = 8;
 pub struct App {
     pub command_ui: CommandUi,
     pub screen: Screen,
+    pub section: Section,
+    pub help_open: bool,
+    pub help_scroll: u16,
+    /// True while the active feature editor owns printable input. `?` stays
+    /// literal in these fields; F1 always remains available for help.
+    pub section_text_focus: bool,
+    pub appearance: TuiAppearance,
+    pub workspace: WorkspaceState,
+    pub terminal: TerminalUi,
+    terminal_size: (u16, u16),
+    pub projects_panel_open: bool,
+    pub workspace_prompt: Option<WorkspacePrompt>,
+    pub workspace_confirm: Option<WorkspaceConfirm>,
+    pub gateway_confirm: Option<GatewayConfirm>,
     pub login: LoginForm,
     pub chat: Chat,
     pub interactions: Vec<TuiInteraction>,
@@ -343,12 +515,20 @@ pub struct App {
     pub quit: bool,
     api: Api,
     config: Config,
+    gateway_cookie: Option<String>,
+    gateway_admin_api_key: Option<String>,
     tx: UnboundedSender<Msg>,
     pub(crate) ws: Option<UnboundedSender<WsClientCommand>>,
     ws_dropped: bool,
     pending_server: Option<String>,
     esc_armed: Option<(EscIntent, usize)>,
     save_config: bool,
+    local_runtime_child: Option<std::process::Child>,
+    local_runtime_status: Option<String>,
+    notifications_initialized: bool,
+    notified_notification_ids: std::collections::HashSet<String>,
+    settings_agent_provider: String,
+    settings_document_query: String,
 }
 
 /// Edits `buffer` for printable keys, Backspace, Ctrl+U (clear line) and Ctrl+W
@@ -375,10 +555,224 @@ fn edit(buffer: &mut String, key: &KeyEvent) -> bool {
     true
 }
 
+fn terminal_key_bytes(key: KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let bytes = match key.code {
+        KeyCode::Char(ch) if ctrl => {
+            let ch = ch.to_ascii_lowercase();
+            match ch {
+                '@' | ' ' | '2' => vec![0],
+                'a'..='z' => vec![ch as u8 - b'a' + 1],
+                '[' | '3' => vec![0x1b],
+                '\\' | '4' => vec![0x1c],
+                ']' | '5' => vec![0x1d],
+                '^' | '6' => vec![0x1e],
+                '_' | '7' => vec![0x1f],
+                '?' | '8' => vec![0x7f],
+                _ => return None,
+            }
+        }
+        KeyCode::Char(ch) => ch.to_string().into_bytes(),
+        KeyCode::Enter => vec![b'\r'],
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Tab => vec![b'\t'],
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up if application_cursor => b"\x1bOA".to_vec(),
+        KeyCode::Down if application_cursor => b"\x1bOB".to_vec(),
+        KeyCode::Right if application_cursor => b"\x1bOC".to_vec(),
+        KeyCode::Left if application_cursor => b"\x1bOD".to_vec(),
+        KeyCode::Up => b"\x1b[A".to_vec(),
+        KeyCode::Down => b"\x1b[B".to_vec(),
+        KeyCode::Right => b"\x1b[C".to_vec(),
+        KeyCode::Left => b"\x1b[D".to_vec(),
+        KeyCode::Home => b"\x1b[H".to_vec(),
+        KeyCode::End => b"\x1b[F".to_vec(),
+        KeyCode::Insert => b"\x1b[2~".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::PageUp => b"\x1b[5~".to_vec(),
+        KeyCode::PageDown => b"\x1b[6~".to_vec(),
+        KeyCode::F(1) => b"\x1b[11~".to_vec(),
+        KeyCode::F(2) => b"\x1b[12~".to_vec(),
+        KeyCode::F(3) => b"\x1b[13~".to_vec(),
+        KeyCode::F(4) => b"\x1b[14~".to_vec(),
+        KeyCode::F(5) => b"\x1b[15~".to_vec(),
+        KeyCode::F(6) => b"\x1b[17~".to_vec(),
+        KeyCode::F(7) => b"\x1b[18~".to_vec(),
+        KeyCode::F(8) => b"\x1b[19~".to_vec(),
+        KeyCode::F(9) => b"\x1b[20~".to_vec(),
+        KeyCode::F(10) => b"\x1b[21~".to_vec(),
+        KeyCode::F(11) => b"\x1b[23~".to_vec(),
+        KeyCode::F(12) => b"\x1b[24~".to_vec(),
+        _ => return None,
+    };
+    if alt && !ctrl {
+        let mut prefixed = vec![0x1b];
+        prefixed.extend(bytes);
+        Some(prefixed)
+    } else {
+        Some(bytes)
+    }
+}
+
+fn profile_name(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.trim_matches(['[', ']']).to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Workbench server".into())
+}
+
+fn valid_server_profile_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn is_loopback_server_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+fn local_server_bind(value: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(value).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.path().trim_matches('/').is_empty()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    let host = if host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        let address = host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .ok()?;
+        if !address.is_loopback() {
+            return None;
+        }
+        address.to_string()
+    };
+    Some((host, url.port_or_known_default()?))
+}
+
+fn server_executable_path() -> Option<std::path::PathBuf> {
+    let executable_name = if cfg!(windows) {
+        "io-workbench.exe"
+    } else {
+        "io-workbench"
+    };
+    if let Some(path) = std::env::var_os("IO_WORKBENCH_SERVER_BIN")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    if let Some(sibling) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.join(executable_name)))
+        .filter(|path| path.is_file())
+    {
+        return Some(sibling);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|directory| directory.join(executable_name))
+        .find(|path| path.is_file())
+}
+
+fn desktop_notifications_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        return command_in_path("notify-send");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return command_in_path("osascript");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+fn command_in_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .any(|directory| directory.join(name).is_file())
+}
+
+fn send_desktop_notification(title: String, summary: String) {
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = tokio::process::Command::new("notify-send");
+        command.arg(title).arg(summary);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let escape = |value: &str| {
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', " ")
+        };
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            escape(&summary),
+            escape(&title)
+        );
+        let mut command = tokio::process::Command::new("osascript");
+        command.arg("-e").arg(script);
+        command
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (title, summary);
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        tokio::spawn(async move {
+            let _ = command.status().await;
+        });
+    }
+}
+
 impl App {
     pub fn new(
         tx: UnboundedSender<Msg>,
-        config: Config,
+        mut config: Config,
         server_override: Option<String>,
         save_config: bool,
     ) -> Self {
@@ -389,19 +783,79 @@ impl App {
             .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
         // A saved token and its headers belong to the server they were set up for;
         // sending them to another address would hand that server the secrets.
+        let current_profile = config
+            .server_profiles
+            .iter()
+            .find(|profile| normalize_base_url(&profile.url) == server)
+            .cloned();
         let saved_here = config.server_url.as_deref() == Some(server.as_str());
-        let token = config.token.clone().filter(|_| saved_here);
+        let token = if saved_here {
+            config.token.clone()
+        } else {
+            current_profile
+                .as_ref()
+                .and_then(|profile| profile.token.clone())
+        };
         let headers = if saved_here {
             config.headers.clone()
         } else {
-            Vec::new()
+            current_profile
+                .as_ref()
+                .map(|profile| profile.headers.clone())
+                .unwrap_or_default()
         };
+        if !saved_here && current_profile.is_some() {
+            config.server_url = Some(server.clone());
+            config.token = token.clone();
+            config.headers = headers.clone();
+            config.last_session_id = current_profile
+                .as_ref()
+                .and_then(|profile| profile.last_session_id.clone());
+        }
+        let username = current_profile
+            .as_ref()
+            .map(|profile| profile.username.clone())
+            .unwrap_or_default();
+        if !config
+            .server_profiles
+            .iter()
+            .any(|profile| normalize_base_url(&profile.url) == server)
+        {
+            config.server_profiles.push(ServerProfile {
+                name: profile_name(&server),
+                url: server.clone(),
+                username: username.clone(),
+                token: if saved_here {
+                    config.token.clone()
+                } else {
+                    None
+                },
+                headers: headers.clone(),
+                last_session_id: if saved_here {
+                    config.last_session_id.clone()
+                } else {
+                    None
+                },
+            });
+        }
         Self {
             command_ui: CommandUi::default(),
             screen: Screen::Login,
+            section: Section::Projects,
+            help_open: false,
+            help_scroll: 0,
+            section_text_focus: false,
+            appearance: config.appearance.clone(),
+            workspace: WorkspaceState::default(),
+            terminal: TerminalUi::default(),
+            terminal_size: (80, 24),
+            projects_panel_open: false,
+            workspace_prompt: None,
+            workspace_confirm: None,
+            gateway_confirm: None,
             login: LoginForm {
                 server: server.clone(),
-                username: String::new(),
+                username,
                 password: String::new(),
                 focus: 1,
                 headers: headers.clone(),
@@ -430,12 +884,20 @@ impl App {
             quit: false,
             api: Api::new(&server, token, headers),
             config,
+            gateway_cookie: None,
+            gateway_admin_api_key: None,
             tx,
             ws: None,
             ws_dropped: false,
             pending_server: None,
             esc_armed: None,
             save_config,
+            local_runtime_child: None,
+            local_runtime_status: None,
+            notifications_initialized: false,
+            notified_notification_ids: std::collections::HashSet::new(),
+            settings_agent_provider: "claude".into(),
+            settings_document_query: String::new(),
         }
     }
 
@@ -464,6 +926,7 @@ impl App {
             Msg::Tick => {
                 self.tick = self.tick.wrapping_add(1);
                 self.maybe_load_commands();
+                self.check_local_runtime_child();
                 if let Some((_, ticks)) = &mut self.notice {
                     *ticks = ticks.saturating_sub(1);
                     if *ticks == 0 {
@@ -563,6 +1026,120 @@ impl App {
                     }
                 }
             }
+            Msg::WorkspaceData {
+                section,
+                generation,
+                result,
+            } => self.on_workspace_data(section, generation, result),
+            Msg::WorkspaceAction {
+                section,
+                effect,
+                result,
+            } => self.on_workspace_action(section, effect, result),
+            Msg::GatewayAction { effect, result } => self.on_gateway_action(effect, result),
+            Msg::GatewayLogin {
+                admin_api_key,
+                result,
+            } => match result {
+                Ok(reply) => {
+                    if let Some(cookie) = reply.cookie {
+                        self.gateway_cookie = Some(cookie);
+                    }
+                    self.gateway_admin_api_key = admin_api_key;
+                    self.notify("IO-Gateway admin session started.");
+                    self.load_gateway();
+                }
+                Err(error) => {
+                    let page = self.workspace.page_mut(Section::IoGateway);
+                    page.loading = false;
+                    page.error = Some(error.message.clone());
+                    self.notify(error.message);
+                }
+            },
+            Msg::FileTransfer(result) => match result {
+                Ok(message) => {
+                    self.notify(message);
+                    if self.section == Section::Projects {
+                        self.project_files_action(None);
+                    }
+                }
+                Err(error) => self.notify(error),
+            },
+            Msg::DatabaseImportReady {
+                connection_id,
+                scope,
+                result,
+            } => match result {
+                Err(error) => self.notify(error),
+                Ok(payload) => {
+                    let body = serde_json::json!({
+                        "payload": payload.clone(),
+                        "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+                        "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+                        "tableName": payload.get("table").and_then(|table| table.get("name")).cloned().unwrap_or(serde_json::Value::Null),
+                    });
+                    let target = body
+                        .get("tableName")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("the imported table");
+                    self.workspace_confirm = Some(WorkspaceConfirm {
+                        label: format!(
+                            "Import portable data into {target}? The server refuses to overwrite an existing table."
+                        ),
+                        section: Section::Database,
+                        method: Method::POST,
+                        segments: vec![
+                            "api".into(),
+                            "database".into(),
+                            "connections".into(),
+                            connection_id.to_string(),
+                            "import".into(),
+                            "portable".into(),
+                        ],
+                        query: Vec::new(),
+                        body: Some(body),
+                        effect: WorkspaceActionEffect::Refresh,
+                    });
+                }
+            },
+            Msg::TerminalWorkspace(result) => self.on_terminal_workspace(result),
+            Msg::TerminalSnapshot { pane_id, result } => {
+                if let Err(error) = &result
+                    && error.unauthorized()
+                {
+                    return self.session_expired();
+                }
+                match result {
+                    Ok(snapshot) => self.terminal.apply_snapshot(&pane_id, &snapshot),
+                    Err(error) => {
+                        if let Some(view) = self.terminal.view_mut(&pane_id) {
+                            view.attach_pending = false;
+                            view.gap = true;
+                            view.error = Some(error.message);
+                        }
+                    }
+                }
+            }
+            Msg::Resize { cols, rows } => self.on_terminal_resize(cols, rows),
+            Msg::TerminalPaneResized { pane_id, result } => match result {
+                Ok(_) => {}
+                Err(error) if error.unauthorized() => self.session_expired(),
+                Err(error) => {
+                    if let Some(view) = self.terminal.view_mut(&pane_id) {
+                        view.error = Some(format!("Terminal resize failed: {}", error.message));
+                    }
+                }
+            },
+            Msg::LocalRuntimeProbe { server_url, result } => {
+                if normalize_base_url(self.api.base()) != server_url {
+                    return;
+                }
+                self.local_runtime_status = Some(match result {
+                    Ok(status) => status,
+                    Err(error) => error,
+                });
+                self.refresh_local_runtime_detail();
+            }
         }
     }
 
@@ -592,6 +1169,13 @@ impl App {
 
     fn sign_out(&mut self, message: &str, is_error: bool) {
         self.command_ui = CommandUi::default();
+        if let Some(profile) =
+            self.config.server_profiles.iter_mut().find(|profile| {
+                normalize_base_url(&profile.url) == normalize_base_url(self.api.base())
+            })
+        {
+            profile.token = None;
+        }
         self.config.token = None;
         self.config.last_session_id = None;
         self.persist();
@@ -628,11 +1212,23 @@ impl App {
             self.login.error = Some("Enter a username and a password.".into());
             return;
         }
+        let profile_headers = self
+            .config
+            .server_profiles
+            .iter()
+            .find(|profile| normalize_base_url(&profile.url) == server)
+            .map(|profile| profile.headers.clone());
+        let headers = if server == normalize_base_url(self.api.base()) {
+            self.login.headers.clone()
+        } else {
+            profile_headers.unwrap_or_default()
+        };
+        self.login.headers = headers.clone();
         self.login.busy = true;
         self.login.error = None;
         self.login.status = Some("Signing in…".into());
         self.pending_server = Some(server.clone());
-        let (tx, headers) = (self.tx.clone(), self.login.headers.clone());
+        let tx = self.tx.clone();
         tokio::spawn(async move {
             let api = Api::new(&server, None, headers);
             let result = async {
@@ -661,11 +1257,44 @@ impl App {
                     .pending_server
                     .take()
                     .unwrap_or_else(|| self.api.base().to_string());
+                if normalize_base_url(self.api.base()) != normalize_base_url(&server) {
+                    self.config.last_session_id = self
+                        .config
+                        .server_profiles
+                        .iter()
+                        .find(|profile| {
+                            normalize_base_url(&profile.url) == normalize_base_url(&server)
+                        })
+                        .and_then(|profile| profile.last_session_id.clone());
+                }
                 let headers = self.login.headers.clone();
                 self.api = Api::new(&server, token.clone(), headers.clone());
                 self.config.server_url = Some(server);
                 self.config.headers = headers;
                 self.config.token = token;
+                let server_url = self
+                    .config
+                    .server_url
+                    .clone()
+                    .unwrap_or_else(|| self.api.base().to_string());
+                if let Some(profile) = self.config.server_profiles.iter_mut().find(|profile| {
+                    normalize_base_url(&profile.url) == normalize_base_url(&server_url)
+                }) {
+                    profile.name = profile.name.trim().to_string();
+                    profile.url = server_url;
+                    profile.username = self.login.username.trim().to_string();
+                    profile.token = self.config.token.clone();
+                    profile.headers = self.config.headers.clone();
+                } else {
+                    self.config.server_profiles.push(ServerProfile {
+                        name: profile_name(&server_url),
+                        url: server_url,
+                        username: self.login.username.trim().to_string(),
+                        token: self.config.token.clone(),
+                        headers: self.config.headers.clone(),
+                        last_session_id: None,
+                    });
+                }
                 self.persist();
                 self.login.password.clear();
                 self.enter_chat();
@@ -682,6 +1311,11 @@ impl App {
             self.api.headers().to_vec(),
             self.tx.clone(),
         ));
+        self.subscribe_workspaces();
+        self.notifications_initialized = false;
+        self.notified_notification_ids.clear();
+        self.load_section(Section::Notifications);
+        self.load_section(Section::Schedule);
         match self.config.last_session_id.clone() {
             Some(id) => self.open_session(id),
             None => self.open_switcher(),
@@ -1234,6 +1868,39 @@ impl App {
                     self.fetch_snapshot(session_id, false);
                 }
             }
+            WsServerEvent::ProcessOutput {
+                process_id,
+                data,
+                data_base64,
+                sequence,
+                cwd,
+                ..
+            } => {
+                self.terminal
+                    .feed_event(&process_id, &data, data_base64.as_deref(), sequence);
+                if let Some(cwd) = cwd
+                    && let Some(pane_id) = self.terminal.cwd_update_for_process(&process_id, &cwd)
+                {
+                    self.terminal_set_cwd(pane_id, cwd);
+                }
+            }
+            WsServerEvent::ProcessExited {
+                process_id, code, ..
+            } => {
+                self.terminal.mark_exited(&process_id);
+                if self.section == Section::Terminal {
+                    self.notify(match code {
+                        Some(code) => format!("Terminal process exited with code {code}."),
+                        None => "Terminal process stopped.".into(),
+                    });
+                }
+            }
+            WsServerEvent::InboxChanged { .. } => {
+                if self.screen == Screen::Chat {
+                    self.load_section(Section::Notifications);
+                    self.load_section(Section::Schedule);
+                }
+            }
             WsServerEvent::SessionStatus {
                 session_id, status, ..
             } if current.as_deref() == Some(session_id.as_str()) => {
@@ -1650,12 +2317,15 @@ impl App {
         self.chat = Chat::opening(session_id.clone());
         self.chat.show_tools = show_tools;
         self.config.last_session_id = Some(session_id.clone());
+        if let Some(profile) =
+            self.config.server_profiles.iter_mut().find(|profile| {
+                normalize_base_url(&profile.url) == normalize_base_url(self.api.base())
+            })
+        {
+            profile.last_session_id = Some(session_id.clone());
+        }
         self.persist();
-        self.send_ws(WsClientCommand::Subscribe {
-            topics: vec!["sessions".into()],
-            chat_session_ids: Some(vec![session_id.clone()]),
-            process_ids: Vec::new(),
-        });
+        self.subscribe_workspaces();
         self.fetch_snapshot(session_id, true);
     }
 
@@ -1813,6 +2483,30 @@ impl App {
     // ---- keys ------------------------------------------------------------------------
 
     fn handle_paste(&mut self, text: &str) {
+        if self.screen == Screen::Chat
+            && let Some(prompt) = &mut self.workspace_prompt
+        {
+            prompt
+                .input
+                .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+            return;
+        }
+        if self.screen == Screen::Chat && self.section == Section::Terminal {
+            let bracketed = self
+                .terminal
+                .focused_parser_mut()
+                .is_some_and(|parser| parser.screen().bracketed_paste());
+            let mut bytes = Vec::new();
+            if bracketed {
+                bytes.extend_from_slice(b"\x1b[200~");
+            }
+            bytes.extend_from_slice(text.as_bytes());
+            if bracketed {
+                bytes.extend_from_slice(b"\x1b[201~");
+            }
+            self.send_terminal_input(&bytes);
+            return;
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         match self.screen {
             Screen::Login if !self.login.busy => {
@@ -1846,7 +2540,14 @@ impl App {
 
     /// The wheel scrolls the chat when nothing is drawn over it.
     fn handle_wheel(&mut self, up: bool) {
+        if self.screen == Screen::Chat && self.section == Section::Terminal {
+            self.terminal_scrollback(up);
+            return;
+        }
         if self.screen != Screen::Chat || self.rewind.is_some() || self.switcher.is_some() {
+            return;
+        }
+        if self.section != Section::Projects {
             return;
         }
         if up {
@@ -1858,16 +2559,6019 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let terminal_help_key = self.section == Section::Terminal
+            && key.code == KeyCode::F(1)
+            && key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
         if ctrl && key.code == KeyCode::Char('q') {
             self.quit = true;
             return;
+        }
+        if self.screen == Screen::Chat {
+            if self.help_open {
+                match key.code {
+                    KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('?') => {
+                        self.help_open = false;
+                        self.help_scroll = 0;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.help_scroll = self.help_scroll.saturating_sub(1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.help_scroll = self.help_scroll.saturating_add(1)
+                    }
+                    KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(8),
+                    KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(8),
+                    KeyCode::Home => self.help_scroll = 0,
+                    _ => {}
+                }
+                if let Some(section) = Section::from_key(key) {
+                    self.switch_section(section);
+                }
+                return;
+            }
+            if key.code == KeyCode::F(1) && (self.section != Section::Terminal || terminal_help_key)
+            {
+                self.help_open = true;
+                self.help_scroll = 0;
+                return;
+            }
+            if key.code == KeyCode::Char('?')
+                && self.section != Section::Projects
+                && !self.section_text_focus
+            {
+                self.help_open = true;
+                self.help_scroll = 0;
+                return;
+            }
+            if let Some(section) = Section::from_key(key) {
+                self.switch_section(section);
+                return;
+            }
+            if ctrl && key.code == KeyCode::Char('p') {
+                self.projects_panel_open = !self.projects_panel_open;
+                if self.projects_panel_open && !self.workspace.page(Section::Projects).loaded {
+                    self.load_section(Section::Projects);
+                }
+                return;
+            }
+        }
+        if self.workspace_prompt.is_some() {
+            return self.workspace_prompt_key(key);
+        }
+        if self.gateway_confirm.is_some() {
+            return self.gateway_confirm_key(key);
+        }
+        if self.workspace_confirm.is_some() {
+            return self.workspace_confirm_key(key);
         }
         match self.screen {
             Screen::Login => self.login_key(key),
             Screen::Chat if self.rewind.is_some() => self.rewind_key(key),
             Screen::Chat if self.switcher.is_some() => self.switcher_key(key),
-            Screen::Chat => self.chat_key(key),
+            Screen::Chat if self.section == Section::Projects && self.projects_panel_open => {
+                self.workspace_key(key)
+            }
+            Screen::Chat if self.section == Section::Projects => self.chat_key(key),
+            Screen::Chat if self.section == Section::Terminal => self.terminal_key(key),
+            Screen::Chat => self.workspace_key(key),
         }
+    }
+
+    fn switch_section(&mut self, section: Section) {
+        self.section = section;
+        self.help_scroll = 0;
+        self.section_text_focus = self.workspace_prompt.is_some()
+            || self.workspace_confirm.is_some()
+            || self.gateway_confirm.is_some()
+            || (section == Section::Terminal && self.terminal.active_pane().is_some());
+        self.switcher = None;
+        self.rewind = None;
+        self.esc_armed = None;
+        self.notify(format!("{} · {}", section.shortcut(), section.title()));
+        if section == Section::Terminal {
+            self.sync_terminal_sizes();
+        }
+        if !self.workspace.page(section).loaded && !self.workspace.page(section).loading {
+            self.load_section(section);
+        }
+    }
+
+    fn load_section(&mut self, section: Section) {
+        if section == Section::IoGateway {
+            self.load_gateway();
+            return;
+        }
+        let Some(route) = initial_route(section) else {
+            self.workspace.finish_load(
+                section,
+                self.workspace.page(section).generation,
+                Ok(serde_json::json!({"configured": false})),
+            );
+            return;
+        };
+        let generation = self.workspace.begin_load(section);
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        let route = route.to_vec();
+        tokio::spawn(async move {
+            let segments = route;
+            let refs = segments.iter().copied().collect::<Vec<_>>();
+            let result = api
+                .request_json::<serde_json::Value>(Method::GET, &refs, &[], None)
+                .await;
+            let _ = tx.send(Msg::WorkspaceData {
+                section,
+                generation,
+                result,
+            });
+        });
+    }
+
+    fn gateway_home_data() -> serde_json::Value {
+        let mut items = vec![
+            serde_json::json!({"name":"Usage overview", "path":"/usage/mobile.json", "summary":"Lifetime usage and provider quota summary"}),
+            serde_json::json!({"name":"Dashboard snapshot", "path":"/dashboard/snapshot.json", "summary":"Provider account cards and usage"}),
+            serde_json::json!({"name":"Usage summary", "path":"/usage/summary.json", "summary":"Compact usage totals"}),
+            serde_json::json!({"name":"Usage history", "path":"/usage/history.json", "summary":"Historical usage"}),
+            serde_json::json!({"name":"Context history", "path":"/usage/context-history.json", "summary":"Context-window usage by time and model"}),
+            serde_json::json!({"name":"Filtered usage", "method":"GET", "path":"/usage/filter-summary.json", "query":{"hours":24,"bucket_minutes":15,"per_model":false}, "summary":"Edit query fields to filter usage by provider, model, account, or time"}),
+            serde_json::json!({"name":"Context filter options", "path":"/usage/context-filter-options.json", "summary":"Available providers, models, accounts, and context usage filters"}),
+            serde_json::json!({"name":"API keys", "path":"/admin/api-keys", "summary":"Inspect managed API keys and access"}),
+            serde_json::json!({"name":"Key quotas", "path":"/admin/api-keys/quotas", "summary":"Inspect managed-key quota balances"}),
+            serde_json::json!({"name":"Account routing", "path":"/admin/account-routing", "summary":"Provider account routing and identity"}),
+            serde_json::json!({"name":"Custom models", "path":"/custom-models.json", "summary":"Inspect custom model aliases and routes"}),
+            serde_json::json!({"name":"Notification settings", "path":"/notifications/settings", "summary":"Inspect gateway notification preferences"}),
+            serde_json::json!({"name":"Gateway session", "path":"/admin/session", "summary":"Admin session status"}),
+            serde_json::json!({"name":"Gateway OpenAPI", "path":"/api-docs/openapi.json", "summary":"Gateway endpoint contracts"}),
+            serde_json::json!({"name":"Gateway status", "path":"/health", "summary":"Health endpoint"}),
+            serde_json::json!({"name":"Readiness", "path":"/ready", "summary":"Readiness endpoint"}),
+            serde_json::json!({"name":"Codex reset policy and history", "path":"/admin/codex/reset-credit-automation", "summary":"Inspect automatic reset policy, account eligibility, and recent actions"}),
+            serde_json::json!({"name":"Claude reset policy and history", "path":"/admin/claude/reset-credit-automation", "summary":"Inspect automatic reset policy, account eligibility, and recent actions"}),
+        ];
+
+        // These are the provider-qualified account and quota routes loaded by
+        // the mobile dashboard. Older gateways may return 404 for a provider;
+        // each route is loaded independently so that does not hide other data.
+        for (provider, account_path, quota_path) in [
+            ("Codex", "/dashboard.json", "/quota.json"),
+            ("Antigravity", "/agw/accounts.json", "/agw/quota.json"),
+            ("Gemini", "/gemini/accounts.json", "/gemini/quota.json"),
+            ("Qwen", "/qwen/accounts.json", "/qwen/quota.json"),
+            (
+                "DeepSeek",
+                "/deepseek/accounts.json",
+                "/deepseek/quota.json",
+            ),
+            ("Grok", "/grok/accounts.json", "/grok/quota.json"),
+            ("MiniMax", "/minimax/accounts.json", "/minimax/quota.json"),
+            ("Copilot", "/copilot/accounts.json", "/copilot/quota.json"),
+            ("Claude", "/claude/accounts.json", "/claude/quota.json"),
+            ("GLM", "/glm/accounts.json", "/glm/quota.json"),
+            (
+                "Compatible",
+                "/compatible/accounts.json",
+                "/compatible/quota.json",
+            ),
+        ] {
+            items.push(serde_json::json!({
+                "name": format!("{provider} accounts"),
+                "path": account_path,
+                "summary": "Provider-specific account records; inspect identity before editing"
+            }));
+            items.push(serde_json::json!({
+                "name": format!("{provider} quota"),
+                "path": quota_path,
+                "summary": "Provider-specific quota and reset availability"
+            }));
+        }
+
+        // Provider sign-in is a gateway workflow. The TUI exposes the same
+        // start/status routes and the credential toggles; the returned JSON or
+        // OpenAPI document explains provider-specific challenge fields.
+        for (provider, start_path, status_path) in [
+            ("Codex", "/login/codex/start", None),
+            ("Antigravity", "/login/antigravity/start", None),
+            ("Gemini", "/login/gemini/start", None),
+            ("Qwen", "/login/qwen/start", Some("/login/qwen/status")),
+            ("DeepSeek", "/login/deepseek/start", None),
+            ("Grok", "/login/grok/start", Some("/login/grok/status")),
+            ("MiniMax", "/login/minimax/start", None),
+            ("Copilot", "/login/copilot/start", None),
+            ("Claude", "/login/claude/start", None),
+            ("GLM", "/login/glm/start", None),
+            ("Compatible", "/login/compatible/start", None),
+        ] {
+            let submit_path = start_path.replace("/start", "/submit");
+            items.push(serde_json::json!({
+                "name": format!("{provider} account sign-in"),
+                "method": "POST",
+                "path": start_path,
+                "body": {},
+                "summary": "Start the provider sign-in flow; complete any browser or challenge step outside the TUI",
+                "requestHelp": "Edit provider-specific input using the Gateway OpenAPI document. The response may contain a browser URL or challenge; open it outside the TUI and inspect the provider account before retrying."
+            }));
+            items.push(serde_json::json!({
+                "name": format!("{provider} account sign-in submit"),
+                "method": "POST",
+                "path": submit_path,
+                "body": {},
+                "summary": "Submit a provider challenge or authorization result",
+                "requestHelp": "Fill the provider-specific challenge fields from the Gateway OpenAPI document. The TUI does not store provider tokens in its local config."
+            }));
+            if let Some(status_path) = status_path {
+                items.push(serde_json::json!({
+                    "name": format!("{provider} sign-in status"),
+                    "path": status_path,
+                    "summary": "Check the active provider sign-in challenge"
+                }));
+            }
+        }
+
+        // These are request templates, not direct actions. Enter opens an
+        // editable request; every non-GET request then gets a separate
+        // confirmation before it reaches the gateway.
+        for (name, path, body, summary) in [
+            (
+                "Create API key",
+                "/admin/api-keys/create",
+                serde_json::json!({"access":{"all":true,"providers":[]}}),
+                "Optional label; the returned plain-text key is shown once",
+            ),
+            (
+                "Update API key access",
+                "/admin/api-keys/access",
+                serde_json::json!({"id":"","access":{"all":true,"providers":[]}}),
+                "Set a key id and review its access policy before sending",
+            ),
+            (
+                "Revoke API key",
+                "/admin/api-keys/revoke",
+                serde_json::json!({"id":""}),
+                "Revocation is irreversible and requires confirmation",
+            ),
+            (
+                "Set account priority",
+                "/admin/account-routing/priority",
+                serde_json::json!({"provider":"codex","account":"","priority":true}),
+                "Use the provider-qualified routing account key",
+            ),
+            (
+                "Save custom model",
+                "/custom-models/save",
+                serde_json::json!({"alias":"","display_name":"","enabled":true,"steps":[]}),
+                "Define enabled provider targets and fallback steps",
+            ),
+            (
+                "Delete custom model",
+                "/custom-models/delete",
+                serde_json::json!({"alias":""}),
+                "Deletion requires confirmation",
+            ),
+            (
+                "Refresh provider models",
+                "/models/refresh",
+                serde_json::json!({}),
+                "Refresh the models reported by configured providers",
+            ),
+            (
+                "Toggle provider credential",
+                "/credentials/toggle",
+                serde_json::json!({"file_name":"","enabled":true}),
+                "Set file_name from the provider account list and review the enabled value",
+            ),
+            (
+                "Delete provider credential",
+                "/credentials/delete",
+                serde_json::json!({"file_name":""}),
+                "Delete the selected saved provider credential after confirmation",
+            ),
+            (
+                "Save compatible provider account",
+                "/compatible/save",
+                serde_json::json!({"file_name":"","label":"","service":"custom","api_key":"","base_url":"","anthropic_base_url":"","models":[]}),
+                "Use the compatible provider fields documented by the gateway; credentials are sent only to the configured gateway",
+            ),
+            (
+                "Discover compatible provider models",
+                "/compatible/discover",
+                serde_json::json!({"file_name":"","label":"","service":"custom","api_key":"","base_url":"","anthropic_base_url":"","models":[]}),
+                "Fetch models from a compatible provider endpoint before saving the account",
+            ),
+            (
+                "Connect Qwen Cloud quota account",
+                "/compatible/qwen/connect",
+                serde_json::json!({"file_name":""}),
+                "Starts a Qwen Cloud quota connection for a saved compatible account",
+            ),
+            (
+                "Disconnect Qwen Cloud quota account",
+                "/compatible/qwen/disconnect",
+                serde_json::json!({"file_name":""}),
+                "Disconnects quota access; API inference using the saved key can continue",
+            ),
+            (
+                "Check Qwen Cloud sign-in status",
+                "/compatible/qwen/status",
+                serde_json::json!({"login_id":""}),
+                "Use the login_id returned by the Qwen Cloud connect request",
+            ),
+            (
+                "Cancel Qwen Cloud sign-in",
+                "/compatible/qwen/cancel",
+                serde_json::json!({"login_id":""}),
+                "Cancel the selected pending Qwen Cloud sign-in",
+            ),
+            (
+                "Save Codex automatic reset policy",
+                "/admin/codex/reset-credit-automation",
+                serde_json::json!({"account_key":"","enabled":false,"scan_interval_minutes":30,"expiry_window_minutes":60,"final_attempt_minutes":5,"min_natural_reset_remaining_minutes":10}),
+                "Saving an enabled policy may spend an eligible expiring reset allowance",
+            ),
+            (
+                "Save Claude automatic reset policy",
+                "/admin/claude/reset-credit-automation",
+                serde_json::json!({"account_key":"","enabled":false,"scan_interval_minutes":30,"expiry_window_minutes":60,"final_attempt_minutes":5,"min_natural_reset_remaining_minutes":10}),
+                "Saving an enabled policy may spend an eligible expiring reset allowance",
+            ),
+            (
+                "Review Codex reset action",
+                "/admin/codex/reset-credit-review",
+                serde_json::json!({"account_key":"","action_id":""}),
+                "Inspect the provider and gateway history before recording a manual review",
+            ),
+            (
+                "Test notification",
+                "/notifications/test",
+                serde_json::Value::Null,
+                "Sends a notification through the configured gateway channel",
+            ),
+            (
+                "Test API · inference",
+                "/admin/test-api",
+                serde_json::json!({"model":"","prompt":"Say hello from IO Gateway TUI.","instructions":"","max_output_tokens":128}),
+                "Starts inference and can consume provider usage; review the model and prompt",
+            ),
+        ] {
+            items.push(serde_json::json!({
+                "name": name,
+                "method": "POST",
+                "path": path,
+                "body": body,
+                "summary": summary,
+                "requestHelp": format!("{summary}. Edit the JSON request, then confirm separately before sending.")
+            }));
+        }
+
+        for (name, path, form, summary) in [
+            (
+                "Consume Codex reset allowance",
+                "/codex/rate-limit-reset-credit/consume",
+                serde_json::json!({"file_name":"","account_id":"","credit_id":""}),
+                "Spends a Codex reset allowance. Recheck the account and grant before sending; an uncertain result must not be blindly retried.",
+            ),
+            (
+                "Consume Claude reset allowance",
+                "/claude/rate-limit-reset-credit/consume",
+                serde_json::json!({"file_name":"","program":"","credit_id":""}),
+                "Spends a Claude reset allowance. Recheck the account and grant before sending; an uncertain result must not be blindly retried.",
+            ),
+        ] {
+            items.push(serde_json::json!({
+                "name": name,
+                "method": "POST",
+                "path": path,
+                "form": form,
+                "summary": summary,
+                "requestHelp": format!("{summary} Fill the exact identifiers from the provider quota response. The gateway request is form-encoded and requires a separate confirmation.")
+            }));
+        }
+
+        serde_json::json!({"items": items})
+    }
+
+    fn load_gateway(&mut self) {
+        let generation = self.workspace.begin_load(Section::IoGateway);
+        {
+            let page = self.workspace.page_mut(Section::IoGateway);
+            let data = Self::gateway_home_data();
+            let count = workspace_items(Section::IoGateway, Some(&data)).len();
+            page.data = Some(data);
+            page.loaded = true;
+            page.detail = None;
+            page.detail_title = None;
+            page.selected = page.selected.min(count.saturating_sub(1));
+        }
+        if self
+            .config
+            .io_gateway_url
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            let page = self.workspace.page_mut(Section::IoGateway);
+            page.loading = false;
+            page.error = None;
+            page.detail = Some(serde_json::json!({
+                "status": "not_configured",
+                "message": "Press n to set the IO-Gateway service URL."
+            }));
+            page.detail_title = Some("IO-Gateway connection".into());
+            return;
+        }
+        self.gateway_send(
+            Method::GET,
+            "/admin/session".into(),
+            Vec::new(),
+            None,
+            GatewayEffect::Status { generation },
+        );
+    }
+
+    fn gateway_send(
+        &mut self,
+        method: Method,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Option<serde_json::Value>,
+        effect: GatewayEffect,
+    ) {
+        let Some(base) = self.config.io_gateway_url.clone() else {
+            self.notify("Set an IO-Gateway URL first (n). No Workbench bearer token is used here.");
+            return;
+        };
+        {
+            let page = self.workspace.page_mut(Section::IoGateway);
+            page.loading = true;
+            page.error = None;
+        }
+        let cookie = self.gateway_cookie.clone();
+        let key = self.gateway_admin_api_key.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = match GatewayApi::new(&base, cookie, key) {
+                Ok(api) => {
+                    let form = body
+                        .as_ref()
+                        .and_then(|value| value.get("_iowb_gateway_form"))
+                        .and_then(serde_json::Value::as_object)
+                        .map(|form| {
+                            form.iter()
+                                .map(|(key, value)| {
+                                    (
+                                        key.clone(),
+                                        value
+                                            .as_str()
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| value.to_string()),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                    if let Some(form) = form {
+                        api.request_form(method, &path, &query, &form).await
+                    } else {
+                        api.request(method, &path, &query, body).await
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let _ = tx.send(Msg::GatewayAction { effect, result });
+        });
+    }
+
+    fn gateway_request(
+        &mut self,
+        method: Method,
+        path: String,
+        query: Vec<(String, String)>,
+        body: Option<serde_json::Value>,
+        title: String,
+    ) {
+        let generation = self.workspace.begin_load(Section::IoGateway);
+        self.gateway_send(
+            method,
+            path,
+            query,
+            body,
+            GatewayEffect::Detail { title, generation },
+        );
+    }
+
+    fn on_gateway_action(
+        &mut self,
+        effect: GatewayEffect,
+        result: Result<GatewayReply, GatewayError>,
+    ) {
+        let generation = match &effect {
+            GatewayEffect::Status { generation } | GatewayEffect::Detail { generation, .. } => {
+                *generation
+            }
+        };
+        if generation != self.workspace.page(Section::IoGateway).generation {
+            return;
+        }
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                let page = self.workspace.page_mut(Section::IoGateway);
+                page.loading = false;
+                page.error = Some(error.message.clone());
+                if error.outcome_unknown {
+                    self.notify(
+                        "IO-Gateway mutation outcome is unknown. Refresh gateway state before retrying.",
+                    );
+                } else if error.status == Some(401) || error.status == Some(403) {
+                    self.notify("IO-Gateway admin authentication is needed. Press l to sign in.");
+                }
+                return;
+            }
+        };
+        if let Some(cookie) = reply.cookie {
+            self.gateway_cookie = Some(cookie);
+        }
+        match effect {
+            GatewayEffect::Status { generation } => {
+                let session_required = reply
+                    .body
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                    && reply
+                        .body
+                        .get("authenticated")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false);
+                {
+                    let page = self.workspace.page_mut(Section::IoGateway);
+                    page.loading = false;
+                    page.error = None;
+                    page.detail = Some(reply.body);
+                    page.detail_title = Some("Admin session".into());
+                }
+                if session_required {
+                    self.notify("Gateway sign-in is required. Press l and enter the current OTP.");
+                    return;
+                }
+                self.gateway_send(
+                    Method::GET,
+                    "/usage/mobile.json".into(),
+                    vec![
+                        ("hours".into(), "24".into()),
+                        ("bucket_minutes".into(), "15".into()),
+                        ("per_model".into(), "false".into()),
+                    ],
+                    None,
+                    GatewayEffect::Detail {
+                        title: "Usage overview".into(),
+                        generation,
+                    },
+                );
+            }
+            GatewayEffect::Detail { title, .. } => {
+                let new_key = title == "New IO-Gateway API key · copy now";
+                {
+                    let page = self.workspace.page_mut(Section::IoGateway);
+                    page.loading = false;
+                    page.error = None;
+                    page.detail = Some(reply.body);
+                    page.detail_title = Some(title);
+                }
+                if new_key {
+                    self.notify("New IO-Gateway API key shown once. Copy it now; leaving this result clears it from the view.");
+                }
+            }
+        }
+    }
+
+    fn on_workspace_data(
+        &mut self,
+        section: Section,
+        generation: u64,
+        result: Result<serde_json::Value, ApiError>,
+    ) {
+        if let Err(error) = &result
+            && error.unauthorized()
+        {
+            return self.session_expired();
+        }
+        if section == Section::Notifications
+            && self.workspace.page(Section::Notifications).generation != generation
+        {
+            return;
+        }
+        match result {
+            Ok(data) => {
+                if section == Section::Notifications {
+                    self.observe_notifications(&data);
+                }
+                if section == Section::Terminal {
+                    match serde_json::from_value::<iowb_protocol::TerminalWorkspaceResponse>(
+                        data.clone(),
+                    ) {
+                        Ok(workspace) => self.on_terminal_workspace(Ok(workspace)),
+                        Err(error) => {
+                            self.terminal.loading = false;
+                            self.terminal.error = Some(format!(
+                                "The terminal workspace response was invalid: {error}"
+                            ));
+                        }
+                    }
+                    self.workspace.finish_load(section, generation, Ok(data));
+                    return;
+                }
+                self.workspace.finish_load(section, generation, Ok(data));
+            }
+            Err(error) => {
+                let message = error.message.clone();
+                self.workspace
+                    .finish_load(section, generation, Err(message.clone()));
+                if section == Section::Terminal {
+                    self.terminal.loading = false;
+                    self.terminal.error = Some(message);
+                }
+            }
+        }
+    }
+
+    fn observe_notifications(&mut self, data: &serde_json::Value) {
+        let Some(items) = data
+            .get("notifications")
+            .and_then(serde_json::Value::as_array)
+        else {
+            return;
+        };
+        if !self.notifications_initialized {
+            self.notified_notification_ids
+                .extend(items.iter().filter_map(|item| {
+                    item.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                }));
+            self.notifications_initialized = true;
+            return;
+        }
+        let mut alerts = Vec::new();
+        for item in items {
+            let Some(id) = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let unread = item.get("readAt").is_none_or(serde_json::Value::is_null);
+            let first_seen = self.notified_notification_ids.insert(id);
+            if first_seen && unread && self.config.desktop_notifications {
+                let title = item
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Workbench notification")
+                    .to_string();
+                let summary = item
+                    .get("summary")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("A new report is available in the Workbench inbox.")
+                    .to_string();
+                alerts.push((title, summary));
+            }
+        }
+        for (title, summary) in alerts {
+            send_desktop_notification(title, summary);
+        }
+    }
+
+    fn on_workspace_action(
+        &mut self,
+        section: Section,
+        effect: WorkspaceActionEffect,
+        result: Result<serde_json::Value, ApiError>,
+    ) {
+        if let Err(error) = &result
+            && error.unauthorized()
+        {
+            return self.session_expired();
+        }
+        match result {
+            Ok(data) => match effect {
+                WorkspaceActionEffect::Refresh => {
+                    self.notify("Request completed. Refreshing this section…");
+                    self.load_section(section);
+                }
+                WorkspaceActionEffect::ReloadGit => {
+                    self.load_git_status();
+                }
+                WorkspaceActionEffect::ReloadDatabaseTable => {
+                    let offset = self
+                        .workspace
+                        .page(Section::Database)
+                        .scope
+                        .as_ref()
+                        .and_then(|scope| scope.get("offset"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    self.load_database_table(offset);
+                }
+                WorkspaceActionEffect::Detail(title) => {
+                    let page = self.workspace.page_mut(section);
+                    page.loading = false;
+                    page.error = None;
+                    page.detail = Some(data);
+                    page.detail_title = Some(title);
+                    page.selected = 0;
+                    page.detail_scroll = 0;
+                    if page.detail_title.as_deref() == Some("New API key · copy now") {
+                        self.notify("New API key is shown once. Copy it now; leaving this result clears it from the view.");
+                    }
+                }
+                WorkspaceActionEffect::ReloadFiles => {
+                    let page = self.workspace.page_mut(section);
+                    page.loading = false;
+                    page.error = None;
+                    page.detail = None;
+                    page.detail_title = None;
+                    if section == Section::Projects {
+                        self.project_files_action(None);
+                    } else {
+                        self.load_section(section);
+                    }
+                }
+                WorkspaceActionEffect::ReloadSettings { endpoint, title } => {
+                    let (segments, query) = if endpoint == "mobile-overview-agents" {
+                        (
+                            vec!["api".into(), "settings".into(), "mobile-overview".into()],
+                            vec![("section".into(), "agents".into())],
+                        )
+                    } else {
+                        (vec!["api".into(), "settings".into(), endpoint], Vec::new())
+                    };
+                    self.workspace_request(
+                        Section::Settings,
+                        Method::GET,
+                        segments,
+                        query,
+                        None,
+                        WorkspaceActionEffect::Detail(title),
+                    );
+                }
+            },
+            Err(error) => {
+                let page = self.workspace.page_mut(section);
+                page.loading = false;
+                page.error = Some(error.message.clone());
+                self.notify(error.message);
+            }
+        }
+    }
+
+    fn workspace_request(
+        &mut self,
+        section: Section,
+        method: Method,
+        segments: Vec<String>,
+        query: Vec<(String, String)>,
+        body: Option<serde_json::Value>,
+        effect: WorkspaceActionEffect,
+    ) {
+        let page = self.workspace.page_mut(section);
+        page.loading = true;
+        page.error = None;
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let refs = segments.iter().map(String::as_str).collect::<Vec<_>>();
+            let query_refs = query
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.clone()))
+                .collect::<Vec<_>>();
+            let result = api.request_json(method, &refs, &query_refs, body).await;
+            let _ = tx.send(Msg::WorkspaceAction {
+                section,
+                effect,
+                result,
+            });
+        });
+    }
+
+    fn workspace_prompt_key(&mut self, key: KeyEvent) {
+        let Some(mut prompt) = self.workspace_prompt.take() else {
+            return;
+        };
+        if matches!(
+            &prompt.kind,
+            WorkspacePromptKind::GatewayConfigure
+                | WorkspacePromptKind::GatewayLogin
+                | WorkspacePromptKind::GatewayRequest
+                | WorkspacePromptKind::ProjectFileSearch
+                | WorkspacePromptKind::ProjectFileUpload { .. }
+                | WorkspacePromptKind::ProjectFileDownload { .. }
+                | WorkspacePromptKind::GitApiRequest
+                | WorkspacePromptKind::GitBranchCreate { .. }
+                | WorkspacePromptKind::GitBranchRename { .. }
+                | WorkspacePromptKind::DatabaseTableOptions
+                | WorkspacePromptKind::DatabasePaste
+                | WorkspacePromptKind::DatabaseApiRequest
+                | WorkspacePromptKind::DatabaseExport { .. }
+                | WorkspacePromptKind::DatabaseImport { .. }
+                | WorkspacePromptKind::DocumentationSearch
+                | WorkspacePromptKind::ServerProfileCreate
+                | WorkspacePromptKind::ServerProfileEdit { .. }
+                | WorkspacePromptKind::EditorReplace { .. }
+                | WorkspacePromptKind::EditorGotoLine { .. }
+        ) {
+            return self.special_prompt_key(key, prompt);
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(&prompt.kind, WorkspacePromptKind::WriteFile { .. })
+            && ctrl
+            && key.code == KeyCode::Char('f')
+        {
+            self.open_workspace_prompt(
+                "Search and replace in file",
+                "Enter exact text as JSON. Replacement applies to every match in the unsaved editor buffer.",
+                "{\n  \"find\": \"\",\n  \"replace\": \"\"\n}".into(),
+                WorkspacePromptKind::EditorReplace {
+                    original: Box::new(prompt),
+                },
+            );
+            return;
+        }
+        if matches!(&prompt.kind, WorkspacePromptKind::WriteFile { .. })
+            && ctrl
+            && key.code == KeyCode::Char('g')
+        {
+            self.open_workspace_prompt(
+                "Go to line",
+                "Enter a one-based line number. The cursor moves to the start of that line.",
+                "1".into(),
+                WorkspacePromptKind::EditorGotoLine {
+                    original: Box::new(prompt),
+                },
+            );
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.section_text_focus = false;
+                return;
+            }
+            KeyCode::Enter => {
+                let text = prompt.input.text().trim().to_string();
+                let (method, segments, query, body, effect) = match &prompt.kind {
+                    WorkspacePromptKind::Sql { connection_id } => (
+                        Method::POST,
+                        vec![
+                            "api".into(),
+                            "database".into(),
+                            "connections".into(),
+                            connection_id.to_string(),
+                            "query".into(),
+                        ],
+                        Vec::new(),
+                        Some(
+                            serde_json::to_value(DatabaseQueryRequest {
+                                sql: text,
+                                database_name: self
+                                    .workspace
+                                    .page(Section::Database)
+                                    .scope
+                                    .as_ref()
+                                    .and_then(|scope| scope.get("databaseName"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string),
+                                schema_name: self
+                                    .workspace
+                                    .page(Section::Database)
+                                    .scope
+                                    .as_ref()
+                                    .and_then(|scope| scope.get("schemaName"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_string),
+                                max_rows: None,
+                            })
+                            .expect("database query request serializes"),
+                        ),
+                        WorkspaceActionEffect::Detail("Query result".into()),
+                    ),
+                    WorkspacePromptKind::WriteFile { project_ref, path } => (
+                        Method::PUT,
+                        vec![
+                            "api".into(),
+                            "projects".into(),
+                            project_ref.clone(),
+                            "file".into(),
+                        ],
+                        Vec::new(),
+                        Some(serde_json::json!({"filePath": path, "content": text})),
+                        WorkspaceActionEffect::ReloadFiles,
+                    ),
+                    WorkspacePromptKind::GitCommit {
+                        project_ref,
+                        files,
+                        expected_head,
+                        expected_target_ref,
+                        expected_index_tree,
+                    } => (
+                        Method::POST,
+                        vec!["api".into(), "git".into(), "commit".into()],
+                        Vec::new(),
+                        Some(serde_json::json!({
+                            "project": project_ref,
+                            "message": text,
+                            "files": files,
+                            "expectedHead": expected_head,
+                            "expectedTargetRef": expected_target_ref,
+                            "expectedIndexTree": expected_index_tree,
+                        })),
+                        WorkspaceActionEffect::Detail("Git commit result".into()),
+                    ),
+                    WorkspacePromptKind::GatewayConfigure
+                    | WorkspacePromptKind::GatewayLogin
+                    | WorkspacePromptKind::GatewayRequest
+                    | WorkspacePromptKind::ProjectFileSearch
+                    | WorkspacePromptKind::ProjectFileUpload { .. }
+                    | WorkspacePromptKind::ProjectFileDownload { .. }
+                    | WorkspacePromptKind::GitApiRequest
+                    | WorkspacePromptKind::GitBranchCreate { .. }
+                    | WorkspacePromptKind::GitBranchRename { .. }
+                    | WorkspacePromptKind::DatabaseTableOptions
+                    | WorkspacePromptKind::DatabasePaste
+                    | WorkspacePromptKind::DatabaseApiRequest
+                    | WorkspacePromptKind::DatabaseExport { .. }
+                    | WorkspacePromptKind::DatabaseImport { .. }
+                    | WorkspacePromptKind::DocumentationSearch
+                    | WorkspacePromptKind::ServerProfileCreate
+                    | WorkspacePromptKind::ServerProfileEdit { .. }
+                    | WorkspacePromptKind::EditorReplace { .. }
+                    | WorkspacePromptKind::EditorGotoLine { .. } => {
+                        unreachable!("gateway prompts are handled before Workbench request prompts")
+                    }
+                    WorkspacePromptKind::JsonRequest {
+                        method,
+                        segments,
+                        query,
+                        effect,
+                    } => {
+                        let mut body = match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(body) => body,
+                            Err(error) => {
+                                self.notify(format!("Enter valid JSON: {error}"));
+                                self.workspace_prompt = Some(prompt);
+                                self.section_text_focus = true;
+                                return;
+                            }
+                        };
+                        let connection_input_route = self.section == Section::Database
+                            && ((method == &Method::POST
+                                && segments.iter().map(String::as_str).collect::<Vec<_>>()
+                                    == ["api", "database", "connections"])
+                                || (method == &Method::PUT
+                                    && segments.len() == 4
+                                    && segments[..3]
+                                        .iter()
+                                        .map(String::as_str)
+                                        .collect::<Vec<_>>()
+                                        == ["api", "database", "connections"]));
+                        if connection_input_route {
+                            let connection =
+                                match serde_json::from_value::<DatabaseConnectionInput>(body) {
+                                    Ok(connection) => connection,
+                                    Err(error) => {
+                                        self.notify(format!(
+                                            "Enter a valid database connection profile: {error}"
+                                        ));
+                                        self.workspace_prompt = Some(prompt);
+                                        self.section_text_focus = true;
+                                        return;
+                                    }
+                                };
+                            body = serde_json::to_value(connection)
+                                .expect("database connection request serializes");
+                        }
+                        if segments.last().map(String::as_str) == Some("notification-preferences")
+                            && let (Some(target), Some(original)) = (
+                                body.as_object_mut(),
+                                self.workspace
+                                    .page(Section::Settings)
+                                    .detail
+                                    .as_ref()
+                                    .and_then(|detail| detail.get("preferences")),
+                            )
+                        {
+                            for (parent, field) in
+                                [("telegram", "botToken"), ("googleChat", "webhookUrl")]
+                            {
+                                if let Some(value) = original
+                                    .get(parent)
+                                    .and_then(|value| value.get(field))
+                                    .filter(|value| !value.is_null())
+                                {
+                                    target
+                                        .entry(parent)
+                                        .or_insert_with(|| serde_json::json!({}));
+                                    if let Some(object) = target
+                                        .get_mut(parent)
+                                        .and_then(serde_json::Value::as_object_mut)
+                                    {
+                                        object.entry(field).or_insert_with(|| value.clone());
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            method.clone(),
+                            segments.clone(),
+                            query.clone(),
+                            Some(body),
+                            effect.clone(),
+                        )
+                    }
+                };
+                self.section_text_focus = false;
+                self.workspace_request(self.section, method, segments, query, body, effect);
+                return;
+            }
+            KeyCode::Char('j') if ctrl => prompt.input.insert("\n"),
+            KeyCode::Char('u') if ctrl => prompt.input.clear(),
+            KeyCode::Char('w') if ctrl => prompt.input.delete_word_left(),
+            KeyCode::Left => prompt.input.left(),
+            KeyCode::Right => prompt.input.right(),
+            KeyCode::Up => {
+                prompt.input.up(80);
+            }
+            KeyCode::Down => {
+                prompt.input.down(80);
+            }
+            KeyCode::Home => prompt.input.line_start(),
+            KeyCode::End => prompt.input.line_end(),
+            KeyCode::Backspace => prompt.input.backspace(),
+            KeyCode::Delete => prompt.input.delete(),
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.insert(&ch.to_string())
+            }
+            _ => {}
+        }
+        self.workspace_prompt = Some(prompt);
+    }
+
+    fn special_prompt_key(&mut self, key: KeyEvent, mut prompt: WorkspacePrompt) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                match prompt.kind.clone() {
+                    WorkspacePromptKind::EditorReplace { original }
+                    | WorkspacePromptKind::EditorGotoLine { original } => {
+                        self.workspace_prompt = Some(*original);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                    _ => {}
+                }
+                self.section_text_focus = false;
+                return;
+            }
+            KeyCode::Enter => return self.special_prompt_submit(prompt),
+            KeyCode::Char('j') if ctrl => prompt.input.insert("\n"),
+            KeyCode::Char('u') if ctrl => prompt.input.clear(),
+            KeyCode::Char('w') if ctrl => prompt.input.delete_word_left(),
+            KeyCode::Left => prompt.input.left(),
+            KeyCode::Right => prompt.input.right(),
+            KeyCode::Up => {
+                prompt.input.up(80);
+            }
+            KeyCode::Down => {
+                prompt.input.down(80);
+            }
+            KeyCode::Home => prompt.input.line_start(),
+            KeyCode::End => prompt.input.line_end(),
+            KeyCode::Backspace => prompt.input.backspace(),
+            KeyCode::Delete => prompt.input.delete(),
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.insert(&ch.to_string())
+            }
+            _ => {}
+        }
+        self.workspace_prompt = Some(prompt);
+    }
+
+    fn special_prompt_submit(&mut self, prompt: WorkspacePrompt) {
+        let text = prompt.input.text().trim().to_string();
+        match prompt.kind.clone() {
+            WorkspacePromptKind::DocumentationSearch => {
+                self.settings_document_query = text;
+                self.settings_documentation_open();
+                self.section_text_focus = false;
+            }
+            WorkspacePromptKind::ServerProfileCreate => {
+                let value = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.notify(format!("Enter a valid profile JSON object: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let name = value
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let url = value
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(normalize_base_url);
+                let (Some(name), Some(url)) = (name, url) else {
+                    self.notify("Set both profile name and url.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                };
+                if !valid_server_profile_url(&url) {
+                    self.notify("Use a valid http:// or https:// server URL.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                if let Some(existing) = self
+                    .config
+                    .server_profiles
+                    .iter_mut()
+                    .find(|profile| normalize_base_url(&profile.url) == url)
+                {
+                    existing.name = name;
+                    existing.url = url;
+                    self.notify("That server profile already existed; updated its label.");
+                } else {
+                    self.config.server_profiles.push(ServerProfile {
+                        name,
+                        url,
+                        ..ServerProfile::default()
+                    });
+                    self.notify("Saved server profile locally. Select it to connect.");
+                }
+                self.persist();
+                self.settings_profiles_open();
+                self.section_text_focus = false;
+            }
+            WorkspacePromptKind::ServerProfileEdit { original_url } => {
+                let value = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.notify(format!("Enter a valid profile JSON object: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let name = value
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let url = value
+                    .get("url")
+                    .and_then(serde_json::Value::as_str)
+                    .map(normalize_base_url);
+                let (Some(name), Some(url)) = (name, url) else {
+                    self.notify("Set both profile name and url.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                };
+                if !valid_server_profile_url(&url) {
+                    self.notify("Use a valid http:// or https:// server URL.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                let original_url = normalize_base_url(&original_url);
+                if normalize_base_url(&self.api.base()) == original_url && url != original_url {
+                    self.notify("Switch away from the active server before changing its URL.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                if self
+                    .config
+                    .server_profiles
+                    .iter()
+                    .any(|profile| normalize_base_url(&profile.url) == url && url != original_url)
+                {
+                    self.notify("A profile for that server URL already exists.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                if let Some(profile) = self
+                    .config
+                    .server_profiles
+                    .iter_mut()
+                    .find(|profile| normalize_base_url(&profile.url) == original_url)
+                {
+                    let changed_server = normalize_base_url(&profile.url) != url;
+                    profile.name = name;
+                    profile.url = url;
+                    if changed_server {
+                        profile.token = None;
+                        profile.headers.clear();
+                        profile.last_session_id = None;
+                    }
+                }
+                self.persist();
+                self.settings_profiles_open();
+                self.section_text_focus = false;
+            }
+            WorkspacePromptKind::GatewayConfigure => {
+                match GatewayApi::normalize_base_url(&text) {
+                    Ok(url) => {
+                        if self.config.io_gateway_url.as_deref() != Some(url.as_str()) {
+                            self.gateway_cookie = None;
+                            self.gateway_admin_api_key = None;
+                        }
+                        self.config.io_gateway_url = Some(url);
+                        self.persist();
+                        self.section_text_focus = false;
+                        self.notify("IO-Gateway URL saved locally; gateway credentials remain session-only.");
+                        self.load_gateway();
+                    }
+                    Err(error) => {
+                        self.notify(error.message);
+                        self.workspace_prompt = Some(WorkspacePrompt {
+                            input: {
+                                let mut input = prompt.input.clone();
+                                input.set(text);
+                                input
+                            },
+                            ..prompt
+                        });
+                        self.section_text_focus = true;
+                    }
+                }
+            }
+            WorkspacePromptKind::GatewayLogin => {
+                let credentials = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.notify(format!(
+                            "Enter a JSON object with otp and optional adminApiKey: {error}"
+                        ));
+                        self.workspace_prompt = Some(WorkspacePrompt {
+                            input: {
+                                let mut input = prompt.input.clone();
+                                input.set(text);
+                                input
+                            },
+                            ..prompt
+                        });
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let otp = credentials
+                    .get("otp")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let admin_api_key = credentials
+                    .get("adminApiKey")
+                    .or_else(|| credentials.get("api_key"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                if otp.is_empty() {
+                    self.notify("Enter the current one-time password in the otp field.");
+                    self.workspace_prompt = Some(WorkspacePrompt {
+                        input: {
+                            let mut input = prompt.input.clone();
+                            input.set(text);
+                            input
+                        },
+                        ..prompt
+                    });
+                    self.section_text_focus = true;
+                    return;
+                }
+                let Some(base) = self.config.io_gateway_url.clone() else {
+                    self.section_text_focus = false;
+                    self.notify("Set an IO-Gateway URL first (n).");
+                    return;
+                };
+                let cookie = self.gateway_cookie.clone();
+                let tx = self.tx.clone();
+                self.section_text_focus = false;
+                tokio::spawn(async move {
+                    let result = match GatewayApi::new(&base, cookie, admin_api_key.clone()) {
+                        Ok(api) => {
+                            api.login(&otp, admin_api_key.as_deref())
+                                .await
+                                .and_then(|reply| {
+                                    if reply.body.get("ok").and_then(serde_json::Value::as_bool)
+                                        == Some(false)
+                                    {
+                                        Err(GatewayError {
+                                            status: Some(reply.status),
+                                            message: reply
+                                                .body
+                                                .get("message")
+                                                .and_then(serde_json::Value::as_str)
+                                                .unwrap_or(
+                                                    "IO-Gateway rejected administrator login.",
+                                                )
+                                                .to_string(),
+                                            outcome_unknown: false,
+                                        })
+                                    } else if reply.cookie.is_none() {
+                                        Err(GatewayError {
+                                            status: Some(reply.status),
+                                            message:
+                                                "IO-Gateway did not return an admin session cookie."
+                                                    .into(),
+                                            outcome_unknown: false,
+                                        })
+                                    } else {
+                                        Ok(reply)
+                                    }
+                                })
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = tx.send(Msg::GatewayLogin {
+                        admin_api_key,
+                        result,
+                    });
+                });
+            }
+            WorkspacePromptKind::GatewayRequest => {
+                let request = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.notify(format!("Enter a valid request JSON object: {error}"));
+                        self.workspace_prompt = Some(WorkspacePrompt {
+                            input: {
+                                let mut input = prompt.input.clone();
+                                input.set(text);
+                                input
+                            },
+                            ..prompt
+                        });
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let method_name = request
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                let method = match method_name.as_str() {
+                    "GET" => Method::GET,
+                    "POST" => Method::POST,
+                    "PUT" => Method::PUT,
+                    "PATCH" => Method::PATCH,
+                    "DELETE" => Method::DELETE,
+                    _ => {
+                        self.notify(
+                            "Supported IO-Gateway methods are GET, POST, PUT, PATCH, and DELETE.",
+                        );
+                        self.workspace_prompt = Some(WorkspacePrompt {
+                            input: {
+                                let mut input = prompt.input.clone();
+                                input.set(text);
+                                input
+                            },
+                            ..prompt
+                        });
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let Some(path) = request
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+                    .map(str::to_string)
+                else {
+                    self.notify("The request path must start with one slash and stay on the configured gateway host.");
+                    self.workspace_prompt = Some(WorkspacePrompt {
+                        input: {
+                            let mut input = prompt.input.clone();
+                            input.set(text);
+                            input
+                        },
+                        ..prompt
+                    });
+                    self.section_text_focus = true;
+                    return;
+                };
+                let query = request
+                    .get("query")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|query| {
+                        query
+                            .iter()
+                            .map(|(key, value)| {
+                                let value = value
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| value.to_string());
+                                (key.clone(), value)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let json_body = request
+                    .get("body")
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                let form = request
+                    .get("form")
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                if json_body.is_some() && form.is_some() {
+                    self.notify("Use either a JSON body or form fields, not both.");
+                    self.workspace_prompt = Some(WorkspacePrompt {
+                        input: {
+                            let mut input = prompt.input.clone();
+                            input.set(text);
+                            input
+                        },
+                        ..prompt
+                    });
+                    self.section_text_focus = true;
+                    return;
+                }
+                if method == Method::GET && form.is_some() {
+                    self.notify(
+                        "GET requests use query fields; form fields require a write method.",
+                    );
+                    self.workspace_prompt = Some(WorkspacePrompt {
+                        input: {
+                            let mut input = prompt.input.clone();
+                            input.set(text);
+                            input
+                        },
+                        ..prompt
+                    });
+                    self.section_text_focus = true;
+                    return;
+                }
+                let body = match form {
+                    Some(form) if form.is_object() => {
+                        Some(serde_json::json!({"_iowb_gateway_form": form}))
+                    }
+                    Some(_) => {
+                        self.notify("Form fields must be a JSON object.");
+                        self.workspace_prompt = Some(WorkspacePrompt {
+                            input: {
+                                let mut input = prompt.input.clone();
+                                input.set(text);
+                                input
+                            },
+                            ..prompt
+                        });
+                        self.section_text_focus = true;
+                        return;
+                    }
+                    None => json_body,
+                };
+                self.section_text_focus = false;
+                if method == Method::GET {
+                    let title = if path == "/admin/api-keys/create" {
+                        "New IO-Gateway API key · copy now".into()
+                    } else {
+                        format!("Gateway response · {path}")
+                    };
+                    self.gateway_request(method, path, query, body, title);
+                } else {
+                    self.gateway_confirm = Some(GatewayConfirm {
+                        label: format!(
+                            "Send {method_name} {path} to IO-Gateway? This may change gateway data or start inference."
+                        ),
+                        method,
+                        path,
+                        query,
+                        body,
+                    });
+                }
+            }
+            WorkspacePromptKind::ProjectFileSearch => {
+                self.section_text_focus = false;
+                if text.is_empty() {
+                    self.project_files_action(None);
+                    return;
+                }
+                let page = self.workspace.page_mut(Section::Projects);
+                let Some(files) = page.detail.as_ref().and_then(serde_json::Value::as_array) else {
+                    self.notify("Open a project folder before searching files.");
+                    return;
+                };
+                let needle = text.to_lowercase();
+                let filtered = files
+                    .iter()
+                    .filter(|file| {
+                        file.get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|name| name.to_lowercase().contains(&needle))
+                            || file
+                                .get("path")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|path| path.to_lowercase().contains(&needle))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                page.detail = Some(serde_json::Value::Array(filtered));
+                page.detail_title = Some(format!("Files · filter: {text}"));
+                page.selected = 0;
+            }
+            WorkspacePromptKind::ProjectFileUpload {
+                project_ref,
+                target_path,
+            } => {
+                self.section_text_focus = false;
+                self.upload_project_file(project_ref, target_path, text);
+            }
+            WorkspacePromptKind::ProjectFileDownload {
+                project_ref,
+                source_path,
+            } => {
+                self.section_text_focus = false;
+                self.download_project_file(project_ref, source_path, text);
+            }
+            WorkspacePromptKind::GitApiRequest => {
+                let request = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        self.notify(format!("Enter valid Git request JSON: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let method_name = request
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("POST")
+                    .trim()
+                    .to_ascii_uppercase();
+                let method = match method_name.as_str() {
+                    "GET" => Method::GET,
+                    "POST" => Method::POST,
+                    "PUT" => Method::PUT,
+                    "PATCH" => Method::PATCH,
+                    "DELETE" => Method::DELETE,
+                    _ => {
+                        self.notify(
+                            "Supported Git request methods are GET, POST, PUT, PATCH, and DELETE.",
+                        );
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let path = request
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('/');
+                let parts = path.split('/').collect::<Vec<_>>();
+                if path.is_empty()
+                    || parts
+                        .iter()
+                        .any(|part| part.is_empty() || *part == "." || *part == "..")
+                {
+                    self.notify("Enter a Git endpoint path such as remote/fetch or branch/create-and-checkout.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                let Some(project_ref) = self.workspace.page(Section::Projects).context.clone()
+                else {
+                    self.notify("Select a project before running a Git action.");
+                    self.section_text_focus = false;
+                    return;
+                };
+                let segments = std::iter::once("api".to_string())
+                    .chain(std::iter::once("git".to_string()))
+                    .chain(parts.into_iter().map(str::to_string))
+                    .collect::<Vec<_>>();
+                let mut query = request
+                    .get("query")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|query| {
+                        query
+                            .iter()
+                            .map(|(key, value)| {
+                                let value = value
+                                    .as_str()
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| value.to_string());
+                                (key.clone(), value)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let mut body = request
+                    .get("body")
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                if method == Method::GET {
+                    if !query.iter().any(|(key, _)| key == "project") {
+                        query.push(("project".into(), project_ref));
+                    }
+                    self.section_text_focus = false;
+                    self.workspace_request(
+                        Section::Projects,
+                        method,
+                        segments,
+                        query,
+                        body,
+                        WorkspaceActionEffect::Detail(format!("Git · {path}")),
+                    );
+                } else {
+                    if body.is_none() {
+                        body = Some(serde_json::json!({"project": project_ref}));
+                    } else if let Some(value) = &mut body
+                        && value.get("project").is_none()
+                        && let Some(object) = value.as_object_mut()
+                    {
+                        object.insert("project".into(), serde_json::Value::String(project_ref));
+                    }
+                    self.section_text_focus = false;
+                    self.workspace_confirm = Some(WorkspaceConfirm {
+                        label: format!(
+                            "Send {method_name} /api/git/{path}? Review the target project and operation before continuing."
+                        ),
+                        section: Section::Projects,
+                        method,
+                        segments,
+                        query,
+                        body,
+                        effect: WorkspaceActionEffect::ReloadGit,
+                    });
+                }
+            }
+            WorkspacePromptKind::GitBranchCreate { project_ref } => {
+                let branch = text.trim();
+                if branch.is_empty() {
+                    self.notify("Enter a branch name.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                self.section_text_focus = false;
+                self.workspace_confirm = Some(WorkspaceConfirm {
+                    label: format!("Create and check out branch {branch}?"),
+                    section: Section::Projects,
+                    method: Method::POST,
+                    segments: vec!["api".into(), "git".into(), "create-branch".into()],
+                    query: Vec::new(),
+                    body: Some(serde_json::json!({"project": project_ref, "branch": branch})),
+                    effect: WorkspaceActionEffect::ReloadGit,
+                });
+            }
+            WorkspacePromptKind::GitBranchRename {
+                project_ref,
+                old_branch,
+            } => {
+                let new_branch = text.trim();
+                if new_branch.is_empty() || new_branch == old_branch {
+                    self.notify("Enter a different, non-empty branch name.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                self.section_text_focus = false;
+                self.workspace_confirm = Some(WorkspaceConfirm {
+                    label: format!("Rename branch {old_branch} to {new_branch}?"),
+                    section: Section::Projects,
+                    method: Method::POST,
+                    segments: vec!["api".into(), "git".into(), "branch".into(), "rename".into()],
+                    query: Vec::new(),
+                    body: Some(serde_json::json!({
+                        "project": project_ref,
+                        "oldBranch": old_branch,
+                        "newBranch": new_branch,
+                    })),
+                    effect: WorkspaceActionEffect::ReloadGit,
+                });
+            }
+            WorkspacePromptKind::DatabaseTableOptions => {
+                let options = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(options) => options,
+                    Err(error) => {
+                        self.notify(format!("Enter valid filter and sort JSON: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let filters = options
+                    .get("filters")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                let sort = options
+                    .get("sort")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!([]));
+                if !filters.is_array() || !sort.is_array() {
+                    self.notify("filters and sort must both be JSON arrays.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                if let Some(scope) = self.workspace.page_mut(Section::Database).scope.as_mut() {
+                    scope["filters"] = filters;
+                    scope["sort"] = sort;
+                }
+                self.section_text_focus = false;
+                self.load_database_table(0);
+            }
+            WorkspacePromptKind::DatabasePaste => {
+                let mut payload = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        self.notify(format!("Enter valid database row JSON: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let Some(scope) = self.workspace.page(Section::Database).scope.clone() else {
+                    self.notify("Open a table before pasting rows.");
+                    self.section_text_focus = false;
+                    return;
+                };
+                if let Some(object) = payload.as_object_mut() {
+                    for field in ["tableName", "databaseName", "schemaName"] {
+                        if let Some(value) = scope.get(field) {
+                            object.insert(field.into(), value.clone());
+                        }
+                    }
+                }
+                self.section_text_focus = false;
+                self.workspace_confirm = Some(WorkspaceConfirm {
+                    label: "Paste these rows into the selected database table? The server validates column mappings and reports any rejected rows.".into(),
+                    section: Section::Database,
+                    method: Method::POST,
+                    segments: vec![
+                        "api".into(),
+                        "database".into(),
+                        "connections".into(),
+                        scope.get("connectionId").and_then(serde_json::Value::as_i64).unwrap_or_default().to_string(),
+                        "table-data".into(),
+                        "paste".into(),
+                    ],
+                    query: Vec::new(),
+                    body: Some(payload),
+                    effect: WorkspaceActionEffect::ReloadDatabaseTable,
+                });
+            }
+            WorkspacePromptKind::DatabaseApiRequest => {
+                let request = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        self.notify(format!("Enter valid database request JSON: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let method_name = request
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("POST")
+                    .trim()
+                    .to_ascii_uppercase();
+                let method = match method_name.as_str() {
+                    "GET" => Method::GET,
+                    "POST" => Method::POST,
+                    "PUT" => Method::PUT,
+                    "PATCH" => Method::PATCH,
+                    "DELETE" => Method::DELETE,
+                    _ => {
+                        self.notify("Supported database request methods are GET, POST, PUT, PATCH, and DELETE.");
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let path = request
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('/');
+                let parts = path.split('/').collect::<Vec<_>>();
+                if path.is_empty()
+                    || parts
+                        .iter()
+                        .any(|part| part.is_empty() || *part == "." || *part == "..")
+                {
+                    self.notify("Enter a database endpoint suffix such as jobs or connections/3/table-data/row-add.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                let segments = std::iter::once("api".to_string())
+                    .chain(std::iter::once("database".to_string()))
+                    .chain(parts.into_iter().map(str::to_string))
+                    .collect::<Vec<_>>();
+                let query = request
+                    .get("query")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|query| {
+                        query
+                            .iter()
+                            .map(|(key, value)| {
+                                (
+                                    key.clone(),
+                                    value
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| value.to_string()),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let mut body = request
+                    .get("body")
+                    .filter(|value| !value.is_null())
+                    .cloned();
+                if path == "transfers" && method == Method::POST {
+                    let Some(value) = body.take() else {
+                        self.notify("Database transfers require a source and target object.");
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    };
+                    let transfer = match serde_json::from_value::<DatabaseTransferRequest>(value) {
+                        Ok(transfer) => transfer,
+                        Err(error) => {
+                            self.notify(format!(
+                                "Enter a valid database transfer request: {error}"
+                            ));
+                            self.workspace_prompt = Some(prompt);
+                            self.section_text_focus = true;
+                            return;
+                        }
+                    };
+                    body = Some(
+                        serde_json::to_value(transfer)
+                            .expect("database transfer request serializes"),
+                    );
+                }
+                let title = format!("Database · {path}");
+                self.section_text_focus = false;
+                if method == Method::GET {
+                    self.workspace_request(
+                        Section::Database,
+                        method,
+                        segments,
+                        query,
+                        body,
+                        WorkspaceActionEffect::Detail(title),
+                    );
+                } else {
+                    let effect = if self.workspace.page(Section::Database).scope.is_some()
+                        && path.contains("table-data")
+                    {
+                        WorkspaceActionEffect::ReloadDatabaseTable
+                    } else {
+                        WorkspaceActionEffect::Detail(title)
+                    };
+                    self.workspace_confirm = Some(WorkspaceConfirm {
+                        label: format!(
+                            "Send {method_name} /api/database/{path}? Review the selected connection and table before continuing."
+                        ),
+                        section: Section::Database,
+                        method,
+                        segments,
+                        query,
+                        body,
+                        effect,
+                    });
+                }
+            }
+            WorkspacePromptKind::DatabaseExport {
+                connection_id,
+                scope,
+            } => {
+                self.section_text_focus = false;
+                self.database_export_to_local(connection_id, scope, text);
+            }
+            WorkspacePromptKind::DatabaseImport {
+                connection_id,
+                scope,
+            } => {
+                self.section_text_focus = false;
+                let path = std::path::PathBuf::from(text.trim());
+                if path.as_os_str().is_empty() {
+                    self.notify("Enter a local portable JSON file path.");
+                    return;
+                }
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let source = tokio::fs::read_to_string(&path).await.map_err(|error| {
+                            format!("Could not read {}: {error}", path.display())
+                        })?;
+                        serde_json::from_str::<serde_json::Value>(&source).map_err(|error| {
+                            format!("{} is not valid portable JSON: {error}", path.display())
+                        })
+                    }
+                    .await;
+                    let _ = tx.send(Msg::DatabaseImportReady {
+                        connection_id,
+                        scope,
+                        result,
+                    });
+                });
+            }
+            WorkspacePromptKind::EditorReplace { mut original } => {
+                let values = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(values) => values,
+                    Err(error) => {
+                        self.notify(format!("Enter valid search/replace JSON: {error}"));
+                        self.workspace_prompt = Some(prompt);
+                        self.section_text_focus = true;
+                        return;
+                    }
+                };
+                let find = values
+                    .get("find")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if find.is_empty() {
+                    self.notify("The find text cannot be empty.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                let replacement = values
+                    .get("replace")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let source = original.input.text().to_string();
+                let count = source.matches(find).count();
+                original.input.set(source.replace(find, replacement));
+                self.workspace_prompt = Some(*original);
+                self.section_text_focus = true;
+                self.notify(format!(
+                    "Replaced {count} occurrence(s). Continue editing; Enter saves the file."
+                ));
+            }
+            WorkspacePromptKind::EditorGotoLine { mut original } => {
+                let Ok(line) = text.parse::<usize>() else {
+                    self.notify("Enter a line number greater than zero.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                };
+                if !original.input.goto_line(line) {
+                    self.notify("That line is outside the file.");
+                    self.workspace_prompt = Some(prompt);
+                    self.section_text_focus = true;
+                    return;
+                }
+                self.workspace_prompt = Some(*original);
+                self.section_text_focus = true;
+            }
+            _ => unreachable!("special prompt kind was checked before submit"),
+        }
+    }
+
+    fn gateway_confirm_key(&mut self, key: KeyEvent) {
+        let Some(confirm) = self.gateway_confirm.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.section_text_focus = false;
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.section_text_focus = false;
+                let title = if confirm.path == "/admin/api-keys/create" {
+                    "New IO-Gateway API key · copy now"
+                } else {
+                    "Gateway mutation result"
+                };
+                self.gateway_request(
+                    confirm.method,
+                    confirm.path,
+                    confirm.query,
+                    confirm.body,
+                    title.into(),
+                );
+            }
+            _ => self.gateway_confirm = Some(confirm),
+        }
+    }
+
+    fn workspace_confirm_key(&mut self, key: KeyEvent) {
+        let Some(confirm) = self.workspace_confirm.take() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                self.section_text_focus = false;
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                self.section_text_focus = false;
+                if confirm.segments.first().map(String::as_str) == Some("__local-profile-delete") {
+                    if let Some(url) = confirm.segments.get(1) {
+                        self.config
+                            .server_profiles
+                            .retain(|profile| normalize_base_url(&profile.url) != *url);
+                        self.persist();
+                        self.settings_profiles_open();
+                        self.notify("Saved server profile removed from local TUI config.");
+                    }
+                    return;
+                }
+                if confirm.segments.first().map(String::as_str) == Some("__local-runtime-start") {
+                    self.start_local_runtime();
+                    return;
+                }
+                if confirm.segments.first().map(String::as_str) == Some("__local-runtime-stop") {
+                    self.stop_local_runtime();
+                    return;
+                }
+                self.workspace_request(
+                    confirm.section,
+                    confirm.method,
+                    confirm.segments,
+                    confirm.query,
+                    confirm.body,
+                    confirm.effect,
+                );
+            }
+            _ => self.workspace_confirm = Some(confirm),
+        }
+    }
+
+    fn on_terminal_workspace(
+        &mut self,
+        result: Result<iowb_protocol::TerminalWorkspaceResponse, ApiError>,
+    ) {
+        match result {
+            Ok(workspace) => {
+                let data = serde_json::to_value(&workspace).unwrap_or_default();
+                self.terminal.set_workspace(workspace);
+                let page = self.workspace.page_mut(Section::Terminal);
+                page.loaded = true;
+                page.loading = false;
+                page.error = None;
+                page.data = Some(data);
+                let panes = self
+                    .terminal
+                    .workspace
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|workspace| workspace.tabs.iter())
+                    .flat_map(|tab| tab.panes.iter())
+                    .filter(|pane| pane.process_id.is_some())
+                    .map(|pane| pane.id.clone())
+                    .collect::<Vec<_>>();
+                self.sync_terminal_sizes();
+                self.section_text_focus =
+                    self.section == Section::Terminal && self.terminal.active_pane().is_some();
+                self.subscribe_workspaces();
+                for pane_id in panes {
+                    self.fetch_terminal_snapshot(pane_id);
+                }
+            }
+            Err(error) => {
+                if error.unauthorized() {
+                    return self.session_expired();
+                }
+                self.terminal.loading = false;
+                self.terminal.error = Some(error.message.clone());
+                self.notify(format!("Terminal request failed: {}", error.message));
+            }
+        }
+    }
+
+    fn subscribe_workspaces(&self) {
+        let process_ids = self.terminal.process_ids();
+        self.send_ws(WsClientCommand::Subscribe {
+            topics: vec!["sessions".into(), "inbox".into()],
+            chat_session_ids: Some(self.chat.current_id.iter().cloned().collect()),
+            process_ids: Some(process_ids),
+        });
+    }
+
+    fn fetch_terminal_snapshot(&self, pane_id: String) {
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let segments = ["api", "terminal", "panes", pane_id.as_str(), "snapshot"];
+            let result = api
+                .request_json(
+                    Method::GET,
+                    &segments,
+                    &[("afterSequence", "0".into())],
+                    None,
+                )
+                .await;
+            let _ = tx.send(Msg::TerminalSnapshot { pane_id, result });
+        });
+    }
+
+    fn terminal_request(
+        &mut self,
+        method: Method,
+        segments: Vec<String>,
+        body: Option<serde_json::Value>,
+    ) {
+        self.terminal.loading = true;
+        self.terminal.error = None;
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let refs = segments.iter().map(String::as_str).collect::<Vec<_>>();
+            let result = api.request_json(method, &refs, &[], body).await;
+            let _ = tx.send(Msg::TerminalWorkspace(result));
+        });
+    }
+
+    fn on_terminal_resize(&mut self, cols: u16, rows: u16) {
+        if self.terminal_size == (cols, rows) {
+            return;
+        }
+        self.terminal_size = (cols, rows);
+        if self.section == Section::Terminal {
+            self.sync_terminal_sizes();
+        }
+    }
+
+    fn sync_terminal_sizes(&mut self) {
+        let (cols, rows) = self.terminal_size;
+        let sizes = self.terminal.pane_sizes(cols, rows);
+        let mut changed = Vec::new();
+        for (pane_id, pane_cols, pane_rows) in sizes {
+            let dimensions_changed = self
+                .terminal
+                .workspace
+                .as_ref()
+                .into_iter()
+                .flat_map(|workspace| workspace.tabs.iter())
+                .flat_map(|tab| tab.panes.iter())
+                .find(|pane| pane.id == pane_id)
+                .is_some_and(|pane| pane.cols != pane_cols || pane.rows != pane_rows);
+            if !dimensions_changed {
+                continue;
+            }
+            if let Some(pane) = self
+                .terminal
+                .workspace
+                .as_mut()
+                .into_iter()
+                .flat_map(|workspace| workspace.tabs.iter_mut())
+                .flat_map(|tab| tab.panes.iter_mut())
+                .find(|pane| pane.id == pane_id)
+            {
+                pane.cols = pane_cols;
+                pane.rows = pane_rows;
+            }
+            if let Some(view) = self.terminal.view_mut(&pane_id) {
+                view.resize(pane_rows, pane_cols);
+            }
+            changed.push((pane_id, pane_cols, pane_rows));
+        }
+        for (pane_id, pane_cols, pane_rows) in changed {
+            let api = self.api.clone();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let body = serde_json::json!({"cols": pane_cols, "rows": pane_rows});
+                let result = api
+                    .request_json(
+                        Method::POST,
+                        &["api", "terminal", "panes", &pane_id, "resize"],
+                        &[],
+                        Some(body),
+                    )
+                    .await;
+                let _ = tx.send(Msg::TerminalPaneResized { pane_id, result });
+            });
+        }
+    }
+
+    fn terminal_create_tab(&mut self, title: String, cwd: String) {
+        let (cols, rows) = self.terminal_size;
+        let request = iowb_protocol::TerminalTabCreateRequest {
+            title,
+            cwd,
+            cols: cols.saturating_sub(2).max(2),
+            rows: rows.saturating_sub(5).max(2),
+        };
+        let body = serde_json::to_value(request).expect("terminal tab request serializes");
+        self.terminal_request(
+            Method::POST,
+            vec!["api".into(), "terminal".into(), "tabs".into()],
+            Some(body),
+        );
+    }
+
+    fn terminal_split(&mut self, direction: iowb_protocol::TerminalSplitDirection) {
+        let Some(tab) = self.terminal.active_tab().cloned() else {
+            self.notify("Create a terminal tab first (Ctrl+Shift+F2).");
+            return;
+        };
+        let Some(pane) = self.terminal.active_pane().cloned() else {
+            return;
+        };
+        let request = iowb_protocol::TerminalPaneSplitRequest {
+            pane_id: pane.id,
+            direction,
+            cols: pane.cols,
+            rows: pane.rows,
+        };
+        let body = serde_json::to_value(request).expect("terminal split request serializes");
+        self.terminal_request(
+            Method::POST,
+            vec![
+                "api".into(),
+                "terminal".into(),
+                "tabs".into(),
+                tab.id,
+                "panes".into(),
+            ],
+            Some(body),
+        );
+    }
+
+    fn terminal_restart(&mut self) {
+        let Some(pane) = self.terminal.active_pane().cloned() else {
+            self.notify("Create a terminal tab first (Ctrl+Shift+F2).");
+            return;
+        };
+        let body = serde_json::to_value(iowb_protocol::ProcessResizeRequest {
+            cols: pane.cols,
+            rows: pane.rows,
+        })
+        .expect("terminal restart request serializes");
+        self.terminal_request(
+            Method::POST,
+            vec![
+                "api".into(),
+                "terminal".into(),
+                "panes".into(),
+                pane.id,
+                "restart".into(),
+            ],
+            Some(body),
+        );
+    }
+
+    fn terminal_set_cwd(&mut self, pane_id: String, cwd: String) {
+        let body = serde_json::to_value(iowb_protocol::TerminalPaneCwdRequest { cwd })
+            .expect("terminal cwd request serializes");
+        self.terminal_request(
+            Method::PUT,
+            vec![
+                "api".into(),
+                "terminal".into(),
+                "panes".into(),
+                pane_id,
+                "cwd".into(),
+            ],
+            Some(body),
+        );
+    }
+
+    fn terminal_rename_tab(&mut self, tab_id: String, title: String) {
+        let body = serde_json::to_value(iowb_protocol::TerminalTabRenameRequest { title })
+            .expect("terminal rename request serializes");
+        self.terminal_request(
+            Method::PUT,
+            vec!["api".into(), "terminal".into(), "tabs".into(), tab_id],
+            Some(body),
+        );
+    }
+
+    fn terminal_close_tab(&mut self, tab_id: String) {
+        self.terminal_request(
+            Method::DELETE,
+            vec!["api".into(), "terminal".into(), "tabs".into(), tab_id],
+            None,
+        );
+    }
+
+    fn terminal_close_pane(&mut self, tab_id: String, pane_id: String) {
+        self.terminal_request(
+            Method::DELETE,
+            vec![
+                "api".into(),
+                "terminal".into(),
+                "tabs".into(),
+                tab_id,
+                "panes".into(),
+                pane_id,
+            ],
+            None,
+        );
+    }
+
+    fn terminal_key(&mut self, key: KeyEvent) {
+        if self.terminal.prompt.is_some() {
+            return self.terminal_prompt_key(key);
+        }
+        let ctrl_shift = key
+            .modifiers
+            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        match (key.code, ctrl_shift) {
+            (KeyCode::F(2), true) => {
+                self.terminal.prompt = Some(TerminalPrompt {
+                    kind: TerminalPromptKind::CreateTitle,
+                    input: Input::default(),
+                });
+                self.section_text_focus = true;
+            }
+            (KeyCode::F(3), true) => {
+                self.terminal.switch_tab(1);
+                self.sync_terminal_sizes();
+            }
+            (KeyCode::F(4), true) => {
+                self.terminal.switch_tab(-1);
+                self.sync_terminal_sizes();
+            }
+            (KeyCode::F(5), true) => {
+                self.terminal_split(iowb_protocol::TerminalSplitDirection::Vertical)
+            }
+            (KeyCode::F(6), true) => {
+                self.terminal_split(iowb_protocol::TerminalSplitDirection::Horizontal)
+            }
+            (KeyCode::F(7), true) => {
+                let Some(tab) = self.terminal.active_tab() else {
+                    return;
+                };
+                let Some(pane) = self.terminal.active_pane() else {
+                    return;
+                };
+                self.terminal.prompt = Some(TerminalPrompt {
+                    kind: TerminalPromptKind::ConfirmClosePane {
+                        tab_id: tab.id.clone(),
+                        pane_id: pane.id.clone(),
+                    },
+                    input: Input::default(),
+                });
+                self.section_text_focus = true;
+            }
+            (KeyCode::F(8), true) => self.terminal_restart(),
+            (KeyCode::F(9), true) => {
+                let Some(tab) = self.terminal.active_tab() else {
+                    return;
+                };
+                let mut input = Input::default();
+                input.set(tab.title.clone());
+                self.terminal.prompt = Some(TerminalPrompt {
+                    kind: TerminalPromptKind::RenameTab {
+                        tab_id: tab.id.clone(),
+                    },
+                    input,
+                });
+                self.section_text_focus = true;
+            }
+            (KeyCode::F(10), true) => {
+                let Some(tab) = self.terminal.active_tab() else {
+                    return;
+                };
+                self.terminal.prompt = Some(TerminalPrompt {
+                    kind: TerminalPromptKind::ConfirmCloseTab {
+                        tab_id: tab.id.clone(),
+                    },
+                    input: Input::default(),
+                });
+                self.section_text_focus = true;
+            }
+            (KeyCode::F(12), true) => {
+                if let Some(pane) = self.terminal.active_pane() {
+                    let mut input = Input::default();
+                    input.set(pane.cwd.clone());
+                    self.terminal.prompt = Some(TerminalPrompt {
+                        kind: TerminalPromptKind::SetCwd {
+                            pane_id: pane.id.clone(),
+                        },
+                        input,
+                    });
+                    self.section_text_focus = true;
+                }
+            }
+            (KeyCode::Left, true) => self.terminal.focus_pane(-1),
+            (KeyCode::Right, true) => self.terminal.focus_pane(1),
+            (KeyCode::Up, true) => self.terminal.switch_tab(-1),
+            (KeyCode::Down, true) => self.terminal.switch_tab(1),
+            (KeyCode::PageUp, true) => self.terminal_scrollback(true),
+            (KeyCode::PageDown, true) => self.terminal_scrollback(false),
+            _ => {
+                let application_cursor = self
+                    .terminal
+                    .focused_parser_mut()
+                    .is_some_and(|parser| parser.screen().application_cursor());
+                let bytes = terminal_key_bytes(key, application_cursor);
+                if let Some(bytes) = bytes {
+                    self.send_terminal_input(&bytes);
+                }
+            }
+        }
+    }
+
+    fn terminal_prompt_key(&mut self, key: KeyEvent) {
+        let Some(mut prompt) = self.terminal.prompt.take() else {
+            return;
+        };
+        let closing = matches!(
+            &prompt.kind,
+            TerminalPromptKind::ConfirmCloseTab { .. }
+                | TerminalPromptKind::ConfirmClosePane { .. }
+        );
+        if closing {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.section_text_focus = self.terminal.active_pane().is_some();
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    match prompt.kind.clone() {
+                        TerminalPromptKind::ConfirmCloseTab { tab_id } => {
+                            self.terminal_close_tab(tab_id)
+                        }
+                        TerminalPromptKind::ConfirmClosePane { tab_id, pane_id } => {
+                            self.terminal_close_pane(tab_id, pane_id)
+                        }
+                        _ => {}
+                    }
+                    self.section_text_focus = self.terminal.active_pane().is_some();
+                }
+                _ => {
+                    self.terminal.prompt = Some(prompt);
+                }
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.section_text_focus = self.terminal.active_pane().is_some();
+            }
+            KeyCode::Enter => {
+                let value = prompt.input.text().trim().to_string();
+                let value_is_empty = value.is_empty();
+                match prompt.kind.clone() {
+                    TerminalPromptKind::CreateTitle if !value.is_empty() => {
+                        let mut input = Input::default();
+                        input.set(
+                            self.chat
+                                .session
+                                .as_ref()
+                                .map(|session| session.project_path.clone())
+                                .unwrap_or_default(),
+                        );
+                        self.terminal.prompt = Some(TerminalPrompt {
+                            kind: TerminalPromptKind::CreateCwd { title: value },
+                            input,
+                        });
+                    }
+                    TerminalPromptKind::CreateCwd { title } if !value.is_empty() => {
+                        self.terminal_create_tab(title, value);
+                    }
+                    TerminalPromptKind::RenameTab { tab_id } if !value.is_empty() => {
+                        self.terminal_rename_tab(tab_id, value);
+                    }
+                    TerminalPromptKind::SetCwd { pane_id } if !value.is_empty() => {
+                        self.terminal_set_cwd(pane_id, value);
+                    }
+                    _ => {
+                        self.notify("Enter a non-empty value.");
+                    }
+                }
+                if self.terminal.prompt.is_none() {
+                    if value_is_empty {
+                        self.terminal.prompt = Some(prompt.clone());
+                        self.section_text_focus = true;
+                    } else {
+                        self.section_text_focus = self.terminal.active_pane().is_some();
+                    }
+                }
+            }
+            KeyCode::Left => prompt.input.left(),
+            KeyCode::Right => prompt.input.right(),
+            KeyCode::Home => prompt.input.line_start(),
+            KeyCode::End => prompt.input.line_end(),
+            KeyCode::Backspace => prompt.input.backspace(),
+            KeyCode::Delete => prompt.input.delete(),
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                prompt.input.clear()
+            }
+            KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                prompt.input.delete_word_left()
+            }
+            KeyCode::Char(ch)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                prompt.input.insert(&ch.to_string());
+            }
+            _ => {}
+        }
+        if self.terminal.prompt.is_none() && !matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+            self.terminal.prompt = Some(prompt);
+        }
+    }
+
+    fn terminal_scrollback(&mut self, up: bool) {
+        if let Some(parser) = self.terminal.focused_parser_mut() {
+            let screen = parser.screen_mut();
+            let offset = screen.scrollback();
+            screen.set_scrollback(if up {
+                offset.saturating_add(5)
+            } else {
+                offset.saturating_sub(5)
+            });
+        }
+    }
+
+    fn send_terminal_input(&mut self, bytes: &[u8]) {
+        let Some((running, process_id)) = self
+            .terminal
+            .active_pane()
+            .map(|pane| (pane.running, pane.process_id.clone()))
+        else {
+            return;
+        };
+        if !running || process_id.is_none() {
+            self.notify("This pane is stopped. Press Ctrl+Shift+F8 to restart it.");
+            return;
+        }
+        self.send_ws(WsClientCommand::ProcessInput {
+            process_id: process_id.unwrap_or_default(),
+            data: String::new(),
+            data_base64: Some(STANDARD.encode(bytes)),
+        });
+    }
+
+    fn workspace_key(&mut self, key: KeyEvent) {
+        if self.section == Section::IoGateway && self.gateway_confirm.is_some() {
+            return self.gateway_confirm_key(key);
+        }
+        if self.workspace_prompt.is_some() {
+            return self.workspace_prompt_key(key);
+        }
+        if self.workspace_confirm.is_some() {
+            return self.workspace_confirm_key(key);
+        }
+        if key.code == KeyCode::Esc {
+            if self.section == Section::Settings
+                && let Some(title) = self
+                    .workspace
+                    .page(Section::Settings)
+                    .detail_title
+                    .as_deref()
+                && crate::workspace::documentation_topics()
+                    .iter()
+                    .any(|topic| {
+                        topic.get("title").and_then(serde_json::Value::as_str) == Some(title)
+                    })
+            {
+                self.workspace.clear_detail(Section::Settings);
+                self.workspace.page_mut(Section::Settings).detail_title =
+                    Some("Documentation".into());
+                self.section_text_focus = false;
+                return;
+            }
+            if self.section == Section::Database
+                && self
+                    .workspace
+                    .page(Section::Database)
+                    .detail_title
+                    .as_deref()
+                    == Some("Row view")
+            {
+                if let Some(scope) = self.workspace.page(Section::Database).scope.as_ref() {
+                    let title = scope
+                        .get("returnTitle")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Table data")
+                        .to_string();
+                    self.workspace.page_mut(Section::Database).detail_title = Some(title);
+                }
+                self.section_text_focus = false;
+                return;
+            }
+            if self.workspace.page(self.section).detail.is_some() {
+                self.workspace.clear_detail(self.section);
+            } else if self.section == Section::Projects {
+                self.projects_panel_open = false;
+            } else {
+                self.switch_section(Section::Projects);
+            }
+            self.section_text_focus = false;
+            return;
+        }
+        let page = self.workspace.page(self.section);
+        let data = if self.section == Section::IoGateway {
+            page.data.as_ref()
+        } else {
+            page.detail.as_ref().or(page.data.as_ref())
+        };
+        let count = workspace_items(self.section, data).len();
+        let selected =
+            crate::workspace::workspace_record(self.section, data, page.selected).cloned();
+        let selected_index = page.selected;
+        let database_table = self.section == Section::Database && self.database_is_table_view();
+        match key.code {
+            KeyCode::Enter if self.section == Section::Settings => self.workspace_enter(selected),
+            KeyCode::Char('r') if self.section == Section::Schedule => {
+                self.schedule_run_action(selected)
+            }
+            KeyCode::Char('r') if self.section == Section::Settings => {
+                if self
+                    .workspace
+                    .page(Section::Settings)
+                    .detail_title
+                    .as_deref()
+                    == Some("Local runtime")
+                {
+                    self.settings_local_runtime_open();
+                } else if self
+                    .workspace
+                    .page(Section::Settings)
+                    .detail_title
+                    .as_deref()
+                    == Some("Server status")
+                {
+                    self.settings_open_action(0);
+                } else {
+                    self.load_section(Section::Settings);
+                }
+            }
+            KeyCode::Char('r') if self.section != Section::Schedule => {
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status")
+                {
+                    self.load_git_status();
+                } else if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Branches")
+                {
+                    self.git_list_action("branches", "Branches");
+                } else if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("History")
+                {
+                    self.git_list_action("commits", "History");
+                } else if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files"))
+                {
+                    self.project_files_action(None);
+                } else if self.section == Section::Database && self.database_is_table_view() {
+                    let offset = self
+                        .workspace
+                        .page(Section::Database)
+                        .scope
+                        .as_ref()
+                        .and_then(|scope| scope.get("offset"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    self.load_database_table(offset);
+                } else {
+                    self.load_section(self.section);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.workspace.move_selection(self.section, -1, count)
+            }
+            KeyCode::Down if self.section == Section::Database => {
+                self.workspace.move_selection(self.section, 1, count)
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.section != Section::Database => {
+                self.workspace.move_selection(self.section, 1, count)
+            }
+            KeyCode::PageUp if database_table => self.database_table_page_action(false),
+            KeyCode::PageDown if database_table => self.database_table_page_action(true),
+            KeyCode::PageUp if self.section == Section::Database => {
+                let page = self.workspace.page_mut(Section::Database);
+                page.detail_scroll = page.detail_scroll.saturating_sub(10);
+            }
+            KeyCode::PageDown if self.section == Section::Database => {
+                let page = self.workspace.page_mut(Section::Database);
+                page.detail_scroll = page.detail_scroll.saturating_add(10);
+            }
+            KeyCode::Char('[') if database_table => self.database_table_page_action(false),
+            KeyCode::Char(']') if database_table => self.database_table_page_action(true),
+            KeyCode::Enter => self.workspace_enter(selected),
+            KeyCode::Char('n') if self.section == Section::IoGateway => {
+                let initial = self.config.io_gateway_url.clone().unwrap_or_default();
+                self.open_workspace_prompt(
+                    "Configure IO-Gateway URL",
+                    "Enter the gateway root URL, such as https://gateway.example. Only this non-secret URL is saved; gateway keys and admin cookies stay in memory.",
+                    initial,
+                    WorkspacePromptKind::GatewayConfigure,
+                );
+            }
+            KeyCode::Char('l') if self.section == Section::IoGateway => {
+                if self.config.io_gateway_url.is_none() {
+                    self.notify("Set an IO-Gateway URL first (n).");
+                } else {
+                    self.open_workspace_prompt(
+                        "IO-Gateway admin sign-in",
+                        "Enter the current OTP and optional administrator API key as JSON. These values are used for this process only.",
+                        "{\n  \"otp\": \"\",\n  \"adminApiKey\": \"\"\n}".into(),
+                        WorkspacePromptKind::GatewayLogin,
+                    );
+                }
+            }
+            KeyCode::Char('a') if self.section == Section::IoGateway => {
+                self.open_workspace_prompt(
+                    "IO-Gateway API request",
+                    "Use a path on the configured host. GET runs directly; POST/PUT/PATCH/DELETE show a confirmation. Use either a JSON body or form fields. This client never sends the Workbench bearer token.",
+                    "{\n  \"method\": \"GET\",\n  \"path\": \"/admin/session\",\n  \"query\": {},\n  \"body\": null\n}".into(),
+                    WorkspacePromptKind::GatewayRequest,
+                );
+            }
+            KeyCode::Char('x') if self.section == Section::IoGateway => {
+                self.gateway_cookie = None;
+                self.gateway_admin_api_key = None;
+                self.notify("Cleared the in-memory IO-Gateway admin session.");
+                self.load_gateway();
+            }
+            KeyCode::Char('f') if self.section == Section::Projects => {
+                self.project_files_action(selected)
+            }
+            KeyCode::Char('g') if self.section == Section::Projects => {
+                self.project_git_action(selected)
+            }
+            KeyCode::Char('n')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_create_action()
+            }
+            KeyCode::Char('n')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Branches") =>
+            {
+                self.git_branch_create_action()
+            }
+            KeyCode::Char('/')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.open_workspace_prompt(
+                    "Filter current folder",
+                    "Search file and folder names in the currently listed directory. Clear the query to restore the full folder listing.",
+                    String::new(),
+                    WorkspacePromptKind::ProjectFileSearch,
+                );
+            }
+            KeyCode::Char('m')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_rename_action(selected)
+            }
+            KeyCode::Char('u')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_upload_action()
+            }
+            KeyCode::Char('v')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_download_action(selected)
+            }
+            KeyCode::Char('n') if self.section == Section::Projects => self.project_create_action(),
+            KeyCode::Char('c')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Branches") =>
+            {
+                self.git_branch_checkout_action(selected)
+            }
+            KeyCode::Char('c')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_copy_action(selected)
+            }
+            KeyCode::Char('c')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_commit_action()
+            }
+            KeyCode::Char('c') if self.section == Section::Projects => self.project_clone_action(),
+            KeyCode::Char('e')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Branches") =>
+            {
+                self.git_branch_rename_action(selected)
+            }
+            KeyCode::Char('e')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_edit_action(selected)
+            }
+            KeyCode::Char('e')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("File ·")) =>
+            {
+                self.project_file_edit_action(selected)
+            }
+            KeyCode::Char('e') if self.section == Section::Projects => {
+                self.project_rename_action(selected)
+            }
+            KeyCode::Char('d')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Branches") =>
+            {
+                self.git_branch_delete_action(selected)
+            }
+            KeyCode::Char('d')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Files")) =>
+            {
+                self.project_file_delete_action(selected)
+            }
+            KeyCode::Char('d') if self.section == Section::Projects => {
+                self.project_delete_action(selected)
+            }
+            KeyCode::Char('s')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_file_action(selected, "stage")
+            }
+            KeyCode::Char('u')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_file_action(selected, "unstage")
+            }
+            KeyCode::Char('x')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_discard_action(selected)
+            }
+            KeyCode::Char('b')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("branches", "Branches")
+            }
+            KeyCode::Char('h')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("commits", "History")
+            }
+            KeyCode::Char('T')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("tags", "Tags")
+            }
+            KeyCode::Char('S')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("stashes", "Stashes")
+            }
+            KeyCode::Char('R')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("remotes", "Remotes")
+            }
+            KeyCode::Char('o')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("conflicts", "Conflicts")
+            }
+            KeyCode::Char('O')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_list_action("operation-state", "Git operation state")
+            }
+            KeyCode::Char('a')
+                if self.section == Section::Projects
+                    && self
+                        .workspace
+                        .page(Section::Projects)
+                        .detail_title
+                        .as_deref()
+                        == Some("Git status") =>
+            {
+                self.git_api_action()
+            }
+            KeyCode::Char('n') if database_table => self.database_row_add_action(),
+            KeyCode::Char('n') if self.section == Section::Database => {
+                self.database_connection_action(None)
+            }
+            KeyCode::Char('e') if database_table => self.database_row_edit_action(selected),
+            KeyCode::Char('e') if self.section == Section::Database => {
+                self.database_connection_action(selected)
+            }
+            KeyCode::Char('d') if database_table => self.database_row_delete_action(selected),
+            KeyCode::Char('d') if self.section == Section::Database => {
+                self.database_delete_action(selected)
+            }
+            KeyCode::Char('t') if self.section == Section::Database => {
+                self.database_test_action(selected)
+            }
+            KeyCode::Char('q') if self.section == Section::Database => self.database_query_action(),
+            KeyCode::Char('j') if self.section == Section::Database => self.workspace_request(
+                Section::Database,
+                Method::GET,
+                vec!["api".into(), "database".into(), "jobs".into()],
+                Vec::new(),
+                None,
+                WorkspaceActionEffect::Detail("Transfer jobs".into()),
+            ),
+            KeyCode::Char('f') if database_table => self.database_table_options_action(),
+            KeyCode::Char('p') if database_table => self.database_paste_action(),
+            KeyCode::Char('x') if database_table => self.database_export_action(),
+            KeyCode::Char('i') if self.section == Section::Database => {
+                self.database_import_action()
+            }
+            KeyCode::Char('T') if database_table => self.database_transfer_action(),
+            KeyCode::Char('a') if self.section == Section::Database => self.database_api_action(),
+            KeyCode::Char('n') if self.section == Section::Schedule => {
+                self.schedule_edit_action(None)
+            }
+            KeyCode::Char('e') if self.section == Section::Schedule => {
+                self.schedule_edit_action(selected)
+            }
+            KeyCode::Char('r') if self.section == Section::Schedule => {
+                self.schedule_run_action(selected)
+            }
+            KeyCode::Char('d') if self.section == Section::Schedule => {
+                self.schedule_delete_action(selected)
+            }
+            KeyCode::Char(' ') if self.section == Section::Schedule => {
+                self.schedule_toggle_action(selected)
+            }
+            KeyCode::Char('a') if self.section == Section::Schedule => {
+                self.schedule_allow_tool_action(selected)
+            }
+            KeyCode::Char('m') if self.section == Section::Notifications => {
+                self.notification_read_action(selected)
+            }
+            KeyCode::Char('R') if self.section == Section::Notifications => self.workspace_request(
+                Section::Notifications,
+                Method::POST,
+                vec!["api".into(), "notifications".into(), "read-all".into()],
+                Vec::new(),
+                Some(serde_json::json!({})),
+                WorkspaceActionEffect::Refresh,
+            ),
+            KeyCode::Char('d') if self.section == Section::Notifications => {
+                self.notification_delete_action(selected)
+            }
+            KeyCode::Char('n')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("API keys") =>
+            {
+                self.api_key_create_action()
+            }
+            KeyCode::Char('n')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Credentials") =>
+            {
+                self.credential_create_action()
+            }
+            KeyCode::Char('p')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Server status") =>
+            {
+                self.settings_profiles_open()
+            }
+            KeyCode::Char('l')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Server status") =>
+            {
+                self.settings_local_runtime_open()
+            }
+            KeyCode::Char('s')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Local runtime") =>
+            {
+                self.local_runtime_start_action()
+            }
+            KeyCode::Char('x')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Local runtime") =>
+            {
+                self.local_runtime_stop_action()
+            }
+            KeyCode::Char('n')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Server profiles") =>
+            {
+                self.open_workspace_prompt(
+                    "Add server profile",
+                    "Enter a display name and a server URL. Sign-in credentials are saved only after you connect to that profile.",
+                    "{\n  \"name\": \"\",\n  \"url\": \"http://127.0.0.1:8787\"\n}".into(),
+                    WorkspacePromptKind::ServerProfileCreate,
+                );
+            }
+            KeyCode::Char('p')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Server profiles") =>
+            {
+                self.settings_open_action(0)
+            }
+            KeyCode::Char('p')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| title.starts_with("Agent accounts")) =>
+            {
+                self.settings_agent_provider = match self.settings_agent_provider.as_str() {
+                    "claude" => "codex".into(),
+                    "codex" => "gemini".into(),
+                    _ => "claude".into(),
+                };
+                self.workspace.page_mut(Section::Settings).detail_title = Some(format!(
+                    "Agent accounts, permissions, and MCP · {}",
+                    self.settings_agent_provider
+                ));
+                self.notify(format!("Agent provider: {}", self.settings_agent_provider));
+            }
+            KeyCode::Char('a')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Appearance · local TUI settings") =>
+            {
+                let palette = ["cyan", "blue", "green", "yellow", "magenta"];
+                let current = palette
+                    .iter()
+                    .position(|accent| *accent == self.config.appearance.accent)
+                    .unwrap_or(0);
+                self.config.appearance.accent = palette[(current + 1) % palette.len()].into();
+                self.appearance = self.config.appearance.clone();
+                self.update_appearance_detail();
+                self.persist();
+            }
+            KeyCode::Char('c')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        == Some("Appearance · local TUI settings") =>
+            {
+                self.config.appearance.compact_navigation =
+                    !self.config.appearance.compact_navigation;
+                self.appearance = self.config.appearance.clone();
+                self.update_appearance_detail();
+                self.persist();
+            }
+            KeyCode::Char('/')
+                if self.section == Section::Settings
+                    && self
+                        .workspace
+                        .page(Section::Settings)
+                        .detail_title
+                        .as_deref()
+                        .is_some_and(|title| {
+                            title == "Documentation"
+                                || title.starts_with("Key mappings")
+                                || title == "Getting started"
+                                || title == "Chat"
+                                || title == "Files and Git"
+                                || title == "Terminal"
+                                || title == "Database and IO-Gateway"
+                                || title == "Settings"
+                                || title == "Schedule and Notifications"
+                        }) =>
+            {
+                self.open_workspace_prompt(
+                    "Search documentation",
+                    "Search topic titles and text. Leave blank to show every built-in topic.",
+                    self.settings_document_query.clone(),
+                    WorkspacePromptKind::DocumentationSearch,
+                );
+            }
+            KeyCode::Char('p') if self.section == Section::Notifications => {
+                self.config.desktop_notifications = !self.config.desktop_notifications;
+                self.persist();
+                self.notify(if self.config.desktop_notifications {
+                    if desktop_notifications_supported() {
+                        "Desktop notifications enabled. New inbox items use the OS adapter when available."
+                    } else {
+                        "Desktop notification commands are not supported on this platform; the inbox stays available."
+                    }
+                } else {
+                    "Desktop notifications disabled."
+                });
+            }
+            KeyCode::Char('d') if self.section == Section::Settings => {
+                if self
+                    .workspace
+                    .page(Section::Settings)
+                    .detail_title
+                    .as_deref()
+                    == Some("Server profiles")
+                {
+                    self.server_profile_delete_action(selected)
+                } else {
+                    self.settings_delete_action(selected)
+                }
+            }
+            KeyCode::Char(' ') if self.section == Section::Settings => {
+                self.settings_toggle_action(selected)
+            }
+            KeyCode::Char('e') if self.section == Section::Settings => {
+                self.settings_edit_action(selected_index)
+            }
+            _ => {}
+        }
+    }
+
+    fn open_workspace_prompt(
+        &mut self,
+        title: impl Into<String>,
+        help: impl Into<String>,
+        initial: String,
+        kind: WorkspacePromptKind,
+    ) {
+        let mut input = Input::default();
+        input.set(initial);
+        self.workspace_prompt = Some(WorkspacePrompt {
+            title: title.into(),
+            help: help.into(),
+            input,
+            kind,
+        });
+        self.section_text_focus = true;
+    }
+
+    fn workspace_request_prompt(
+        &mut self,
+        title: impl Into<String>,
+        help: impl Into<String>,
+        initial: String,
+        method: Method,
+        segments: Vec<String>,
+        query: Vec<(String, String)>,
+        effect: WorkspaceActionEffect,
+    ) {
+        self.open_workspace_prompt(
+            title,
+            help,
+            initial,
+            WorkspacePromptKind::JsonRequest {
+                method,
+                segments,
+                query,
+                effect,
+            },
+        );
+    }
+
+    fn workspace_enter(&mut self, selected: Option<serde_json::Value>) {
+        if self.section == Section::Settings
+            && selected.is_none()
+            && self
+                .workspace
+                .page(Section::Settings)
+                .detail_title
+                .is_none()
+        {
+            self.settings_open_action(self.workspace.page(Section::Settings).selected);
+            return;
+        }
+        let Some(selected) = selected else { return };
+        match self.section {
+            Section::Projects => self.project_enter(selected),
+            Section::Database => self.database_enter(selected),
+            Section::Notifications => {
+                let Some(id) = selected.get("id").and_then(serde_json::Value::as_str) else {
+                    return;
+                };
+                self.notification_read_action(Some(selected.clone()));
+                self.workspace_request(
+                    Section::Notifications,
+                    Method::GET,
+                    vec!["api".into(), "notifications".into(), id.into()],
+                    Vec::new(),
+                    None,
+                    WorkspaceActionEffect::Detail("Notification report".into()),
+                );
+            }
+            Section::Schedule => {
+                if self
+                    .workspace
+                    .page(Section::Schedule)
+                    .detail_title
+                    .as_deref()
+                    == Some("Recent runs")
+                {
+                    self.workspace.clear_detail(Section::Schedule);
+                    return;
+                }
+                let Some(id) = selected.get("id").and_then(serde_json::Value::as_str) else {
+                    return;
+                };
+                self.workspace.page_mut(Section::Schedule).context = Some(id.to_string());
+                self.workspace_request(
+                    Section::Schedule,
+                    Method::GET,
+                    vec!["api".into(), "schedules".into(), id.into(), "runs".into()],
+                    Vec::new(),
+                    None,
+                    WorkspaceActionEffect::Detail("Recent runs".into()),
+                );
+            }
+            Section::Settings => {
+                match self
+                    .workspace
+                    .page(Section::Settings)
+                    .detail_title
+                    .as_deref()
+                {
+                    Some("Server profiles") => self.settings_profile_switch(Some(selected)),
+                    Some("Documentation") => {
+                        if let Some(topic) = crate::workspace::workspace_record(
+                            Section::Settings,
+                            self.workspace.page(Section::Settings).data.as_ref(),
+                            self.workspace.page(Section::Settings).selected,
+                        )
+                        .cloned()
+                        {
+                            let title = topic
+                                .get("title")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("Documentation")
+                                .to_string();
+                            self.workspace.page_mut(Section::Settings).detail = Some(topic);
+                            self.workspace.page_mut(Section::Settings).detail_title = Some(title);
+                        }
+                    }
+                    Some("Local runtime") => {}
+                    Some(_) => {}
+                    None => {
+                        self.settings_open_action(self.workspace.page(Section::Settings).selected)
+                    }
+                }
+            }
+            Section::IoGateway => self.gateway_enter(selected),
+            Section::Terminal => {}
+        }
+    }
+
+    fn gateway_enter(&mut self, selected: serde_json::Value) {
+        if let Some(path) = selected.get("path").and_then(serde_json::Value::as_str) {
+            if let Some(method) = selected.get("method").and_then(serde_json::Value::as_str) {
+                let request = serde_json::json!({
+                    "method": method,
+                    "path": path,
+                    "query": selected.get("query").cloned().unwrap_or_else(|| serde_json::json!({})),
+                    "body": selected.get("body").cloned().unwrap_or(serde_json::Value::Null),
+                    "form": selected.get("form").cloned().unwrap_or(serde_json::Value::Null),
+                });
+                let name = selected
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("IO-Gateway API action");
+                let help = selected
+                    .get("requestHelp")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Edit the request JSON. Non-GET calls require confirmation.");
+                self.open_workspace_prompt(
+                    format!("{name} · request"),
+                    help,
+                    serde_json::to_string_pretty(&request).unwrap_or_default(),
+                    WorkspacePromptKind::GatewayRequest,
+                );
+                return;
+            }
+            let query = if path == "/usage/mobile.json" {
+                vec![
+                    ("hours".into(), "24".into()),
+                    ("bucket_minutes".into(), "15".into()),
+                    ("per_model".into(), "false".into()),
+                ]
+            } else if path == "/usage/context-history.json" {
+                vec![
+                    ("hours".into(), "24".into()),
+                    ("bucket_minutes".into(), "15".into()),
+                    ("per_model".into(), "false".into()),
+                ]
+            } else {
+                Vec::new()
+            };
+            let title = selected
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(path)
+                .to_string();
+            self.gateway_request(Method::GET, path.into(), query, None, title);
+            return;
+        }
+        let page = self.workspace.page_mut(Section::IoGateway);
+        page.detail = Some(selected.clone());
+        page.detail_title = Some(
+            selected
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Gateway item")
+                .to_string(),
+        );
+    }
+
+    fn project_enter(&mut self, selected: serde_json::Value) {
+        let detail_title = self.workspace.page(Section::Projects).detail_title.clone();
+        if detail_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("Files"))
+        {
+            let kind = selected
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if kind == "directory" {
+                self.project_files_action(Some(selected));
+            } else {
+                self.project_file_open_action(selected);
+            }
+            return;
+        }
+        if detail_title.as_deref() == Some("Git status") {
+            if let Some(path) = selected.get("path").and_then(serde_json::Value::as_str) {
+                let Some(project) = self.workspace.page(Section::Projects).context.clone() else {
+                    return;
+                };
+                let staged = selected
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|status| {
+                        status
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch != ' ' && ch != '?')
+                    });
+                self.workspace_request(
+                    Section::Projects,
+                    Method::GET,
+                    vec!["api".into(), "git".into(), "diff".into()],
+                    vec![
+                        ("project".into(), project),
+                        ("file".into(), path.into()),
+                        ("staged".into(), staged.to_string()),
+                    ],
+                    None,
+                    WorkspaceActionEffect::Detail(format!("Git diff · {path}")),
+                );
+            }
+            return;
+        }
+        if detail_title.as_deref() == Some("Project sessions") {
+            if let Some(id) = selected.get("id").and_then(serde_json::Value::as_str) {
+                self.projects_panel_open = false;
+                self.open_session(id.to_string());
+            }
+            return;
+        }
+        let Some(project_ref) = selected.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        self.workspace.page_mut(Section::Projects).context = selected
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        self.workspace_request(
+            Section::Projects,
+            Method::GET,
+            vec![
+                "api".into(),
+                "projects".into(),
+                project_ref.into(),
+                "sessions".into(),
+            ],
+            vec![("limit".into(), "50".into()), ("offset".into(), "0".into())],
+            None,
+            WorkspaceActionEffect::Detail("Project sessions".into()),
+        );
+    }
+
+    fn project_reference(&self, selected: Option<&serde_json::Value>) -> Option<String> {
+        if self.workspace.page(Section::Projects).detail.is_some() {
+            return self.workspace.page(Section::Projects).context.clone();
+        }
+        selected
+            .and_then(|item| item.get("id").and_then(serde_json::Value::as_str))
+            .map(str::to_string)
+            .or_else(|| self.workspace.page(Section::Projects).context.clone())
+    }
+
+    fn project_files_action(&mut self, selected: Option<serde_json::Value>) {
+        let project_ref = self.project_reference(selected.as_ref());
+        let Some(project_ref) = project_ref else {
+            self.notify("Select a project first.");
+            return;
+        };
+        let in_files = self
+            .workspace
+            .page(Section::Projects)
+            .detail_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("Files"));
+        if in_files
+            && selected
+                .as_ref()
+                .and_then(|item| item.get("type"))
+                .and_then(serde_json::Value::as_str)
+                == Some("directory")
+        {
+            if let Some(path) = selected
+                .as_ref()
+                .and_then(|item| item.get("path"))
+                .and_then(serde_json::Value::as_str)
+            {
+                self.workspace.page_mut(Section::Projects).path = path.to_string();
+            }
+        } else if !in_files {
+            self.workspace.page_mut(Section::Projects).path.clear();
+        }
+        let directory = self.workspace.page(Section::Projects).path.clone();
+        self.workspace.page_mut(Section::Projects).context = Some(project_ref.clone());
+        self.workspace_request(
+            Section::Projects,
+            Method::GET,
+            vec!["api".into(), "projects".into(), project_ref, "files".into()],
+            vec![
+                (
+                    "dirPath".into(),
+                    if directory.is_empty() {
+                        ".".into()
+                    } else {
+                        directory.clone()
+                    },
+                ),
+                ("maxDepth".into(), "1".into()),
+            ],
+            None,
+            WorkspaceActionEffect::Detail(if directory.is_empty() {
+                "Files".into()
+            } else {
+                format!("Files · {directory}")
+            }),
+        );
+    }
+
+    fn project_git_action(&mut self, selected: Option<serde_json::Value>) {
+        if let Some(project_ref) = self.project_reference(selected.as_ref()) {
+            self.workspace.page_mut(Section::Projects).context = Some(project_ref);
+            self.load_git_status();
+        } else {
+            self.notify("Select a project first.");
+        }
+    }
+
+    fn load_git_status(&mut self) {
+        let Some(project_path) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project first.");
+            return;
+        };
+        self.workspace_request(
+            Section::Projects,
+            Method::GET,
+            vec!["api".into(), "git".into(), "status".into()],
+            vec![("project".into(), project_path)],
+            None,
+            WorkspaceActionEffect::Detail("Git status".into()),
+        );
+    }
+
+    fn project_create_action(&mut self) {
+        self.workspace_request_prompt(
+            "Add project",
+            "Enter a JSON object with the existing workspace path, for example {\"path\":\"/work/app\"}.",
+            "{\n  \"path\": \"\"\n}".into(),
+            Method::POST,
+            vec!["api".into(), "projects".into(), "create".into()],
+            Vec::new(),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn project_clone_action(&mut self) {
+        self.workspace_request_prompt(
+            "Create or clone workspace",
+            "Use workspaceType=\"new\" with path and githubUrl to clone, or workspaceType=\"existing\" to add a folder.",
+            "{\n  \"workspaceType\": \"new\",\n  \"path\": \"\",\n  \"githubUrl\": \"\"\n}".into(),
+            Method::POST,
+            vec!["api".into(), "projects".into(), "create-workspace".into()],
+            Vec::new(),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn project_rename_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = item.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        self.workspace_request_prompt(
+            "Rename project",
+            "This changes its Workbench label, not the directory on disk.",
+            serde_json::json!({"name": name}).to_string(),
+            Method::PATCH,
+            vec!["api".into(), "projects".into(), project_ref.into()],
+            Vec::new(),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn project_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = item.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(project_ref);
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Remove project {name} from Workbench? The directory stays on disk."),
+            section: Section::Projects,
+            method: Method::DELETE,
+            segments: vec!["api".into(), "projects".into(), project_ref.into()],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn project_file_open_action(&mut self, selected: serde_json::Value) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let Some(path) = selected.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        self.workspace_request(
+            Section::Projects,
+            Method::GET,
+            vec![
+                "api".into(),
+                "projects".into(),
+                project_ref,
+                "files".into(),
+                "content".into(),
+            ],
+            vec![("filePath".into(), path.into())],
+            None,
+            WorkspaceActionEffect::Detail(format!("File · {path}")),
+        );
+    }
+
+    fn project_file_edit_action(&mut self, selected: Option<serde_json::Value>) {
+        if let Some(content) = self.workspace.page(Section::Projects).detail.as_ref()
+            && let Some(text) = content.get("content").and_then(serde_json::Value::as_str)
+        {
+            let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+                return;
+            };
+            let path = content
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            self.open_workspace_prompt(
+                format!("Edit {}", path),
+                "Ctrl+J inserts a newline. Enter saves the file through Workbench; Esc discards this editor buffer.",
+                text.into(),
+                WorkspacePromptKind::WriteFile { project_ref, path },
+            );
+            return;
+        }
+        if let Some(selected) = selected {
+            self.project_file_open_action(selected);
+        }
+    }
+
+    fn project_file_create_action(&mut self) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let directory = self.workspace.page(Section::Projects).path.clone();
+        let initial_path = if directory.is_empty() {
+            "new-file.txt".into()
+        } else {
+            format!("{directory}/new-file.txt")
+        };
+        self.workspace_request_prompt(
+            "Create file or folder",
+            "Set filePath relative to the project. Set directory=true to create a folder.",
+            serde_json::json!({"filePath": initial_path, "content":"", "directory":false})
+                .to_string(),
+            Method::POST,
+            vec![
+                "api".into(),
+                "projects".into(),
+                project_ref,
+                "files".into(),
+                "create".into(),
+            ],
+            Vec::new(),
+            WorkspaceActionEffect::ReloadFiles,
+        );
+    }
+
+    fn project_file_rename_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(path);
+        self.workspace_request_prompt(
+            "Rename or move file",
+            "Enter the new project relative path. Moving is a rename to another folder path.",
+            serde_json::json!({"oldPath": path, "newPath": name}).to_string(),
+            Method::PUT,
+            vec![
+                "api".into(),
+                "projects".into(),
+                project_ref,
+                "files".into(),
+                "rename".into(),
+            ],
+            Vec::new(),
+            WorkspaceActionEffect::ReloadFiles,
+        );
+    }
+
+    fn project_file_copy_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let parent = path
+            .rsplit_once('/')
+            .map(|(parent, _)| format!("{parent}/"))
+            .unwrap_or_default();
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("copy");
+        self.workspace_request_prompt(
+            "Copy file",
+            "Enter the target path relative to the project. The source remains unchanged.",
+            serde_json::json!({"sourcePath": path, "targetPath": format!("{parent}{name}.copy")})
+                .to_string(),
+            Method::POST,
+            vec![
+                "api".into(),
+                "projects".into(),
+                project_ref,
+                "files".into(),
+                "copy".into(),
+            ],
+            Vec::new(),
+            WorkspaceActionEffect::ReloadFiles,
+        );
+    }
+
+    fn project_file_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Delete project file or folder {path}?"),
+            section: Section::Projects,
+            method: Method::DELETE,
+            segments: vec!["api".into(), "projects".into(), project_ref, "files".into()],
+            query: Vec::new(),
+            body: Some(serde_json::json!({"filePath": path})),
+            effect: WorkspaceActionEffect::ReloadFiles,
+        });
+    }
+
+    fn project_file_upload_action(&mut self) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before uploading a file.");
+            return;
+        };
+        let target_path = self.workspace.page(Section::Projects).path.clone();
+        self.open_workspace_prompt(
+            "Upload a file",
+            "Enter a local file path. The file is uploaded to the currently open project folder. Existing project paths follow the server's overwrite behavior.",
+            String::new(),
+            WorkspacePromptKind::ProjectFileUpload {
+                project_ref,
+                target_path,
+            },
+        );
+    }
+
+    fn upload_project_file(
+        &mut self,
+        project_ref: String,
+        target_path: String,
+        local_path: String,
+    ) {
+        let local_path = std::path::PathBuf::from(local_path.trim());
+        let Some(file_name) = local_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+        else {
+            self.notify("Enter a local file path that includes a file name.");
+            return;
+        };
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let bytes = tokio::fs::read(&local_path)
+                    .await
+                    .map_err(|error| format!("Could not read local file: {error}"))?;
+                let response = api
+                    .upload_project_file(&project_ref, &target_path, &file_name, bytes)
+                    .await
+                    .map_err(|error| error.message)?;
+                Ok(response
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("File uploaded.")
+                    .to_string())
+            }
+            .await;
+            let _ = tx.send(Msg::FileTransfer(result));
+        });
+    }
+
+    fn project_file_download_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before downloading a file.");
+            return;
+        };
+        let Some(source_path) = selected
+            .as_ref()
+            .and_then(|item| item.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            self.notify("Select a project file to download.");
+            return;
+        };
+        let default_path = source_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("download.bin")
+            .to_string();
+        self.open_workspace_prompt(
+            "Download project file",
+            "Enter a local destination path. The TUI refuses to overwrite an existing file.",
+            default_path,
+            WorkspacePromptKind::ProjectFileDownload {
+                project_ref,
+                source_path,
+            },
+        );
+    }
+
+    fn download_project_file(
+        &mut self,
+        project_ref: String,
+        source_path: String,
+        local_path: String,
+    ) {
+        let local_path = std::path::PathBuf::from(local_path.trim());
+        if local_path.as_os_str().is_empty() {
+            self.notify("Enter a local destination path.");
+            return;
+        }
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let bytes = api
+                    .download_project_file(&project_ref, &source_path)
+                    .await
+                    .map_err(|error| error.message)?;
+                let mut file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&local_path)
+                    .await
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!(
+                                "{} already exists; choose another path.",
+                                local_path.display()
+                            )
+                        } else {
+                            format!("Could not create {}: {error}", local_path.display())
+                        }
+                    })?;
+                use tokio::io::AsyncWriteExt;
+                file.write_all(&bytes).await.map_err(|error| {
+                    format!("Could not write {}: {error}", local_path.display())
+                })?;
+                Ok(format!(
+                    "Downloaded {} bytes to {}.",
+                    bytes.len(),
+                    local_path.display()
+                ))
+            }
+            .await;
+            let _ = tx.send(Msg::FileTransfer(result));
+        });
+    }
+
+    fn git_file_action(&mut self, selected: Option<serde_json::Value>, action: &str) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        self.workspace_request(
+            Section::Projects,
+            Method::POST,
+            vec!["api".into(), "git".into(), action.into()],
+            Vec::new(),
+            Some(serde_json::json!({"project": project_ref, "file": path})),
+            WorkspaceActionEffect::ReloadGit,
+        );
+    }
+
+    fn git_discard_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Discard the worktree changes in {path}?"),
+            section: Section::Projects,
+            method: Method::POST,
+            segments: vec!["api".into(), "git".into(), "discard".into()],
+            query: Vec::new(),
+            body: Some(serde_json::json!({"project": project_ref, "file": path})),
+            effect: WorkspaceActionEffect::ReloadGit,
+        });
+    }
+
+    fn git_list_action(&mut self, endpoint: &str, title: &str) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            return;
+        };
+        self.workspace_request(
+            Section::Projects,
+            Method::GET,
+            vec!["api".into(), "git".into(), endpoint.into()],
+            vec![("project".into(), project_ref)],
+            None,
+            WorkspaceActionEffect::Detail(title.into()),
+        );
+    }
+
+    fn git_branch_selection(&self, selected: Option<&serde_json::Value>) -> Option<(String, bool)> {
+        let branch = selected
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| selected?.get("name").and_then(serde_json::Value::as_str))?
+            .trim();
+        if branch.is_empty() {
+            return None;
+        }
+        let remote = self
+            .workspace
+            .page(Section::Projects)
+            .detail
+            .as_ref()
+            .and_then(|data| data.get("remoteBranches"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|branches| branches.iter().any(|value| value.as_str() == Some(branch)));
+        Some((branch.to_string(), remote))
+    }
+
+    fn git_branch_checkout_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some((branch, remote)) = self.git_branch_selection(selected.as_ref()) else {
+            self.notify("Select a branch first.");
+            return;
+        };
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before checking out a branch.");
+            return;
+        };
+        let (endpoint, body, label) = if remote {
+            let Some((remote_name, remote_branch)) = branch.split_once('/') else {
+                self.notify("The selected remote branch has no remote name.");
+                return;
+            };
+            (
+                vec!["checkout".to_string(), "tracking".to_string()],
+                serde_json::json!({
+                    "project": project_ref,
+                    "remote": remote_name,
+                    "branch": remote_branch,
+                }),
+                format!("Create or switch to a local branch tracking {branch}?"),
+            )
+        } else {
+            (
+                vec!["checkout".to_string()],
+                serde_json::json!({"project": project_ref, "branch": branch}),
+                format!("Check out branch {branch}?"),
+            )
+        };
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label,
+            section: Section::Projects,
+            method: Method::POST,
+            segments: [vec!["api".into(), "git".into()], endpoint].concat(),
+            query: Vec::new(),
+            body: Some(body),
+            effect: WorkspaceActionEffect::ReloadGit,
+        });
+    }
+
+    fn git_branch_create_action(&mut self) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before creating a branch.");
+            return;
+        };
+        self.open_workspace_prompt(
+            "Create and check out branch",
+            "Enter the new local branch name. The operation will be confirmed before it is sent.",
+            String::new(),
+            WorkspacePromptKind::GitBranchCreate { project_ref },
+        );
+    }
+
+    fn git_branch_rename_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some((branch, remote)) = self.git_branch_selection(selected.as_ref()) else {
+            self.notify("Select a branch first.");
+            return;
+        };
+        if remote {
+            self.notify(
+                "Remote branches can’t be renamed locally. Create a local tracking branch first.",
+            );
+            return;
+        }
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before renaming a branch.");
+            return;
+        };
+        self.open_workspace_prompt(
+            "Rename local branch",
+            "Enter the new branch name. The rename will be confirmed before it is sent.",
+            branch.clone(),
+            WorkspacePromptKind::GitBranchRename {
+                project_ref,
+                old_branch: branch,
+            },
+        );
+    }
+
+    fn git_branch_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some((branch, remote)) = self.git_branch_selection(selected.as_ref()) else {
+            self.notify("Select a branch first.");
+            return;
+        };
+        if remote {
+            self.notify("Remote branches can’t be deleted from this list. Use the reviewed Git operation request to select a remote.");
+            return;
+        }
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before deleting a branch.");
+            return;
+        };
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Delete local branch {branch}? Git will keep it if it is unmerged."),
+            section: Section::Projects,
+            method: Method::POST,
+            segments: vec!["api".into(), "git".into(), "delete-branch".into()],
+            query: Vec::new(),
+            body: Some(serde_json::json!({"project": project_ref, "branch": branch})),
+            effect: WorkspaceActionEffect::ReloadGit,
+        });
+    }
+
+    fn git_api_action(&mut self) {
+        let Some(project_ref) = self.workspace.page(Section::Projects).context.clone() else {
+            self.notify("Select a project before running a Git action.");
+            return;
+        };
+        self.open_workspace_prompt(
+            "Git operation",
+            "Enter a server Git endpoint suffix and JSON body. Non-GET operations require confirmation. Common routes: checkout, create-branch, branch/rename, stash, tag, remote/fetch, remote/pull, remote/push, operation/continue, operation/abort.",
+            serde_json::json!({
+                "method": "POST",
+                "path": "branch/create-and-checkout",
+                "body": {"project": project_ref, "branchName": ""}
+            })
+            .to_string(),
+            WorkspacePromptKind::GitApiRequest,
+        );
+    }
+
+    fn git_commit_action(&mut self) {
+        let Some(status) = self.workspace.page(Section::Projects).detail.as_ref() else {
+            return;
+        };
+        let project_ref = self
+            .workspace
+            .page(Section::Projects)
+            .context
+            .clone()
+            .unwrap_or_default();
+        let head = status
+            .get("head")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let target = status
+            .get("targetRef")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let index = status
+            .get("indexTree")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let files = status
+            .get("files")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|file| {
+                file.get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|status| {
+                        status
+                            .chars()
+                            .next()
+                            .is_some_and(|ch| ch != ' ' && ch != '?')
+                    })
+            })
+            .filter_map(|file| {
+                file.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect::<Vec<_>>();
+        if files.is_empty() {
+            self.notify("Stage at least one file before committing.");
+            return;
+        }
+        if head.is_empty() || target.is_empty() || index.is_empty() {
+            self.notify("The staged index can’t be safely reviewed yet. Refresh Git status after resolving any conflicts.");
+            return;
+        }
+        self.open_workspace_prompt(
+            "Commit staged files",
+            format!("Reviewed {} staged file(s). Enter the commit message; the server validates that HEAD, branch, and index have not changed.", files.len()),
+            String::new(),
+            WorkspacePromptKind::GitCommit {
+                project_ref,
+                files,
+                expected_head: head.into(),
+                expected_target_ref: target.into(),
+                expected_index_tree: index.into(),
+            },
+        );
+    }
+
+    fn database_connection_id(&self, selected: Option<&serde_json::Value>) -> Option<i64> {
+        selected
+            .and_then(|item| item.get("id").and_then(serde_json::Value::as_i64))
+            .or_else(|| {
+                self.workspace
+                    .page(Section::Database)
+                    .context
+                    .as_deref()?
+                    .parse()
+                    .ok()
+            })
+    }
+
+    fn database_connection_action(&mut self, selected: Option<serde_json::Value>) {
+        let id = selected
+            .as_ref()
+            .and_then(|item| item.get("id"))
+            .and_then(serde_json::Value::as_i64);
+        let (title, method, segments, initial) = if let Some(id) = id {
+            let mut profile = selected.unwrap_or_default();
+            if let Some(object) = profile.as_object_mut() {
+                for field in [
+                    "id",
+                    "createdAt",
+                    "updatedAt",
+                    "hasPassword",
+                    "lastTestStatus",
+                    "lastTestMessage",
+                    "lastTestedAt",
+                ] {
+                    object.remove(field);
+                }
+            }
+            (
+                "Edit database connection",
+                Method::PUT,
+                vec![
+                    "api".into(),
+                    "database".into(),
+                    "connections".into(),
+                    id.to_string(),
+                ],
+                serde_json::to_string_pretty(&profile).unwrap_or_default(),
+            )
+        } else {
+            (
+                "Add database connection",
+                Method::POST,
+                vec!["api".into(), "database".into(), "connections".into()],
+                "{\n  \"name\": \"Local SQLite\",\n  \"type\": \"sqlite\",\n  \"filePath\": \"/path/to/database.sqlite\"\n}".into(),
+            )
+        };
+        self.workspace_request_prompt(
+            title,
+            "Edit the connection JSON. Types: postgresql, mysql, mariadb, sqlite. A password is sent only to Workbench and is not saved in TUI settings.",
+            initial,
+            method,
+            segments,
+            Vec::new(),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn database_is_table_view(&self) -> bool {
+        self.workspace
+            .page(Section::Database)
+            .detail_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("Table data") || title == "Row view")
+    }
+
+    fn database_table_options_action(&mut self) {
+        let Some(scope) = self.workspace.page(Section::Database).scope.as_ref() else {
+            self.notify("Open a database table first.");
+            return;
+        };
+        let initial = serde_json::json!({
+            "filters": scope.get("filters").cloned().unwrap_or_else(|| serde_json::json!([])),
+            "sort": scope.get("sort").cloned().unwrap_or_else(|| serde_json::json!([])),
+        });
+        self.open_workspace_prompt(
+            "Filter and sort table rows",
+            "Use filters with columnName, operator, and value; use sort with columnName and direction (asc/desc). The server validates field names and values.",
+            serde_json::to_string_pretty(&initial).unwrap_or_default(),
+            WorkspacePromptKind::DatabaseTableOptions,
+        );
+    }
+
+    fn database_table_page_action(&mut self, next: bool) {
+        let page = self.workspace.page(Section::Database);
+        let Some(table_data) = page.detail.as_ref().and_then(|value| value.get("data")) else {
+            self.notify("Open a database table before paging rows.");
+            return;
+        };
+        let offset = table_data
+            .get("offset")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let limit = table_data
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(50) as usize;
+        let has_more = table_data
+            .get("hasMore")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if next && !has_more {
+            self.notify("You are on the last page of rows.");
+            return;
+        }
+        let target = if next {
+            offset.saturating_add(limit.max(1))
+        } else {
+            offset.saturating_sub(limit.max(1))
+        };
+        self.load_database_table(target);
+    }
+
+    fn database_table_scope_body(&self) -> Option<serde_json::Value> {
+        let scope = self.workspace.page(Section::Database).scope.as_ref()?;
+        Some(serde_json::json!({
+            "tableName": scope.get("tableName").cloned().unwrap_or_default(),
+            "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+            "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+        }))
+    }
+
+    fn database_row_primary_keys(
+        &self,
+        row: &serde_json::Value,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let columns = self
+            .workspace
+            .page(Section::Database)
+            .detail
+            .as_ref()?
+            .get("data")?
+            .get("columns")?
+            .as_array()?;
+        let mut keys = serde_json::Map::new();
+        for column in columns.iter().filter(|column| {
+            column
+                .get("isPrimaryKey")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        }) {
+            let Some(name) = column.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(value) = row.get(name) {
+                keys.insert(name.into(), value.clone());
+            }
+        }
+        (!keys.is_empty()).then_some(keys)
+    }
+
+    fn database_row_add_action(&mut self) {
+        let Some(id) = self.database_connection_id(None) else {
+            self.notify("Select a database connection first.");
+            return;
+        };
+        let Some(mut body) = self.database_table_scope_body() else {
+            self.notify("Open a database table first.");
+            return;
+        };
+        body["columnValues"] = serde_json::json!({});
+        self.workspace_request_prompt(
+            "Add database row",
+            "Edit columnValues. The server validates required fields, types, defaults, and constraints.",
+            serde_json::to_string_pretty(&body).unwrap_or_default(),
+            Method::POST,
+            vec![
+                "api".into(),
+                "database".into(),
+                "connections".into(),
+                id.to_string(),
+                "table-data".into(),
+                "row-add".into(),
+            ],
+            Vec::new(),
+            WorkspaceActionEffect::ReloadDatabaseTable,
+        );
+    }
+
+    fn database_row_edit_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(id) = self.database_connection_id(None) else {
+            return;
+        };
+        let Some(row) = selected else { return };
+        let Some(primary_key_values) = self.database_row_primary_keys(&row) else {
+            self.notify("This table has no usable primary key in the displayed metadata; row-safe editing is unavailable.");
+            return;
+        };
+        let Some(mut body) = self.database_table_scope_body() else {
+            return;
+        };
+        body["primaryKeyValues"] = serde_json::Value::Object(primary_key_values);
+        body["originalValues"] = row.clone();
+        body["columnValues"] = row;
+        self.workspace_request_prompt(
+            "Edit database row",
+            "Review the original snapshot and edit columnValues. The server rejects stale row snapshots and unsafe multi-row changes.",
+            serde_json::to_string_pretty(&body).unwrap_or_default(),
+            Method::POST,
+            vec![
+                "api".into(),
+                "database".into(),
+                "connections".into(),
+                id.to_string(),
+                "table-data".into(),
+                "row-edit".into(),
+            ],
+            Vec::new(),
+            WorkspaceActionEffect::ReloadDatabaseTable,
+        );
+    }
+
+    fn database_row_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(id) = self.database_connection_id(None) else {
+            return;
+        };
+        let Some(row) = selected else { return };
+        let Some(primary_key_values) = self.database_row_primary_keys(&row) else {
+            self.notify("This table has no usable primary key in the displayed metadata; safe row deletion is unavailable.");
+            return;
+        };
+        let Some(mut body) = self.database_table_scope_body() else {
+            return;
+        };
+        let table_name = body
+            .get("tableName")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("table")
+            .to_string();
+        body["primaryKeyValues"] = serde_json::Value::Object(primary_key_values);
+        body["originalValues"] = row;
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!(
+                "Delete the selected row from {table_name}? The server verifies its snapshot before deleting."
+            ),
+            section: Section::Database,
+            method: Method::POST,
+            segments: vec![
+                "api".into(),
+                "database".into(),
+                "connections".into(),
+                id.to_string(),
+                "table-data".into(),
+                "row-delete".into(),
+            ],
+            query: Vec::new(),
+            body: Some(body),
+            effect: WorkspaceActionEffect::ReloadDatabaseTable,
+        });
+    }
+
+    fn database_paste_action(&mut self) {
+        let Some(scope) = self.workspace.page(Section::Database).scope.as_ref() else {
+            self.notify("Open a database table first.");
+            return;
+        };
+        let initial = serde_json::json!({
+            "sourceColumns": [{"name": "id"}],
+            "sourceRows": [{"id": 1}],
+            "valueFormat": "native-json",
+        });
+        self.open_workspace_prompt(
+            "Paste rows into table",
+            format!("Paste or edit structured rows for {}. This inserts into the active table and requires confirmation.", scope.get("tableName").and_then(serde_json::Value::as_str).unwrap_or("table")),
+            serde_json::to_string_pretty(&initial).unwrap_or_default(),
+            WorkspacePromptKind::DatabasePaste,
+        );
+    }
+
+    fn database_export_action(&mut self) {
+        let Some(scope) = self.workspace.page(Section::Database).scope.clone() else {
+            self.notify("Open a database table before exporting it.");
+            return;
+        };
+        let Some(connection_id) = scope
+            .get("connectionId")
+            .and_then(serde_json::Value::as_i64)
+        else {
+            self.notify("The selected database connection is missing.");
+            return;
+        };
+        let file_name = format!(
+            "{}.json",
+            scope
+                .get("tableName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("table")
+        );
+        self.open_workspace_prompt(
+            "Export portable table",
+            "Enter a local destination path. The file is created locally and existing files are not overwritten.",
+            file_name,
+            WorkspacePromptKind::DatabaseExport {
+                connection_id,
+                scope,
+            },
+        );
+    }
+
+    fn database_export_to_local(
+        &mut self,
+        connection_id: i64,
+        scope: serde_json::Value,
+        destination: String,
+    ) {
+        let destination = std::path::PathBuf::from(destination.trim());
+        if destination.as_os_str().is_empty() {
+            self.notify("Enter a local destination path.");
+            return;
+        }
+        let body = serde_json::json!({
+            "tableName": scope.get("tableName").cloned().unwrap_or_default(),
+            "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+            "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+            "includeData": true,
+        });
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let response = api
+                    .request_json::<serde_json::Value>(
+                        Method::POST,
+                        &[
+                            "api",
+                            "database",
+                            "connections",
+                            &connection_id.to_string(),
+                            "export",
+                            "portable",
+                        ],
+                        &[],
+                        Some(body),
+                    )
+                    .await
+                    .map_err(|error| error.message)?;
+                let payload = response
+                    .get("payload")
+                    .cloned()
+                    .ok_or_else(|| "The server returned no portable export payload.".to_string())?;
+                let bytes = serde_json::to_vec_pretty(&payload)
+                    .map_err(|error| format!("Could not encode portable export: {error}"))?;
+                let mut file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&destination)
+                    .await
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!(
+                                "{} already exists; choose another path.",
+                                destination.display()
+                            )
+                        } else {
+                            format!("Could not create {}: {error}", destination.display())
+                        }
+                    })?;
+                use tokio::io::AsyncWriteExt;
+                file.write_all(&bytes).await.map_err(|error| {
+                    format!("Could not write {}: {error}", destination.display())
+                })?;
+                Ok(format!(
+                    "Exported portable table to {}.",
+                    destination.display()
+                ))
+            }
+            .await;
+            let _ = tx.send(Msg::FileTransfer(result));
+        });
+    }
+
+    fn database_import_action(&mut self) {
+        let Some(scope) = self.workspace.page(Section::Database).scope.clone() else {
+            self.notify("Open a database connection before importing portable data.");
+            return;
+        };
+        let Some(connection_id) = scope
+            .get("connectionId")
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| self.database_connection_id(None))
+        else {
+            self.notify("Select a database connection first.");
+            return;
+        };
+        self.open_workspace_prompt(
+            "Import portable table",
+            "Enter a local portable JSON file path. The TUI reads the file locally, then asks before importing it. Existing tables are never overwritten.",
+            String::new(),
+            WorkspacePromptKind::DatabaseImport {
+                connection_id,
+                scope,
+            },
+        );
+    }
+
+    fn database_transfer_action(&mut self) {
+        let Some(scope) = self.workspace.page(Section::Database).scope.clone() else {
+            self.notify("Open a source table before creating a transfer job.");
+            return;
+        };
+        let Some(connection_id) = scope
+            .get("connectionId")
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return;
+        };
+        let source_table = scope.get("tableName").cloned().unwrap_or_default();
+        let body = serde_json::json!({
+            "mode": "table-copy",
+            "source": {
+                "connectionId": connection_id,
+                "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+                "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+                "tableName": source_table,
+            },
+            "target": {
+                "connectionId": connection_id,
+                "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+                "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+                "tableName": "",
+            },
+        });
+        self.open_workspace_prompt(
+            "Create database transfer",
+            "Set a target connectionId/databaseName/schemaName/tableName and choose table-copy, schema-only, or schema-and-data. The action is confirmed before the job starts.",
+            serde_json::json!({"method":"POST","path":"transfers","body":body}).to_string(),
+            WorkspacePromptKind::DatabaseApiRequest,
+        );
+    }
+
+    fn database_api_action(&mut self) {
+        let connection = self.database_connection_id(None);
+        let (path, body) = if let Some(id) = connection {
+            if let Some(scope) = self.workspace.page(Section::Database).scope.as_ref() {
+                (
+                    format!("connections/{id}/table-data/row-add"),
+                    serde_json::json!({
+                        "tableName": scope.get("tableName").cloned().unwrap_or_default(),
+                        "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+                        "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+                        "columnValues": {},
+                    }),
+                )
+            } else {
+                (format!("connections/{id}/test"), serde_json::json!({}))
+            }
+        } else {
+            ("jobs".into(), serde_json::json!({}))
+        };
+        self.open_workspace_prompt(
+            "Database API request",
+            "Enter a database endpoint suffix and JSON body. Non-GET requests require confirmation. This gives keyboard access to query, row, import/export, transfer, and job contracts.",
+            serde_json::json!({"method":"POST","path":path,"body":body}).to_string(),
+            WorkspacePromptKind::DatabaseApiRequest,
+        );
+    }
+
+    fn database_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_i64) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("connection");
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Delete database connection {name} and its saved secret?"),
+            section: Section::Database,
+            method: Method::DELETE,
+            segments: vec![
+                "api".into(),
+                "database".into(),
+                "connections".into(),
+                id.to_string(),
+            ],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn database_test_action(&mut self, selected: Option<serde_json::Value>) {
+        if selected
+            .as_ref()
+            .and_then(|item| item.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind != "connection")
+        {
+            return self.database_table_action(selected);
+        }
+        let Some(id) = self.database_connection_id(selected.as_ref()) else {
+            self.notify("Select a saved database connection first.");
+            return;
+        };
+        self.workspace_request(
+            Section::Database,
+            Method::POST,
+            vec![
+                "api".into(),
+                "database".into(),
+                "connections".into(),
+                id.to_string(),
+                "test".into(),
+            ],
+            Vec::new(),
+            Some(serde_json::json!({})),
+            WorkspaceActionEffect::Detail("Connection test".into()),
+        );
+    }
+
+    fn database_query_action(&mut self) {
+        let page = self.workspace.page(Section::Database);
+        let selected = crate::workspace::workspace_record(
+            Section::Database,
+            page.detail.as_ref().or(page.data.as_ref()),
+            page.selected,
+        );
+        let Some(id) = self.database_connection_id(selected) else {
+            self.notify("Select or open a database connection first.");
+            return;
+        };
+        self.open_workspace_prompt(
+            "SQL query",
+            "Enter SQL. Use Ctrl+J for a new line; Enter runs it. Mutating statements execute immediately on the server.",
+            String::new(),
+            WorkspacePromptKind::Sql { connection_id: id },
+        );
+    }
+
+    fn database_enter(&mut self, selected: serde_json::Value) {
+        let detail_title = self.workspace.page(Section::Database).detail_title.clone();
+        if detail_title.as_deref() == Some("Transfer jobs") {
+            let Some(job_id) = selected.get("id").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            self.workspace_request(
+                Section::Database,
+                Method::GET,
+                vec![
+                    "api".into(),
+                    "database".into(),
+                    "jobs".into(),
+                    job_id.into(),
+                ],
+                Vec::new(),
+                None,
+                WorkspaceActionEffect::Detail("Transfer job".into()),
+            );
+            return;
+        }
+        if detail_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("Table data"))
+        {
+            let page = self.workspace.page_mut(Section::Database);
+            let Some(scope) = page.scope.as_mut() else {
+                return;
+            };
+            scope["returnTitle"] =
+                serde_json::Value::String(detail_title.unwrap_or_else(|| "Table data".into()));
+            page.detail_title = Some("Row view".into());
+            return;
+        }
+        if detail_title.as_deref() == Some("Row view") {
+            return;
+        }
+        let page = self.workspace.page(Section::Database);
+        let in_explorer = page.detail.is_some();
+        let Some(id) = self.database_connection_id(Some(&selected)) else {
+            return;
+        };
+        if !in_explorer {
+            self.workspace.page_mut(Section::Database).context = Some(id.to_string());
+            self.workspace_request(
+                Section::Database,
+                Method::GET,
+                vec![
+                    "api".into(),
+                    "database".into(),
+                    "connections".into(),
+                    id.to_string(),
+                    "explorer".into(),
+                ],
+                vec![("nodeType".into(), "connection".into())],
+                None,
+                WorkspaceActionEffect::Detail(format!(
+                    "Explorer · {}",
+                    selected
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Connection")
+                )),
+            );
+            return;
+        }
+        let node_type = selected
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let name = selected
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Object");
+        if selected
+            .get("hasChildren")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            let mut query = vec![("nodeType".into(), node_type.to_ascii_lowercase())];
+            for key in ["databaseName", "schemaName"] {
+                if let Some(value) = selected.get(key).and_then(serde_json::Value::as_str) {
+                    query.push((key.into(), value.into()));
+                }
+            }
+            self.workspace_request(
+                Section::Database,
+                Method::GET,
+                vec![
+                    "api".into(),
+                    "database".into(),
+                    "connections".into(),
+                    id.to_string(),
+                    "explorer".into(),
+                ],
+                query,
+                None,
+                WorkspaceActionEffect::Detail(format!("Explorer · {name}")),
+            );
+        } else {
+            let mut query = vec![("objectType".into(), node_type.to_ascii_lowercase())];
+            for key in [
+                "name",
+                "databaseName",
+                "schemaName",
+                "parentName",
+                "identity",
+            ] {
+                if let Some(value) = selected.get(key).and_then(serde_json::Value::as_str) {
+                    query.push((key.into(), value.into()));
+                }
+            }
+            self.workspace_request(
+                Section::Database,
+                Method::GET,
+                vec![
+                    "api".into(),
+                    "database".into(),
+                    "connections".into(),
+                    id.to_string(),
+                    "object-details".into(),
+                ],
+                query,
+                None,
+                WorkspaceActionEffect::Detail(format!("{name} · details")),
+            );
+        }
+    }
+
+    fn database_table_action(&mut self, selected: Option<serde_json::Value>) {
+        let page = self.workspace.page(Section::Database);
+        let selected = selected.or_else(|| {
+            crate::workspace::workspace_record(
+                Section::Database,
+                page.detail.as_ref().or(page.data.as_ref()),
+                page.selected,
+            )
+            .cloned()
+        });
+        let Some(item) = selected else { return };
+        let Some(id) = self.database_connection_id(Some(&item)) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let mut scope = serde_json::json!({
+            "connectionId": id,
+            "tableName": name,
+            "offset": 0,
+            "limit": 50,
+            "filters": [],
+            "sort": [],
+        });
+        for key in ["databaseName", "schemaName"] {
+            if let Some(value) = item.get(key).and_then(serde_json::Value::as_str) {
+                scope[key] = serde_json::Value::String(value.into());
+            }
+        }
+        self.workspace.page_mut(Section::Database).scope = Some(scope);
+        self.load_database_table(0);
+    }
+
+    fn load_database_table(&mut self, offset: usize) {
+        let Some(mut scope) = self.workspace.page(Section::Database).scope.clone() else {
+            self.notify("Open a database table first.");
+            return;
+        };
+        let id = scope
+            .get("connectionId")
+            .and_then(serde_json::Value::as_i64)
+            .or_else(|| self.database_connection_id(None));
+        let Some(id) = id else {
+            self.notify("Select a database connection first.");
+            return;
+        };
+        scope["offset"] = serde_json::Value::from(offset);
+        self.workspace.page_mut(Section::Database).scope = Some(scope.clone());
+        let body = serde_json::json!({
+            "tableName": scope.get("tableName").cloned().unwrap_or_default(),
+            "databaseName": scope.get("databaseName").cloned().unwrap_or(serde_json::Value::Null),
+            "schemaName": scope.get("schemaName").cloned().unwrap_or(serde_json::Value::Null),
+            "offset": offset,
+            "limit": scope.get("limit").cloned().unwrap_or(serde_json::Value::from(50)),
+            "includeTotalCount": true,
+            "filters": scope.get("filters").cloned().unwrap_or_else(|| serde_json::json!([])),
+            "sort": scope.get("sort").cloned().unwrap_or_else(|| serde_json::json!([])),
+        });
+        self.workspace_request(
+            Section::Database,
+            Method::POST,
+            vec![
+                "api".into(),
+                "database".into(),
+                "connections".into(),
+                id.to_string(),
+                "table-data".into(),
+                "query".into(),
+            ],
+            Vec::new(),
+            Some(body),
+            WorkspaceActionEffect::Detail(format!(
+                "Table data · {}",
+                scope
+                    .get("tableName")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("table")
+            )),
+        );
+    }
+
+    fn schedule_edit_action(&mut self, selected: Option<serde_json::Value>) {
+        let id = selected
+            .as_ref()
+            .and_then(|item| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let mut body = selected.unwrap_or_else(|| serde_json::json!({
+            "name": "Daily check",
+            "prompt": "",
+            "projectPath": self.chat.session.as_ref().map(|session| session.project_path.clone()).unwrap_or_default(),
+            "provider": "claude",
+            "model": null,
+            "effort": null,
+            "days": 127,
+            "timeOfDay": "09:00",
+            "access": "read_only",
+            "allowedTools": [],
+            "notify": "needed",
+            "timeLimitMinutes": 15,
+            "ifMissed": "run",
+            "enabled": true
+        }));
+        if let Some(object) = body.as_object_mut() {
+            for field in [
+                "id",
+                "userId",
+                "nextRunAt",
+                "lastRun",
+                "createdAt",
+                "updatedAt",
+            ] {
+                object.remove(field);
+            }
+        }
+        let method = if id.is_some() {
+            Method::PUT
+        } else {
+            Method::POST
+        };
+        let mut segments = vec!["api".into(), "schedules".into()];
+        if let Some(id) = id {
+            segments.push(id);
+        }
+        self.workspace_request_prompt(
+            if method == Method::PUT { "Edit schedule" } else { "New schedule" },
+            "Edit JSON fields. days is a 7-bit weekday mask (127 every day); timeOfDay is HH:MM; access is read_only/edit/full; notify is always/needed/failure; ifMissed is run/skip.",
+            serde_json::to_string_pretty(&body).unwrap_or_default(),
+            method,
+            segments,
+            Vec::new(),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn schedule_run_action(&mut self, selected: Option<serde_json::Value>) {
+        if self
+            .workspace
+            .page(Section::Schedule)
+            .detail_title
+            .as_deref()
+            == Some("Recent runs")
+        {
+            self.notify("Return to the schedule list before starting a new run.");
+            return;
+        }
+        let Some(id) = selected
+            .as_ref()
+            .and_then(|item| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        let name = selected
+            .as_ref()
+            .and_then(|item| item.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(id);
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Run schedule {name} now? This starts an agent run on the server."),
+            section: Section::Schedule,
+            method: Method::POST,
+            segments: vec!["api".into(), "schedules".into(), id.into(), "run".into()],
+            query: Vec::new(),
+            body: Some(serde_json::json!({})),
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn schedule_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(id);
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Delete schedule {name}? Its existing reports stay in Notifications."),
+            section: Section::Schedule,
+            method: Method::DELETE,
+            segments: vec!["api".into(), "schedules".into(), id.into()],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn schedule_toggle_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(mut item) = selected else { return };
+        let Some(id) = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let enabled = item
+            .get("enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        item["enabled"] = serde_json::Value::Bool(!enabled);
+        if let Some(object) = item.as_object_mut() {
+            for field in [
+                "id",
+                "userId",
+                "nextRunAt",
+                "lastRun",
+                "createdAt",
+                "updatedAt",
+            ] {
+                object.remove(field);
+            }
+        }
+        self.workspace_request(
+            Section::Schedule,
+            Method::PUT,
+            vec!["api".into(), "schedules".into(), id],
+            Vec::new(),
+            Some(item),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn schedule_allow_tool_action(&mut self, selected: Option<serde_json::Value>) {
+        let page = self.workspace.page(Section::Schedule);
+        let schedule_id = if page.detail_title.as_deref() == Some("Recent runs") {
+            page.context.clone()
+        } else {
+            selected
+                .as_ref()
+                .and_then(|item| item.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+        let Some(id) = schedule_id else { return };
+        let blocked_tool = selected
+            .as_ref()
+            .and_then(|item| item.get("blockedTools"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|tools| {
+                tools.iter().find(|tool| {
+                    tool.get("canAllow")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                })
+            })
+            .and_then(|tool| tool.get("name").and_then(serde_json::Value::as_str))
+            .unwrap_or_default();
+        if blocked_tool.is_empty() {
+            self.notify("Select a recent run that lists a tool that can be allowed.");
+            return;
+        }
+        self.workspace_request_prompt(
+            "Allow a blocked schedule tool",
+            "Review the tool from this run. The server rejects tools that cannot be safely allowed.",
+            serde_json::json!({"tool": blocked_tool}).to_string(),
+            Method::POST,
+            vec!["api".into(), "schedules".into(), id, "allow-tool".into()],
+            Vec::new(),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn notification_read_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(id) = selected
+            .as_ref()
+            .and_then(|item| item.get("id"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return;
+        };
+        self.workspace_request(
+            Section::Notifications,
+            Method::POST,
+            vec![
+                "api".into(),
+                "notifications".into(),
+                id.into(),
+                "read".into(),
+            ],
+            Vec::new(),
+            Some(serde_json::json!({})),
+            WorkspaceActionEffect::Refresh,
+        );
+    }
+
+    fn notification_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let title = item
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(id);
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Delete notification {title}?"),
+            section: Section::Notifications,
+            method: Method::DELETE,
+            segments: vec!["api".into(), "notifications".into(), id.into()],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn settings_open_action(&mut self, selected: usize) {
+        if selected == 4 {
+            let page = self.workspace.page_mut(Section::Settings);
+            page.detail_title = Some("Appearance · local TUI settings".into());
+            page.detail = Some(serde_json::json!({
+                "accent": self.config.appearance.accent,
+                "compactNavigation": self.config.appearance.compact_navigation,
+                "desktopNotifications": self.config.desktop_notifications,
+                "storage": "private local TUI config"
+            }));
+            return;
+        }
+        if selected == 8 {
+            self.settings_documentation_open();
+            return;
+        }
+        let (title, segments, query) = match selected {
+            0 => (
+                "Server status",
+                vec!["api", "settings", "server-status"],
+                Vec::new(),
+            ),
+            1 => (
+                "Direct AI and gateway settings",
+                vec!["api", "settings", "direct-ai"],
+                Vec::new(),
+            ),
+            2 => (
+                "Notification preferences",
+                vec!["api", "settings", "notification-preferences"],
+                Vec::new(),
+            ),
+            3 => (
+                "Agent accounts, permissions, and MCP",
+                vec!["api", "settings", "mobile-overview"],
+                vec![("section".into(), "agents".into())],
+            ),
+            5 => (
+                "Git identity",
+                vec!["api", "user", "git-config"],
+                Vec::new(),
+            ),
+            6 => ("API keys", vec!["api", "settings", "api-keys"], Vec::new()),
+            7 => (
+                "Credentials",
+                vec!["api", "settings", "credentials"],
+                Vec::new(),
+            ),
+            _ => return,
+        };
+        self.workspace_request(
+            Section::Settings,
+            Method::GET,
+            segments.into_iter().map(str::to_string).collect(),
+            query,
+            None,
+            WorkspaceActionEffect::Detail(title.into()),
+        );
+    }
+
+    fn settings_edit_action(&mut self, selected: usize) {
+        let page = self.workspace.page(Section::Settings);
+        let selected = match page.detail_title.as_deref() {
+            Some(title) if title.starts_with("Direct AI") => 1,
+            Some("Notification preferences") => 2,
+            Some("Git identity") => 5,
+            _ => selected,
+        };
+        if page.detail_title.as_deref() == Some("Server profiles") {
+            let Some(profile) = crate::workspace::workspace_record(
+                Section::Settings,
+                page.detail.as_ref(),
+                page.selected,
+            ) else {
+                self.notify("Select a saved server profile first.");
+                return;
+            };
+            let Some(url) = profile.get("url").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            self.open_workspace_prompt(
+                "Edit server profile",
+                "Change its label or URL. Changing the URL clears the saved sign-in and proxy headers for this profile.",
+                serde_json::json!({
+                    "name": profile.get("name").and_then(serde_json::Value::as_str).unwrap_or("Server"),
+                    "url": url
+                }).to_string(),
+                WorkspacePromptKind::ServerProfileEdit { original_url: url.into() },
+            );
+            return;
+        }
+        if page.detail_title.as_deref() == Some("Documentation") {
+            self.open_workspace_prompt(
+                "Search documentation",
+                "Search topic titles and text. Leave blank to show every built-in topic.",
+                self.settings_document_query.clone(),
+                WorkspacePromptKind::DocumentationSearch,
+            );
+            return;
+        }
+        if page
+            .detail_title
+            .as_deref()
+            .is_some_and(|title| title.starts_with("Agent accounts"))
+        {
+            let provider = self.settings_agent_provider.clone();
+            let settings = page
+                .detail
+                .as_ref()
+                .and_then(|value| value.get("agents"))
+                .and_then(|agents| agents.get("permissions"))
+                .and_then(|permissions| permissions.get(&provider))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            self.workspace_request_prompt(
+                format!("Edit {provider} agent settings"),
+                "Edit the provider settings object shown by the server. Secrets and local executable paths are not copied into this editor.",
+                serde_json::to_string_pretty(&settings).unwrap_or_else(|_| "{}".into()),
+                Method::PUT,
+                vec![
+                    "api".into(),
+                    "settings".into(),
+                    "agent".into(),
+                    provider.clone(),
+                ],
+                Vec::new(),
+                WorkspaceActionEffect::ReloadSettings {
+                    endpoint: "mobile-overview-agents".into(),
+                    title: format!("Agent accounts, permissions, and MCP · {provider}"),
+                },
+            );
+            return;
+        }
+        if page.detail_title.as_deref() == Some("Local runtime") {
+            self.notify("Use s to start or x to stop a TUI-managed local server process.");
+            return;
+        }
+        let (method, segments) = match selected {
+            1 => (
+                Method::PUT,
+                vec!["api".into(), "settings".into(), "direct-ai".into()],
+            ),
+            2 => (
+                Method::PUT,
+                vec![
+                    "api".into(),
+                    "settings".into(),
+                    "notification-preferences".into(),
+                ],
+            ),
+            5 => (
+                Method::POST,
+                vec!["api".into(), "user".into(), "git-config".into()],
+            ),
+            _ => {
+                self.notify("Open a server-backed Settings page first. API keys and credentials need their dedicated forms.");
+                return;
+            }
+        };
+        let initial_value = match selected {
+            1 if page
+                .detail_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("Direct AI")) =>
+            {
+                let mut value = page
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.get("effective").or_else(|| detail.get("config")))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("gatewayApiKey");
+                    object.remove("gatewayOtpSecret");
+                    object.remove("apiKey");
+                    object.remove("otpSecret");
+                }
+                value
+            }
+            2 => {
+                let mut value = page
+                    .detail
+                    .as_ref()
+                    .and_then(|value| value.get("preferences"))
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                if let Some(object) = value.as_object_mut() {
+                    for (parent, field) in [("telegram", "botToken"), ("googleChat", "webhookUrl")]
+                    {
+                        if let Some(nested) = object
+                            .get_mut(parent)
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            nested.remove(field);
+                        }
+                    }
+                }
+                value
+            }
+            5 => serde_json::json!({
+                "gitName": page.detail.as_ref().and_then(|value| value.get("gitName")).cloned().unwrap_or(serde_json::Value::Null),
+                "gitEmail": page.detail.as_ref().and_then(|value| value.get("gitEmail")).cloned().unwrap_or(serde_json::Value::Null),
+            }),
+            _ => serde_json::json!({}),
+        };
+        let initial = serde_json::to_string_pretty(&initial_value).unwrap_or_else(|_| "{}".into());
+        self.workspace_request_prompt(
+            "Edit Settings JSON",
+            "Review each field before saving. This transient editor is not written to TUI config.",
+            initial,
+            method,
+            segments,
+            Vec::new(),
+            WorkspaceActionEffect::Detail("Saved settings".into()),
+        );
+    }
+
+    fn settings_profiles_open(&mut self) {
+        let current = normalize_base_url(self.api.base());
+        let profiles = self
+            .config
+            .server_profiles
+            .iter()
+            .map(|profile| {
+                let url = normalize_base_url(&profile.url);
+                serde_json::json!({
+                    "name": profile.name,
+                    "url": url,
+                    "username": profile.username,
+                    "current": url == current,
+                    "hasSavedSignIn": profile.token.is_some(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let page = self.workspace.page_mut(Section::Settings);
+        page.detail_title = Some("Server profiles".into());
+        page.detail = Some(serde_json::json!({"profiles": profiles}));
+        page.selected = 0;
+    }
+
+    fn settings_documentation_open(&mut self) {
+        let terms = self
+            .settings_document_query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        let documentation = crate::workspace::documentation_topics()
+            .into_iter()
+            .filter(|topic| {
+                let haystack = format!(
+                    "{} {}",
+                    topic
+                        .get("title")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                    topic
+                        .get("body")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                )
+                .to_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
+            })
+            .collect::<Vec<_>>();
+        let page = self.workspace.page_mut(Section::Settings);
+        page.detail_title = Some("Documentation".into());
+        page.detail = None;
+        page.data = Some(serde_json::json!({"documentation": documentation}));
+        page.loaded = true;
+        page.error = None;
+        page.selected = 0;
+    }
+
+    fn settings_profile_switch(&mut self, selected: Option<serde_json::Value>) {
+        let Some(url) = selected
+            .as_ref()
+            .and_then(|profile| profile.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .map(|url| normalize_base_url(&url))
+        else {
+            return;
+        };
+        if normalize_base_url(self.api.base()) == url {
+            self.notify("This server profile is already active.");
+            return;
+        }
+        let Some(profile) = self
+            .config
+            .server_profiles
+            .iter()
+            .find(|profile| normalize_base_url(&profile.url) == url)
+            .cloned()
+        else {
+            self.notify("That server profile is no longer saved.");
+            self.settings_profiles_open();
+            return;
+        };
+
+        if let Some(current) = self
+            .config
+            .server_profiles
+            .iter_mut()
+            .find(|saved| normalize_base_url(&saved.url) == normalize_base_url(self.api.base()))
+        {
+            current.token = self.api.token().map(str::to_string);
+            current.headers = self.api.headers().to_vec();
+            current.username = self.login.username.clone();
+            current.last_session_id = self.chat.current_id.clone();
+        }
+        self.config.server_url = Some(url.clone());
+        self.config.headers = profile.headers.clone();
+        self.config.token = profile.token.clone();
+        self.config.last_session_id = profile.last_session_id.clone();
+        self.api = Api::new(&url, profile.token.clone(), profile.headers.clone());
+        self.login.server = url;
+        self.login.username = profile.username;
+        self.login.headers = profile.headers;
+        self.login.password.clear();
+        self.login.error = None;
+        self.login.status = Some("Checking the selected server profile…".into());
+        self.login.busy = true;
+        self.screen = Screen::Login;
+        self.section = Section::Projects;
+        self.workspace = WorkspaceState::default();
+        self.terminal = TerminalUi::default();
+        self.chat = Chat::default();
+        self.switcher = None;
+        self.ws = None;
+        self.ws_connected = false;
+        self.ws_dropped = false;
+        self.persist();
+        let api = self.api.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = api
+                .auth_status()
+                .await
+                .map(|status| status.is_authenticated || !status.enabled);
+            let _ = tx.send(Msg::Resumed(result));
+        });
+    }
+
+    fn server_profile_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(url) = selected
+            .as_ref()
+            .and_then(|profile| profile.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if normalize_base_url(&url) == normalize_base_url(self.api.base()) {
+            self.notify("Switch to another server profile before removing the active one.");
+            return;
+        }
+        let name = selected
+            .and_then(|profile| {
+                profile
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| url.clone());
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!(
+                "Remove the saved profile {name}? Its stored sign-in will be deleted from this TUI config."
+            ),
+            section: Section::Settings,
+            method: Method::DELETE,
+            segments: vec!["__local-profile-delete".into(), normalize_base_url(&url)],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn settings_local_runtime_open(&mut self) {
+        let url = normalize_base_url(self.api.base());
+        if !is_loopback_server_url(&url) {
+            let page = self.workspace.page_mut(Section::Settings);
+            page.detail_title = Some("Local runtime".into());
+            page.detail = Some(serde_json::json!({
+                "status": "This profile points to a remote server.",
+                "controls": "Local process controls are unavailable for remote hosts.",
+            }));
+            self.notify(
+                "The selected Workbench server is remote; local process controls are hidden.",
+            );
+            return;
+        }
+        self.local_runtime_status = Some("Checking the local health endpoint…".into());
+        self.refresh_local_runtime_detail();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = async {
+                let parsed = reqwest::Url::parse(&url)
+                    .map_err(|error| format!("invalid local server URL: {error}"))?;
+                let mut health = parsed.clone();
+                let mut segments = health
+                    .path_segments_mut()
+                    .map_err(|_| "invalid local server path".to_string())?;
+                segments.clear().push("health");
+                drop(segments);
+                let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(2))
+                    .build()
+                    .map_err(|error| error.to_string())?;
+                let response = client
+                    .get(health)
+                    .send()
+                    .await
+                    .map_err(|error| format!("Local server is not reachable: {error}"))?;
+                let status = response.status();
+                let body = response
+                    .text()
+                    .await
+                    .map_err(|error| format!("Could not read local server status: {error}"))?;
+                if !status.is_success() {
+                    return Err(format!("Local health endpoint returned HTTP {status}."));
+                }
+                let version = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("version")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    });
+                Ok(version
+                    .map(|version| format!("Reachable · Workbench {version}"))
+                    .unwrap_or_else(|| "Reachable · Workbench health check passed".into()))
+            }
+            .await;
+            let _ = tx.send(Msg::LocalRuntimeProbe {
+                server_url: url,
+                result,
+            });
+        });
+    }
+
+    fn refresh_local_runtime_detail(&mut self) {
+        let url = normalize_base_url(self.api.base());
+        let child_status = self
+            .local_runtime_child
+            .as_mut()
+            .map(std::process::Child::try_wait);
+        let managed = match child_status {
+            Some(Ok(None)) => true,
+            Some(Ok(Some(status))) => {
+                self.local_runtime_child = None;
+                self.local_runtime_status =
+                    Some(format!("Stopped · local process exited with {status}"));
+                false
+            }
+            Some(Err(error)) => {
+                self.local_runtime_status =
+                    Some(format!("Could not inspect local process: {error}"));
+                false
+            }
+            None => false,
+        };
+        let executable = server_executable_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "io-workbench CLI not found".into());
+        let status = if managed {
+            "Running · started by this TUI process"
+        } else {
+            self.local_runtime_status
+                .as_deref()
+                .unwrap_or("Status not checked")
+        };
+        let page = self.workspace.page_mut(Section::Settings);
+        page.detail_title = Some("Local runtime".into());
+        page.detail = Some(serde_json::json!({
+            "status": status,
+            "serverUrl": url,
+            "managedByThisTui": managed,
+            "serverExecutable": executable,
+            "scope": "loopback profile only",
+            "installUpdate": "Install or update the io-workbench CLI with the platform installer; the TUI does not download executable code.",
+            "lifetime": "The TUI owns processes it starts and stops them when the TUI exits.",
+        }));
+    }
+
+    fn local_runtime_start_action(&mut self) {
+        if !is_loopback_server_url(self.api.base()) {
+            self.notify("Local process controls are available only for a loopback server profile.");
+            return;
+        }
+        if self.local_runtime_child.is_some() {
+            self.check_local_runtime_child();
+            if self.local_runtime_child.is_some() {
+                self.notify("This TUI already started the local server process.");
+                return;
+            }
+        }
+        if self
+            .local_runtime_status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Reachable"))
+        {
+            self.notify("A server is already responding at this loopback address. The TUI will not start a duplicate.");
+            return;
+        }
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Start the local io-workbench CLI for {}?", self.api.base()),
+            section: Section::Settings,
+            method: Method::POST,
+            segments: vec!["__local-runtime-start".into()],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn start_local_runtime(&mut self) {
+        let Some((host, port)) = local_server_bind(self.api.base()) else {
+            self.notify("A valid loopback address without a URL path is required.");
+            return;
+        };
+        let Some(executable) = server_executable_path() else {
+            self.local_runtime_status = Some(
+                "Cannot start · install the io-workbench CLI first. Use the platform installer, then refresh this page.".into(),
+            );
+            self.refresh_local_runtime_detail();
+            self.notify("The io-workbench CLI was not found. Install it with the platform installer, then retry.");
+            return;
+        };
+        match std::process::Command::new(&executable)
+            .arg("start")
+            .arg("--host")
+            .arg(host)
+            .arg("--port")
+            .arg(port.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => {
+                self.local_runtime_child = Some(child);
+                self.local_runtime_status = Some("Starting · waiting for health check".into());
+                self.refresh_local_runtime_detail();
+                self.notify("Started a local Workbench process owned by this TUI. It stops when the TUI exits unless you stop it first.");
+                self.settings_local_runtime_open();
+            }
+            Err(error) => {
+                self.local_runtime_status = Some(format!("Could not start: {error}"));
+                self.refresh_local_runtime_detail();
+                self.notify(format!("Could not start io-workbench: {error}"));
+            }
+        }
+    }
+
+    fn local_runtime_stop_action(&mut self) {
+        if !is_loopback_server_url(self.api.base()) {
+            self.notify("Local process controls are available only for a loopback server profile.");
+            return;
+        }
+        if self.local_runtime_child.is_none() {
+            self.notify("This TUI did not start the running process, so it cannot stop it safely.");
+            return;
+        }
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: "Stop the local server process started by this TUI? Remote processes cannot be stopped here.".into(),
+            section: Section::Settings,
+            method: Method::POST,
+            segments: vec!["__local-runtime-stop".into()],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::Refresh,
+        });
+    }
+
+    fn stop_local_runtime(&mut self) {
+        let Some(mut child) = self.local_runtime_child.take() else {
+            self.notify("There is no TUI-managed local server process to stop.");
+            return;
+        };
+        match child.kill() {
+            Ok(()) => {
+                let _ = child.wait();
+                self.local_runtime_status = Some("Stopped by this TUI".into());
+                self.refresh_local_runtime_detail();
+                self.notify("Stopped the local Workbench process started by this TUI.");
+            }
+            Err(error) => {
+                self.local_runtime_status = Some(format!("Could not stop: {error}"));
+                self.refresh_local_runtime_detail();
+                self.notify(format!("Could not stop the local server process: {error}"));
+            }
+        }
+    }
+
+    fn check_local_runtime_child(&mut self) {
+        let status = self
+            .local_runtime_child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten());
+        if let Some(status) = status {
+            self.local_runtime_child = None;
+            self.local_runtime_status =
+                Some(format!("Stopped · local process exited with {status}"));
+            if self
+                .workspace
+                .page(Section::Settings)
+                .detail_title
+                .as_deref()
+                == Some("Local runtime")
+            {
+                self.refresh_local_runtime_detail();
+            }
+        }
+    }
+
+    fn update_appearance_detail(&mut self) {
+        let page = self.workspace.page_mut(Section::Settings);
+        page.detail = Some(serde_json::json!({
+            "accent": self.config.appearance.accent,
+            "compactNavigation": self.config.appearance.compact_navigation,
+            "desktopNotifications": self.config.desktop_notifications,
+            "storage": "private local TUI config"
+        }));
+    }
+
+    fn api_key_create_action(&mut self) {
+        self.workspace_request_prompt(
+            "Create API key",
+            "Enter a keyName. The new key is shown once in the result; copy it before leaving this page.",
+            "{\n  \"keyName\": \"\"\n}".into(),
+            Method::POST,
+            vec!["api".into(), "settings".into(), "api-keys".into()],
+            Vec::new(),
+            WorkspaceActionEffect::Detail("New API key · copy now".into()),
+        );
+    }
+
+    fn credential_create_action(&mut self) {
+        self.workspace_request_prompt(
+            "Create credential",
+            "Enter credentialName, credentialType, credentialValue, and optional description. This editor is transient and is not saved in TUI config.",
+            "{\n  \"credentialName\": \"\",\n  \"credentialType\": \"github\",\n  \"credentialValue\": \"\",\n  \"description\": \"\"\n}".into(),
+            Method::POST,
+            vec!["api".into(), "settings".into(), "credentials".into()],
+            Vec::new(),
+            WorkspaceActionEffect::ReloadSettings { endpoint: "credentials".into(), title: "Credentials".into() },
+        );
+    }
+
+    fn settings_delete_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_i64) else {
+            return;
+        };
+        let is_key = self
+            .workspace
+            .page(Section::Settings)
+            .detail_title
+            .as_deref()
+            == Some("API keys");
+        let (kind, endpoint) = if is_key {
+            ("API key", "api-keys")
+        } else {
+            ("credential", "credentials")
+        };
+        self.workspace_confirm = Some(WorkspaceConfirm {
+            label: format!("Revoke this {kind}? Existing clients using it will lose access."),
+            section: Section::Settings,
+            method: Method::DELETE,
+            segments: vec![
+                "api".into(),
+                "settings".into(),
+                endpoint.into(),
+                id.to_string(),
+            ],
+            query: Vec::new(),
+            body: None,
+            effect: WorkspaceActionEffect::ReloadSettings {
+                endpoint: if is_key {
+                    "api-keys".into()
+                } else {
+                    "credentials".into()
+                },
+                title: if is_key {
+                    "API keys".into()
+                } else {
+                    "Credentials".into()
+                },
+            },
+        });
+    }
+
+    fn settings_toggle_action(&mut self, selected: Option<serde_json::Value>) {
+        let Some(item) = selected else { return };
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_i64) else {
+            return;
+        };
+        let is_key = self
+            .workspace
+            .page(Section::Settings)
+            .detail_title
+            .as_deref()
+            == Some("API keys");
+        let endpoint = if is_key { "api-keys" } else { "credentials" };
+        let active = item
+            .get("isActive")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        self.workspace_request(
+            Section::Settings,
+            Method::PATCH,
+            vec![
+                "api".into(),
+                "settings".into(),
+                endpoint.into(),
+                id.to_string(),
+                "toggle".into(),
+            ],
+            Vec::new(),
+            Some(serde_json::json!({"isActive": !active})),
+            WorkspaceActionEffect::ReloadSettings {
+                endpoint: if is_key {
+                    "api-keys".into()
+                } else {
+                    "credentials".into()
+                },
+                title: if is_key {
+                    "API keys".into()
+                } else {
+                    "Credentials".into()
+                },
+            },
+        );
     }
 
     fn login_key(&mut self, key: KeyEvent) {
@@ -2317,6 +9021,15 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.local_runtime_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 include!("app_commands.rs");
 
 #[cfg(test)]
@@ -2343,6 +9056,15 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         })
+    }
+
+    fn event(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
     }
 
     fn ctrl(ch: char) -> Msg {
@@ -2430,6 +9152,297 @@ mod tests {
             revision: 1,
             created_at: Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn section_shortcuts_switch_destinations_and_help_does_not_eat_chat_question_marks() {
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.update(key_with(KeyCode::Char('2'), KeyModifiers::ALT));
+        assert_eq!(app.section, Section::Terminal);
+        app.update(key(KeyCode::F(1)));
+        assert!(!app.help_open);
+        app.update(key_with(
+            KeyCode::F(1),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.help_open);
+        app.update(key(KeyCode::Esc));
+        app.update(key_with(KeyCode::Char('7'), KeyModifiers::ALT));
+        assert_eq!(app.section, Section::Notifications);
+        app.update(key(KeyCode::F(1)));
+        assert!(app.help_open);
+        app.update(key(KeyCode::Esc));
+        assert!(!app.help_open);
+
+        app.section = Section::Projects;
+        typed(&mut app, "what? yes");
+        assert_eq!(app.chat.input.text(), "what? yes");
+        assert!(!app.help_open);
+    }
+
+    #[test]
+    fn question_mark_opens_help_only_when_a_feature_editor_does_not_own_input() {
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.section = Section::Database;
+        app.update(key(KeyCode::Char('?')));
+        assert!(app.help_open);
+        app.update(key(KeyCode::Esc));
+        app.section_text_focus = true;
+        app.update(key(KeyCode::Char('?')));
+        assert!(!app.help_open);
+    }
+
+    #[tokio::test]
+    async fn help_overlay_scrolls_and_alt_shortcuts_change_its_section_context() {
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.section = Section::Terminal;
+        app.update(key_with(
+            KeyCode::F(1),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.help_open);
+
+        app.update(key(KeyCode::Down));
+        app.update(key(KeyCode::PageDown));
+        assert_eq!(app.help_scroll, 9);
+
+        app.update(key_with(KeyCode::Char('3'), KeyModifiers::ALT));
+        assert_eq!(app.section, Section::Database);
+        assert!(app.help_open);
+        assert_eq!(app.help_scroll, 0);
+
+        app.update(key(KeyCode::Home));
+        assert_eq!(app.help_scroll, 0);
+        app.update(key(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert_eq!(app.help_scroll, 0);
+    }
+
+    #[test]
+    fn git_branch_shortcuts_use_reviewed_local_and_remote_routes() {
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.section = Section::Projects;
+        app.projects_panel_open = true;
+        {
+            let page = app.workspace.page_mut(Section::Projects);
+            page.context = Some("/work/project".into());
+            page.detail_title = Some("Branches".into());
+            page.detail = Some(serde_json::json!({
+                "branches": ["main", "origin/topic/ui"],
+                "localBranches": ["main"],
+                "remoteBranches": ["origin/topic/ui"]
+            }));
+        }
+
+        app.update(key(KeyCode::Char('c')));
+        let confirm = app
+            .workspace_confirm
+            .as_ref()
+            .expect("local checkout confirmation");
+        assert_eq!(confirm.segments, ["api", "git", "checkout"]);
+        assert_eq!(
+            confirm.body,
+            Some(serde_json::json!({
+                "project": "/work/project",
+                "branch": "main"
+            }))
+        );
+        app.workspace_confirm = None;
+
+        app.workspace.page_mut(Section::Projects).selected = 1;
+        app.update(key(KeyCode::Char('c')));
+        let confirm = app
+            .workspace_confirm
+            .as_ref()
+            .expect("tracking checkout confirmation");
+        assert_eq!(confirm.segments, ["api", "git", "checkout", "tracking"]);
+        assert_eq!(
+            confirm.body,
+            Some(serde_json::json!({
+                "project": "/work/project",
+                "remote": "origin",
+                "branch": "topic/ui"
+            }))
+        );
+        app.workspace_confirm = None;
+
+        app.workspace.page_mut(Section::Projects).selected = 0;
+        app.update(key(KeyCode::Char('n')));
+        typed(&mut app, "feature/terminal");
+        app.update(key(KeyCode::Enter));
+        let confirm = app
+            .workspace_confirm
+            .as_ref()
+            .expect("branch creation confirmation");
+        assert_eq!(confirm.segments, ["api", "git", "create-branch"]);
+        assert_eq!(
+            confirm.body,
+            Some(serde_json::json!({
+                "project": "/work/project",
+                "branch": "feature/terminal"
+            }))
+        );
+        app.workspace_confirm = None;
+
+        app.update(key(KeyCode::Char('e')));
+        app.workspace_prompt
+            .as_mut()
+            .expect("branch rename prompt")
+            .input
+            .set("renamed-main");
+        app.update(key(KeyCode::Enter));
+        let confirm = app
+            .workspace_confirm
+            .as_ref()
+            .expect("branch rename confirmation");
+        assert_eq!(confirm.segments, ["api", "git", "branch", "rename"]);
+        assert_eq!(
+            confirm.body,
+            Some(serde_json::json!({
+                "project": "/work/project",
+                "oldBranch": "main",
+                "newBranch": "renamed-main"
+            }))
+        );
+        app.workspace_confirm = None;
+
+        app.update(key(KeyCode::Char('d')));
+        let confirm = app
+            .workspace_confirm
+            .as_ref()
+            .expect("branch delete confirmation");
+        assert_eq!(confirm.segments, ["api", "git", "delete-branch"]);
+        assert_eq!(
+            confirm.body,
+            Some(serde_json::json!({
+                "project": "/work/project",
+                "branch": "main"
+            }))
+        );
+    }
+
+    #[test]
+    fn gateway_editor_preserves_question_marks_and_confirms_mutations_before_send() {
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.section = Section::IoGateway;
+        app.config.io_gateway_url = Some("http://127.0.0.1:1".into());
+        app.update(key(KeyCode::Char('a')));
+        assert!(app.section_text_focus);
+        app.update(key(KeyCode::Char('?')));
+        assert!(
+            app.workspace_prompt
+                .as_ref()
+                .unwrap()
+                .input
+                .text()
+                .ends_with('?')
+        );
+        assert!(!app.help_open);
+
+        app.workspace_prompt
+            .as_mut()
+            .unwrap()
+            .input
+            .set(r#"{"method":"POST","path":"/admin/api-keys/revoke","body":{"id":"key-1"}}"#);
+        app.update(key(KeyCode::Enter));
+        let confirm = app.gateway_confirm.as_ref().unwrap();
+        assert_eq!(confirm.path, "/admin/api-keys/revoke");
+        assert!(confirm.label.contains("POST /admin/api-keys/revoke"));
+        app.update(key(KeyCode::Char('n')));
+        assert!(app.gateway_confirm.is_none());
+
+        app.update(key(KeyCode::Char('a')));
+        app.workspace_prompt.as_mut().unwrap().input.set(
+            r#"{"method":"POST","path":"/codex/rate-limit-reset-credit/consume","form":{"file_name":"acct.json","account_id":"acct-1","credit_id":"grant-1"}}"#,
+        );
+        app.update(key(KeyCode::Enter));
+        let confirm = app.gateway_confirm.as_ref().unwrap();
+        assert_eq!(confirm.path, "/codex/rate-limit-reset-credit/consume");
+        assert_eq!(
+            confirm.body.as_ref().unwrap()["_iowb_gateway_form"]["credit_id"],
+            "grant-1"
+        );
+    }
+
+    #[test]
+    fn gateway_dashboard_has_mobile_provider_views_and_reviewable_management_actions() {
+        let data = App::gateway_home_data();
+        let items = data
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .expect("gateway dashboard items");
+        let names = items
+            .iter()
+            .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>();
+        for expected in [
+            "Codex accounts",
+            "Claude accounts",
+            "Compatible quota",
+            "Context filter options",
+            "Filtered usage",
+            "API keys",
+            "Key quotas",
+            "Account routing",
+            "Codex account sign-in",
+            "Custom models",
+            "Create API key",
+            "Update API key access",
+            "Revoke API key",
+            "Set account priority",
+            "Save custom model",
+            "Delete custom model",
+            "Toggle provider credential",
+            "Delete provider credential",
+            "Codex reset policy and history",
+            "Save Codex automatic reset policy",
+            "Consume Codex reset allowance",
+            "Test notification",
+            "Test API · inference",
+        ] {
+            assert!(names.contains(&expected), "missing gateway item {expected}");
+        }
+
+        let test_api = items
+            .iter()
+            .find(|item| {
+                item.get("name").and_then(serde_json::Value::as_str) == Some("Test API · inference")
+            })
+            .cloned()
+            .expect("test API template");
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.section = Section::IoGateway;
+        app.gateway_enter(test_api);
+        let prompt = app
+            .workspace_prompt
+            .as_ref()
+            .expect("editable request prompt");
+        assert!(prompt.help.contains("consume provider usage"));
+        assert!(prompt.input.text().contains("/admin/test-api"));
+        assert!(prompt.input.text().contains("max_output_tokens"));
+        assert!(app.gateway_confirm.is_none());
+
+        app.update(key(KeyCode::Enter));
+        let confirm = app
+            .gateway_confirm
+            .as_ref()
+            .expect("separate write confirmation");
+        assert_eq!(confirm.path, "/admin/test-api");
+        assert!(confirm.label.contains("start inference"));
+    }
+
+    #[test]
+    fn gateway_selection_uses_the_dashboard_catalog_while_a_response_is_open() {
+        let (mut app, _rx, _ws_rx) = open_chat();
+        app.section = Section::IoGateway;
+        let page = app.workspace.page_mut(Section::IoGateway);
+        page.data = Some(App::gateway_home_data());
+        page.detail = Some(serde_json::json!({"total_requests":1234}));
+        page.detail_title = Some("Usage overview".into());
+
+        app.update(key(KeyCode::Down));
+
+        assert_eq!(app.workspace.page(Section::IoGateway).selected, 1);
     }
 
     #[test]
@@ -3459,6 +10472,37 @@ mod tests {
         assert_eq!(app.chat.older_count(), 0);
     }
 
+    #[test]
+    fn terminal_management_chords_leave_bare_shell_keys_available() {
+        let (mut app, _rx) = app();
+        app.section = Section::Terminal;
+
+        app.terminal_key(event(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.terminal.prompt.is_none());
+        assert_eq!(
+            terminal_key_bytes(event(KeyCode::F(2), KeyModifiers::NONE), false),
+            Some(b"\x1b[12~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(event(KeyCode::F(1), KeyModifiers::NONE), false),
+            Some(b"\x1b[11~".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(event(KeyCode::Char('d'), KeyModifiers::ALT), false),
+            Some(b"\x1bd".to_vec())
+        );
+        assert_eq!(
+            terminal_key_bytes(event(KeyCode::PageUp, KeyModifiers::NONE), false),
+            Some(b"\x1b[5~".to_vec())
+        );
+
+        app.terminal_key(event(
+            KeyCode::F(2),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
+        assert!(app.terminal.prompt.is_some());
+    }
+
     #[tokio::test]
     async fn the_switcher_opens_with_ctrl_k_expands_projects_and_opens_a_session() {
         let (mut app, _rx, mut ws) = open_chat();
@@ -3542,5 +10586,195 @@ mod tests {
         app.update(key(KeyCode::Esc));
         assert!(app.switcher.is_none());
         assert_eq!(app.chat.input.text(), "", "nothing leaked into the prompt");
+    }
+
+    #[test]
+    fn saved_server_profiles_keep_tokens_and_proxy_headers_scoped_to_their_url() {
+        let (tx, _rx) = unbounded_channel();
+        let config = Config {
+            server_url: Some("http://127.0.0.1:8101".into()),
+            token: Some("token-one".into()),
+            headers: vec![header("X-Proxy", "one")],
+            server_profiles: vec![ServerProfile {
+                name: "Second".into(),
+                url: "http://127.0.0.1:8102".into(),
+                username: "two".into(),
+                token: Some("token-two".into()),
+                headers: vec![header("X-Proxy", "two")],
+                last_session_id: Some("session-two".into()),
+            }],
+            ..Default::default()
+        };
+
+        let matching = App::new(
+            tx.clone(),
+            config.clone(),
+            Some("http://127.0.0.1:8102".into()),
+            false,
+        );
+        assert_eq!(matching.api.token(), Some("token-two"));
+        assert_eq!(matching.api.headers(), &[header("X-Proxy", "two")]);
+        assert_eq!(matching.login.username, "two");
+
+        let unknown = App::new(tx, config, Some("http://127.0.0.1:8103".into()), false);
+        assert_eq!(unknown.api.token(), None);
+        assert!(unknown.api.headers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_profiles_saves_current_sign_in_and_changes_the_api_target() {
+        let (tx, _rx) = unbounded_channel();
+        let config = Config {
+            server_url: Some("http://127.0.0.1:8101".into()),
+            token: Some("current-token".into()),
+            headers: vec![header("X-Proxy", "current")],
+            ..Default::default()
+        };
+        let mut app = App::new(tx, config, None, false);
+        app.login.username = "first".into();
+        app.chat.current_id = Some("session-first".into());
+        app.config.server_profiles.push(ServerProfile {
+            name: "Second".into(),
+            url: "http://127.0.0.1:8102".into(),
+            username: "second".into(),
+            token: Some("second-token".into()),
+            headers: Vec::new(),
+            last_session_id: Some("session-second".into()),
+        });
+
+        app.settings_profile_switch(Some(serde_json::json!({"url":"http://127.0.0.1:8102"})));
+
+        assert_eq!(app.api.base(), "http://127.0.0.1:8102");
+        assert_eq!(app.api.token(), Some("second-token"));
+        assert_eq!(app.login.username, "second");
+        assert_eq!(
+            app.config.last_session_id.as_deref(),
+            Some("session-second")
+        );
+        let first = app
+            .config
+            .server_profiles
+            .iter()
+            .find(|profile| profile.url == "http://127.0.0.1:8101")
+            .unwrap();
+        assert_eq!(first.token.as_deref(), Some("current-token"));
+        assert_eq!(first.last_session_id.as_deref(), Some("session-first"));
+    }
+
+    #[test]
+    fn schedule_run_now_is_confirmed_and_uses_the_selected_schedule() {
+        let (mut app, _rx) = app();
+        app.schedule_run_action(Some(
+            serde_json::json!({"id":"daily-1","name":"Daily check"}),
+        ));
+        let confirm = app.workspace_confirm.as_ref().unwrap();
+        assert_eq!(confirm.method, Method::POST);
+        assert_eq!(confirm.segments, vec!["api", "schedules", "daily-1", "run"]);
+        assert!(confirm.label.contains("starts an agent run"));
+    }
+
+    #[test]
+    fn blocked_tool_allowance_uses_the_schedule_id_and_selected_run_tool() {
+        let (mut app, _rx) = app();
+        app.workspace.page_mut(Section::Schedule).detail_title = Some("Recent runs".into());
+        app.workspace.page_mut(Section::Schedule).context = Some("daily-1".into());
+        app.schedule_allow_tool_action(Some(serde_json::json!({
+            "id":"run-3",
+            "blockedTools":[{"name":"mcp__jira__search","canAllow":true}]
+        })));
+        let prompt = app.workspace_prompt.as_ref().unwrap();
+        assert_eq!(prompt.input.text(), "{\"tool\":\"mcp__jira__search\"}");
+        assert!(
+            matches!(&prompt.kind, WorkspacePromptKind::JsonRequest { segments, .. } if segments == &["api", "schedules", "daily-1", "allow-tool"])
+        );
+    }
+
+    #[test]
+    fn settings_documentation_search_is_local_and_filters_topics() {
+        let (mut app, _rx) = app();
+        app.settings_document_query = "alternate screen".into();
+        app.settings_documentation_open();
+        let data = app.workspace.page(Section::Settings).data.as_ref().unwrap();
+        let topics = data["documentation"].as_array().unwrap();
+        assert_eq!(topics.len(), 0);
+
+        app.settings_document_query = "no prefix".into();
+        app.settings_documentation_open();
+        let topics = app.workspace.page(Section::Settings).data.as_ref().unwrap()["documentation"]
+            .as_array()
+            .unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0]["title"], "Key mappings · Terminal");
+    }
+
+    #[test]
+    fn settings_static_menu_opens_the_selected_local_page() {
+        let (mut app, _rx) = app();
+        app.section = Section::Settings;
+        app.workspace.page_mut(Section::Settings).selected = 4;
+
+        app.workspace_enter(None);
+
+        let page = app.workspace.page(Section::Settings);
+        assert_eq!(
+            page.detail_title.as_deref(),
+            Some("Appearance · local TUI settings")
+        );
+        assert_eq!(
+            page.detail
+                .as_ref()
+                .and_then(|detail| detail.get("storage")),
+            Some(&serde_json::json!("private local TUI config"))
+        );
+    }
+
+    #[test]
+    fn documentation_topic_escape_returns_to_the_filtered_results_list() {
+        let (mut app, _rx) = app();
+        app.section = Section::Settings;
+        app.settings_document_query = "no prefix".into();
+        app.settings_documentation_open();
+        let topic = crate::workspace::workspace_record(
+            Section::Settings,
+            app.workspace.page(Section::Settings).data.as_ref(),
+            0,
+        )
+        .unwrap()
+        .clone();
+        app.workspace.page_mut(Section::Settings).selected = 0;
+        app.workspace_enter(Some(topic));
+        assert_eq!(
+            app.workspace
+                .page(Section::Settings)
+                .detail_title
+                .as_deref(),
+            Some("Key mappings · Terminal")
+        );
+
+        app.workspace_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        let page = app.workspace.page(Section::Settings);
+        assert_eq!(page.detail_title.as_deref(), Some("Documentation"));
+        assert!(page.detail.is_none());
+        assert_eq!(
+            crate::workspace::workspace_items(Section::Settings, page.data.as_ref()).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn local_runtime_controls_are_not_shown_for_a_remote_server() {
+        let (mut app, _rx) = app();
+        app.api = Api::new("https://workbench.example", None, Vec::new());
+        app.settings_local_runtime_open();
+        let page = app.workspace.page(Section::Settings);
+        assert_eq!(page.detail_title.as_deref(), Some("Local runtime"));
+        assert!(
+            page.detail.as_ref().unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .contains("remote server")
+        );
+        assert!(local_server_bind("https://workbench.example").is_none());
     }
 }

@@ -1,5 +1,6 @@
 use std::{fmt, time::Duration};
 
+use futures_util::StreamExt;
 use iowb_protocol::{
     ApiErrorBody, AuthStatusResponse, AuthTokenResponse, ForkSessionResponse, LoginRequest,
     MessagesResponse, ProjectListResponse, ProjectSessionsPage, ProjectSummary,
@@ -283,6 +284,105 @@ impl Api {
 
     pub async fn auth_status(&self) -> Result<AuthStatusResponse, ApiError> {
         self.get(&["api", "auth", "status"], &[]).await
+    }
+
+    /// Performs an authenticated JSON request through the same no-redirect
+    /// client and configured-header boundary as the existing TUI calls.
+    pub(crate) async fn request_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> Result<T, ApiError> {
+        self.send(method, self.url(segments, query)?, body).await
+    }
+
+    pub(crate) async fn upload_project_file(
+        &self,
+        project_ref: &str,
+        target_path: &str,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<Value, ApiError> {
+        let url = self.url(&["api", "projects", project_ref, "files", "upload"], &[])?;
+        let relative_paths = serde_json::to_string(&[file_name])
+            .map_err(|error| ApiError::local(format!("could not encode file name: {error}")))?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(file_name.to_string());
+        let form = reqwest::multipart::Form::new()
+            .text("targetPath", target_path.to_string())
+            .text("relativePaths", relative_paths)
+            .part("files", part);
+        let mut request = self.http.post(url).multipart(form);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(ApiError::network)?;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response.text().await.map_err(ApiError::network)?;
+        if !status.is_success() {
+            return Err(ApiError {
+                status: Some(status.as_u16()),
+                message: explain_failure(status.as_u16(), location.as_deref(), &body),
+            });
+        }
+        serde_json::from_str(&body).map_err(|error| ApiError {
+            status: Some(status.as_u16()),
+            message: format!("unexpected upload response from the server: {error}"),
+        })
+    }
+
+    pub(crate) async fn download_project_file(
+        &self,
+        project_ref: &str,
+        file_path: &str,
+    ) -> Result<Vec<u8>, ApiError> {
+        const MAX_DOWNLOAD_BYTES: usize = 200 * 1024 * 1024;
+        let refs = ["api", "projects", project_ref, "files", "raw"];
+        let url = self.url(&refs, &[("filePath", file_path.into())])?;
+        let mut request = self.http.get(url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(ApiError::network)?;
+        let status = response.status();
+        let location = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        if !status.is_success() {
+            let body = response.text().await.map_err(ApiError::network)?;
+            return Err(ApiError {
+                status: Some(status.as_u16()),
+                message: explain_failure(status.as_u16(), location.as_deref(), &body),
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
+        {
+            return Err(ApiError::local(
+                "file is larger than the 200 MiB TUI download limit",
+            ));
+        }
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(ApiError::network)?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                return Err(ApiError::local(
+                    "file is larger than the 200 MiB TUI download limit",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     pub async fn chat_commands(
