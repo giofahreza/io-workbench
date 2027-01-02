@@ -2,7 +2,7 @@
 
 > A self-hosted remote development command center for Claude, Codex, and Gemini—alongside your code, Git, databases, and a live terminal.
 
-[Website](https://workbench.giofahreza.com) · [Documentation](https://workbench.giofahreza.com/docs/) · [Releases](https://github.com/giofahreza/io-workbench/releases)
+[Website](https://thecode.id/io-workbench) · [Documentation](https://thecode.id/io-workbench/docs/) · [Releases](https://github.com/giofahreza/io-workbench/releases)
 
 io-workbench turns the machine where your projects live into a remote, authenticated workspace. Run your configured agent CLIs against the same project context, inspect files and Git changes, work with databases, and use a real server-hosted PTY from the browser or the mobile client.
 
@@ -40,7 +40,7 @@ The Windows installer offers the same safe host and optional CLI/Gateway choices
 
 Download the appropriate signed APK (`arm64-v8a` for most phones, `x86_64` for emulators) from the [latest release](https://github.com/giofahreza/io-workbench/releases/latest). It can use a normal remote host, or—on Android—an optional local Termux host at `http://127.0.0.1:8787`.
 
-For the local route, install official Termux from its GitHub releases or F-Droid, then open **Choose server → Local runtime** (or **Add server** / **Settings → Server Status**) and use **Manage** in io-workbench Mobile. Grant the documented Termux command permission, enable Termux's `allow-external-apps=true` safety gate, and choose **Install verified runtime**. Termux downloads the matching version-pinned Android/Bionic runtime, verifies its APK-pinned size and SHA-256 before it runs, then makes `io-workbench-local` available in a normal Termux shell. The normal local route does not install Rust, Clang, Node.js, or a build toolchain; provider CLIs can be installed later only when you opt in. **Build from source instead** remains an explicit recovery/development choice. The server chooser shows six truthful live stages while Termux works; use the Termux log only when you need detailed diagnostics. Projects, Git state, terminal processes, databases, provider CLI credentials, and a random private local token stay in Termux's sandbox. The app receives that token only through its explicit Termux callback and remains the authenticated localhost client. The [mobile guide](https://workbench.giofahreza.com/docs/mobile/) covers the security boundary, first install, and recovery details.
+For the local route, install official Termux from its GitHub releases or F-Droid, then open **Choose server → Local runtime** (or **Add server** / **Settings → Server Status**) and use **Manage** in io-workbench Mobile. Grant the documented Termux command permission, enable Termux's `allow-external-apps=true` safety gate, and choose **Install verified runtime**. Termux downloads the matching version-pinned Android/Bionic runtime, verifies its APK-pinned size and SHA-256 before it runs, then makes `io-workbench-local` available in a normal Termux shell. The normal local route does not install Rust, Clang, Node.js, or a build toolchain; provider CLIs can be installed later only when you opt in. **Build from source instead** remains an explicit recovery/development choice. The server chooser shows six truthful live stages while Termux works; use the Termux log only when you need detailed diagnostics. Projects, Git state, terminal processes, databases, provider CLI credentials, and a random private local token stay in Termux's sandbox. The app receives that token only through its explicit Termux callback and remains the authenticated localhost client. The [mobile guide](https://thecode.id/io-workbench/docs/mobile/) covers the security boundary, first install, and recovery details.
 
 ## Start a host
 
@@ -54,7 +54,7 @@ The default workspace is `~/dev` (`%USERPROFILE%\dev` on Windows), created autom
 
 After a first install or upgrade, run `io-workbench doctor --require-running` for a repair-oriented local check. Use `io-workbench doctor --json --require-running` in automation, or `io-workbench setup` to print the non-mutating first-run checklist.
 
-For remote access, put the server behind your own VPN, authenticated reverse proxy, or tunnel with HTTPS/WSS support. `workbench.giofahreza.com` is the public GitHub Pages landing and docs site—not an io-workbench API or host endpoint.
+For remote access, put the server behind your own VPN, authenticated reverse proxy, or tunnel with HTTPS/WSS support. `thecode.id/io-workbench/` is the public GitHub Pages landing and docs site—not an io-workbench API or host endpoint.
 
 ## Build from source
 
@@ -74,11 +74,11 @@ cargo build --release -p iowb-cli --bin io-workbench
 
 The hosted documentation has complete installation and workflow guides for web, Android, and PWA clients:
 
-- [Get started](https://workbench.giofahreza.com/docs/quick-start/)
-- [Install and update](https://workbench.giofahreza.com/docs/install-and-update/)
-- [Web workspace](https://workbench.giofahreza.com/docs/web-workspace/)
-- [Mobile clients](https://workbench.giofahreza.com/docs/mobile/)
-- [Deployment and recovery](https://workbench.giofahreza.com/docs/deployment-and-recovery/)
+- [Get started](https://thecode.id/io-workbench/docs/quick-start/)
+- [Install and update](https://thecode.id/io-workbench/docs/install-and-update/)
+- [Web workspace](https://thecode.id/io-workbench/docs/web-workspace/)
+- [Mobile clients](https://thecode.id/io-workbench/docs/mobile/)
+- [Deployment and recovery](https://thecode.id/io-workbench/docs/deployment-and-recovery/)
 
 Repository design and operator material lives in [`docs/`](docs/):
 

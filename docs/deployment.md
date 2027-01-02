@@ -61,18 +61,11 @@ documentation from `main` to GitHub Pages. It intentionally does not publish
 the authenticated io-workbench server UI or route a production server through
 the Pages hostname.
 
-Configure the GitHub Pages custom domain as `workbench.giofahreza.com`, then
-replace any existing Cloudflare Tunnel record for that host with this DNS-only
-(gray-cloud) record:
+The site is served at `https://thecode.id/io-workbench/`, the Pages address of
+this repository under the account's domain. It needs no custom domain and no DNS
+record. `scripts/apply-pages-base.mjs` adds the `/io-workbench` prefix to links
+when the site is deployed.
 
-```text
-Type: CNAME
-Name: workbench
-Target: giofahreza.github.io
-Proxy status: DNS only
-```
-
-Do not add `workbench.giofahreza.com` to a Cloudflare Tunnel ingress and do not
-use `/health` on that hostname. If a production io-workbench host needs remote
-access, give it a separate authenticated VPN, reverse-proxy, or tunnel hostname
+Do not use that address as a production API URL, and do not use `/health` on
+it. If a production io-workbench host needs remote access, give it a separate authenticated VPN, reverse-proxy, or tunnel hostname
 that supports HTTPS and WebSocket upgrades.

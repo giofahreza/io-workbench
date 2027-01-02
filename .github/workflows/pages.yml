@@ -24,6 +24,7 @@ on:
       - "crates/iowb-ui/static/icons/claude-white.svg"
       - "crates/iowb-ui/static/icons/gemini-ai-icon.svg"
       - "crates/iowb-ui/static/openapi.json"
+      - "scripts/apply-pages-base.mjs"
       - "scripts/generate-docs.mjs"
   workflow_dispatch:
 
@@ -53,8 +54,14 @@ jobs:
       - name: Check generated documentation
         run: node scripts/generate-docs.mjs --check
 
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
       - name: Assemble the landing and docs site
         shell: bash
+        env:
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
         run: |
           set -euo pipefail
           site_dir="$RUNNER_TEMP/io-workbench-pages"
@@ -62,8 +69,8 @@ jobs:
 
           cp crates/iowb-ui/static/landing.html "$site_dir/index.html"
           # Keep the application server's historical /landing route usable in
-          # the static site as well, while the custom-domain root is the
-          # canonical landing page.
+          # the static site as well, while the site root is the canonical
+          # landing page.
           cp crates/iowb-ui/static/landing.html "$site_dir/landing/index.html"
           cp crates/iowb-ui/static/docs.html "$site_dir/docs.html"
           cp -R crates/iowb-ui/static/docs "$site_dir/docs"
@@ -82,8 +89,8 @@ jobs:
           cp crates/iowb-ui/static/icons/codex-white.svg "$site_dir/icons/"
           cp crates/iowb-ui/static/icons/claude-white.svg "$site_dir/icons/"
           cp crates/iowb-ui/static/icons/gemini-ai-icon.svg "$site_dir/icons/"
-          printf '%s\n' 'workbench.giofahreza.com' > "$site_dir/CNAME"
           touch "$site_dir/.nojekyll"
+          node scripts/apply-pages-base.mjs "$site_dir" "$PAGES_BASE_PATH"
 
           test -f "$site_dir/index.html"
           test -f "$site_dir/landing/index.html"
@@ -109,11 +116,6 @@ jobs:
           test -f "$site_dir/icon.svg"
           test -f "$site_dir/brand-mark.svg"
           test -f "$site_dir/brand-loader.svg"
-          test -f "$site_dir/CNAME"
-          test "$(cat "$site_dir/CNAME")" = 'workbench.giofahreza.com'
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

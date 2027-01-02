@@ -914,7 +914,7 @@ const pageDefinitions = [
           [
             ["<strong>Release</strong>", "The tag has published the platform packages, installers, APKs, and <code>SHA256SUMS</code>.", "Review the GitHub Release asset list and checksums before treating it as an approved production version."],
             ["<strong>Host update</strong>", "The configured Linux deployment host received the exact staged artifact, restarted its service, and passed <code>DEPLOY_HEALTH_URL</code> locally.", "Keep service ownership, data directory, project workspace, provider CLIs, and credential material provisioned outside the replacement binary."],
-            ["<strong>Landing and docs</strong>", "GitHub Pages publishes the static landing and documentation site at <code>workbench.giofahreza.com</code> from <code>main</code>.", "Keep its DNS-only CNAME pointed at GitHub Pages. It is not an io-workbench server endpoint and has no <code>/health</code> route."],
+            ["<strong>Landing and docs</strong>", "GitHub Pages publishes the static landing and documentation site at <code>thecode.id/io-workbench/</code> from <code>main</code>.", "It follows the Pages address of the repository, so it needs no DNS record of its own. It is not an io-workbench server endpoint and has no <code>/health</code> route."],
           ],
         ),
         codeCard("curl -fsS http://127.0.0.1:8100/health", "Example local production health"),
@@ -933,7 +933,7 @@ const pageDefinitions = [
             ["<code>IOWB_SUBMODULES_TOKEN</code>", "Optional read-only Contents token for the private <code>apps</code> submodule.", "Lets the tag workflow check out the same mobile and Rust source that the tag references."],
           ],
         ),
-        note("Keep Pages and the host separate", "Reserve <code>workbench.giofahreza.com</code> for the GitHub Pages landing/docs CNAME. Do not add it to a Cloudflare Tunnel ingress or use it as a production API URL. If the host needs remote browser or mobile access, choose a different authenticated VPN, proxy, or tunnel hostname and verify its HTTPS/WSS boundary separately."),
+        note("Keep Pages and the host separate", "<code>thecode.id/io-workbench/</code> is the GitHub Pages landing and docs site. Do not use it as a production API URL. If the host needs remote browser or mobile access, choose a different authenticated VPN, proxy, or tunnel hostname and verify its HTTPS/WSS boundary separately."),
         note("Do not skip the one-time host boundary work", "Register a dedicated <code>io-workbench-deploy</code> runner, give its deployment account narrowly scoped non-interactive permission using the supplied sudoers template, and store its controlled <code>DEPLOY_SSH_KNOWN_HOSTS</code> entry. The workflow never trusts a newly scanned SSH host key."),
         paragraph("The release deployment replaces only executable code. It preserves the data/config directory and workspace, retains a timestamped prior binary, and automatically restores that prior binary if the new service fails local restart or health verification."),
       ].join("\n")),
