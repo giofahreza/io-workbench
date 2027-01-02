@@ -61,10 +61,10 @@ documentation from `main` to GitHub Pages. It intentionally does not publish
 the authenticated io-workbench server UI or route a production server through
 the Pages hostname.
 
-The site is served at `https://thecode.id/io-workbench/`, the Pages address of
-this repository under the account's domain. It needs no custom domain and no DNS
-record. `scripts/apply-pages-base.mjs` adds the `/io-workbench` prefix to links
-when the site is deployed.
+The site is served at `https://thecode.id/workbench/`. The
+`thecodeid/thecodeid.github.io` repository publishes it with
+`scripts/build-pages.sh`, once a day and whenever that site is deployed, so it
+needs no custom domain and no DNS record.
 
 Do not use that address as a production API URL, and do not use `/health` on
 it. If a production io-workbench host needs remote access, give it a separate authenticated VPN, reverse-proxy, or tunnel hostname

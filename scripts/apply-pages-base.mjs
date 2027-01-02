@@ -1,5 +1,5 @@
 // Prefix root-relative links so the site also works in a subfolder, such as
-// https://thecode.id/io-workbench/. GitHub Pages reports an empty base path when
+// https://thecode.id/workbench/. GitHub Pages reports an empty base path when
 // the repository has its own custom domain, and then nothing changes.
 //
 // Usage: node scripts/apply-pages-base.mjs <site-directory> [base-path]
